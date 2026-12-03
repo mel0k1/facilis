@@ -89,7 +89,6 @@ pub fn schedule_switch() -> ! {
         if let Some(c) = prev {
             if c != idx as u64 && s.tasks[c as usize].state == State::Ready {
                 s.ready.push_back(c as u64);
-                crate::log!("preempt {} back after {}", c, idx);
             }
         }
         let prev_fpu = prev.map(|c| s.tasks[c as usize].fpu.as_ptr() as *mut u8);
@@ -174,7 +173,6 @@ fn push_task(blob: &'static [u8]) -> u64 {
     t.id = id;
     s.tasks.push(t);
     s.ready.push_back(id);
-    log!("task {} ready", id);
     id
 }
 
