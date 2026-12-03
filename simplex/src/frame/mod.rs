@@ -135,12 +135,15 @@ extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, err: PageFaultErrorCode) {
     let cr2 = Cr2::read().expect("cr2 read");
+    let (p4, _) = x86_64::registers::control::Cr3::read();
     log!(
-        "page fault at {:#x} cr2 {:#x}",
+        "page fault at {:#x} cr2 {:#x} cr3 {:#x}",
         frame.instruction_pointer.as_u64(),
-        cr2.as_u64()
+        cr2.as_u64(),
+        p4.start_address().as_u64()
     );
     log!("page fault err {:?}", err);
+    tables::walk_dump(p4, cr2);
     halt("page fault");
 }
 

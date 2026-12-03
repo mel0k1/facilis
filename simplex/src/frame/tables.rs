@@ -107,3 +107,48 @@ pub fn translate(virt: VirtAddr) -> Option<(PhysAddr, PageTableFlags)> {
     let (p4, _) = Cr3::read();
     translate_at(p4, virt)
 }
+
+pub fn walk_dump(p4: PhysFrame<Size4KiB>, virt: VirtAddr) {
+    let page = Page::containing_address(virt);
+    let p4t = ptable(p4.start_address());
+    let e = &p4t[page.p4_index()];
+    crate::log!(
+        "p4[{:?}] {:#x} {:?}",
+        page.p4_index(),
+        e.addr().as_u64(),
+        e.flags()
+    );
+    if !present(e) {
+        return;
+    }
+    let p3t = ptable(e.addr());
+    let e3 = &p3t[page.p3_index()];
+    crate::log!(
+        "p3[{:?}] {:#x} {:?}",
+        page.p3_index(),
+        e3.addr().as_u64(),
+        e3.flags()
+    );
+    if !present(e3) || e3.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return;
+    }
+    let p2t = ptable(e3.addr());
+    let e2 = &p2t[page.p2_index()];
+    crate::log!(
+        "p2[{:?}] {:#x} {:?}",
+        page.p2_index(),
+        e2.addr().as_u64(),
+        e2.flags()
+    );
+    if !present(e2) || e2.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return;
+    }
+    let p1t = ptable(e2.addr());
+    let e1 = &p1t[page.p1_index()];
+    crate::log!(
+        "p1[{:?}] {:#x} {:?}",
+        page.p1_index(),
+        e1.addr().as_u64(),
+        e1.flags()
+    );
+}

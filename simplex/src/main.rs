@@ -44,6 +44,13 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     log!("heap ready");
     frame::legacy::init();
     log!("timers ready");
+    let cr4 = x86_64::registers::control::Cr4::read();
+    unsafe {
+        x86_64::registers::control::Cr4::write(
+            cr4 - x86_64::registers::control::Cr4Flags::PAGE_GLOBAL,
+        );
+        x86_64::registers::control::Cr4::write(cr4);
+    }
     proc::boot();
 }
 
