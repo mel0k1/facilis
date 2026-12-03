@@ -38,7 +38,16 @@ fn sys_write(_fd: u64, ptr: u64, len: u64) -> u64 {
             serial::write_bytes(&data);
             data.len() as u64
         }
-        None => ERR,
+        None => {
+            let (p4, _) = x86_64::registers::control::Cr3::read();
+            crate::log!(
+                "write fail ptr {:#x} cr3 {:#x}",
+                ptr,
+                p4.start_address().as_u64()
+            );
+            mem::tables_dump(VirtAddr::new(ptr));
+            ERR
+        }
     }
 }
 

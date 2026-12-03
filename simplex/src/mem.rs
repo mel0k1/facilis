@@ -212,3 +212,8 @@ pub fn user_write(virt: VirtAddr, bytes: &[u8]) -> Option<usize> {
     }
     Some(done)
 }
+
+pub fn tables_dump(virt: VirtAddr) {
+    let (p4, _) = Cr3::read();
+    tables::walk_dump(p4, virt);
+}
