@@ -4,7 +4,7 @@ use linked_list_allocator::LockedHeap;
 use spin::Mutex;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
-    FrameAllocator, Page, PageTableFlags, PhysFrame, Size4KiB,
+    FrameAllocator, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -108,16 +108,57 @@ pub struct AddressSpace {
     pub p4: PhysFrame<Size4KiB>,
 }
 
+const KERNEL_P4_INDEX: usize = 0;
+
+static ROOT: Mutex<Option<PhysFrame<Size4KiB>>> = Mutex::new(None);
+
 impl AddressSpace {
     pub fn new() -> Self {
         let p4 = alloc_frame().expect("out of frames for address space");
         let t = tables::ptable(p4.start_address());
-        unsafe { core::ptr::write_bytes(t as *mut x86_64::structures::paging::PageTable, 0, 1) };
+        unsafe { core::ptr::write_bytes(t as *mut PageTable, 0, 1) };
         let (cur, _) = Cr3::read();
-        let cur_t = tables::ptable(cur.start_address());
-        for i in 256..512 {
-            t[i].set_addr(cur_t[i].addr(), cur_t[i].flags());
+        let mut root = ROOT.lock();
+        let base = match *root {
+            Some(f) => f,
+            None => {
+                *root = Some(cur);
+                cur
+            }
+        };
+        drop(root);
+        let base_t = tables::ptable(base.start_address());
+        for i in 0..512 {
+            if i == KERNEL_P4_INDEX || i == tables::offset_index() || i >= 256 {
+                t[i].set_addr(
+                    base_t[i].addr(),
+                    base_t[i].flags() | PageTableFlags::USER_ACCESSIBLE,
+                );
+            }
         }
+        let k3t = tables::ptable(base_t[KERNEL_P4_INDEX].addr());
+        let p3 = alloc_frame().expect("out of frames for address space");
+        let t3 = tables::ptable(p3.start_address());
+        for i in 0..512 {
+            t3[i].set_addr(
+                k3t[i].addr(),
+                k3t[i].flags() | PageTableFlags::USER_ACCESSIBLE,
+            );
+        }
+        t[KERNEL_P4_INDEX].set_addr(
+            p3.start_address(),
+            base_t[KERNEL_P4_INDEX].flags() | PageTableFlags::USER_ACCESSIBLE,
+        );
+        let p2 = alloc_frame().expect("out of frames for address space");
+        let t2 = tables::ptable(p2.start_address());
+        let k2t = tables::ptable(k3t[0].addr());
+        for i in 0..512 {
+            t2[i].set_addr(k2t[i].addr(), k2t[i].flags());
+        }
+        t3[0].set_addr(
+            p2.start_address(),
+            k3t[0].flags() | PageTableFlags::USER_ACCESSIBLE,
+        );
         AddressSpace { p4 }
     }
 

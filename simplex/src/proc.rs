@@ -16,7 +16,7 @@ const USER_STACK_TOP: u64 = 0x7000_0000_0000;
 const USER_STACK_PAGES: u64 = 16;
 const KSTACK_SIZE: usize = 65536;
 const IMAGE_SIZE: u64 = 20 * 8;
-const RAX_OFFSET: u64 = 15 * 8;
+const RAX_OFFSET: u64 = 14 * 8;
 
 static PROGRAMS: &[(&str, &[u8])] = &[
     (
@@ -97,9 +97,11 @@ pub fn schedule_switch() -> ! {
     let scratch = stubs::scratch_ptr();
     if let Some(p) = prev_fpu {
         unsafe { core::ptr::copy_nonoverlapping(scratch, p, 512) };
-    }
-    if !same_task {
-        unsafe { core::ptr::copy_nonoverlapping(next_fpu, scratch, 512) };
+        if !same_task {
+            unsafe { core::ptr::copy_nonoverlapping(next_fpu, scratch, 512) };
+        }
+    } else {
+        unsafe { core::ptr::copy_nonoverlapping(scratch, next_fpu, 512) };
     }
     unsafe { stubs::restore_task(rsp) };
     loop {
@@ -128,6 +130,7 @@ fn create_task(blob: &'static [u8]) -> Task {
     let kbox = unsafe { Box::from_raw(kslice as *mut [u8]) };
     let fpu_layout = Layout::from_size_align(512, 16).unwrap();
     let fptr = unsafe { raw_alloc(fpu_layout) };
+    unsafe { core::ptr::copy_nonoverlapping(stubs::scratch_ptr(), fptr, 512) };
     let fpu = unsafe {
         Box::from_raw(core::slice::from_raw_parts_mut(fptr, 512) as *mut [u8])
     };

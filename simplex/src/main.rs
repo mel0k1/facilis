@@ -34,12 +34,12 @@ fn kernel_start(boot_info: &'static mut BootInfo) -> ! {
     frame::tables::set_offset(offset);
     mem::frames_init(&boot_info.memory_regions);
     log!("frames ready");
+    frame::init_protection();
+    log!("protection ready");
     mem::heap_init();
     log!("heap ready");
     frame::legacy::init();
     log!("timers ready");
-    frame::init_protection();
-    log!("protection ready");
     proc::boot();
 }
 

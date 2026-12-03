@@ -16,6 +16,10 @@ pub fn phys_to_virt(phys: PhysAddr) -> VirtAddr {
     VirtAddr::new(OFFSET.load(Ordering::Relaxed) + phys.as_u64())
 }
 
+pub fn offset_index() -> usize {
+    ((OFFSET.load(Ordering::Relaxed) >> 39) & 0x1FF) as usize
+}
+
 pub fn ptable(phys: PhysAddr) -> &'static mut PageTable {
     unsafe { &mut *(phys_to_virt(phys).as_u64() as *mut PageTable) }
 }
