@@ -14,6 +14,7 @@ use crate::mem::{alloc_frame, AddressSpace};
 
 const USER_STACK_TOP: u64 = 0x7000_0000_0000;
 const USER_STACK_PAGES: u64 = 16;
+const USER_ENTRY_RSP: u64 = USER_STACK_TOP - 8;
 const KSTACK_SIZE: usize = 65536;
 const IMAGE_SIZE: u64 = 20 * 8;
 const RAX_OFFSET: u64 = 14 * 8;
@@ -141,7 +142,7 @@ fn create_task(blob: &'static [u8]) -> Task {
         entry,
         frame::user_cs() as u64,
         0x202,
-        USER_STACK_TOP,
+        USER_ENTRY_RSP,
         frame::user_ss() as u64,
     ];
     let base = saved_rsp as *mut u64;
