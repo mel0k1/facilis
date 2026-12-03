@@ -5,7 +5,7 @@ use simplex_api::{exit, puts, spawn, wait};
 
 fn num_str(mut n: u64, out: &mut [u8; 20]) -> usize {
     if n == 0 {
-        out[0] = b'0';
+        out[19] = b'0';
         return 1;
     }
     let mut i = 20;
