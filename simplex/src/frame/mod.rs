@@ -1,0 +1,130 @@
+pub mod legacy;
+pub mod serial;
+pub mod stubs;
+pub mod tables;
+
+use crate::log;
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicU16, Ordering};
+use x86_64::instructions::interrupts;
+use x86_64::instructions::segmentation::{CS, DS, ES, FS, GS, SS, Segment};
+use x86_64::instructions::tables::load_tss;
+use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable};
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::tss::TaskStateSegment;
+use x86_64::VirtAddr;
+
+#[repr(align(16))]
+struct AlignedStack<const N: usize>([u8; N]);
+
+static mut TSS: TaskStateSegment = TaskStateSegment::new();
+static DOUBLE_FAULT_STACK: AlignedStack<8192> = AlignedStack([0; 8192]);
+static BOOT_STACK: AlignedStack<65536> = AlignedStack([0; 65536]);
+static USER_CS_SEL: AtomicU16 = AtomicU16::new(0);
+static USER_SS_SEL: AtomicU16 = AtomicU16::new(0);
+
+pub fn user_cs() -> u16 {
+    USER_CS_SEL.load(Ordering::Relaxed)
+}
+
+pub fn user_ss() -> u16 {
+    USER_SS_SEL.load(Ordering::Relaxed)
+}
+
+pub fn set_kernel_stack(top: VirtAddr) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(TSS)).privilege_stack_table[0] = top;
+    }
+}
+
+pub fn halt(reason: &str) -> ! {
+    log!("{}", reason);
+    interrupts::disable();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+fn stub_addr(f: unsafe extern "C" fn()) -> VirtAddr {
+    VirtAddr::new(f as usize as u64)
+}
+
+unsafe extern "C" {
+    fn syscall_stub();
+    fn timer_stub();
+}
+
+pub fn init_protection() {
+    unsafe {
+        x86_64::registers::control::Cr4::write(
+            x86_64::registers::control::Cr4::read()
+                | x86_64::registers::control::Cr4Flags::OSFXSR
+                | x86_64::registers::control::Cr4Flags::OSXMMEXCPT_ENABLE,
+        );
+    }
+    unsafe {
+        (*core::ptr::addr_of_mut!(TSS)).privilege_stack_table[0] =
+            VirtAddr::from_ptr(&BOOT_STACK) + 65536;
+        (*core::ptr::addr_of_mut!(TSS)).interrupt_stack_table[0] =
+            VirtAddr::from_ptr(&DOUBLE_FAULT_STACK) + 8192;
+    }
+    let mut gdt = GlobalDescriptorTable::new();
+    let kc = gdt.append(Descriptor::kernel_code_segment());
+    let kd = gdt.append(Descriptor::kernel_data_segment());
+    let uc = gdt.append(Descriptor::user_code_segment());
+    let ud = gdt.append(Descriptor::user_data_segment());
+    let ts = unsafe { gdt.append(Descriptor::tss_segment(&*core::ptr::addr_of!(TSS))) };
+    let gdt = Box::leak(Box::new(gdt));
+    unsafe {
+        gdt.load();
+        CS::set_reg(kc);
+        SS::set_reg(kd);
+        DS::set_reg(kd);
+        ES::set_reg(kd);
+        FS::set_reg(kd);
+        GS::set_reg(kd);
+        load_tss(ts);
+    }
+    USER_CS_SEL.store(uc.0 | 3, Ordering::Relaxed);
+    USER_SS_SEL.store(ud.0 | 3, Ordering::Relaxed);
+    let mut idt = InterruptDescriptorTable::new();
+    idt.breakpoint.set_handler_fn(breakpoint_handler);
+    idt.page_fault.set_handler_fn(page_fault_handler);
+    idt.general_protection_fault.set_handler_fn(gpf_handler);
+    unsafe {
+        idt.double_fault
+            .set_handler_fn(double_fault_handler)
+            .set_stack_index(0);
+        idt[0x20].set_handler_addr(stub_addr(timer_stub));
+        idt[0x80]
+            .set_handler_addr(stub_addr(syscall_stub))
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+        let idt = Box::leak(Box::new(idt));
+        idt.load();
+    };
+}
+
+extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
+    log!("breakpoint at {:#x}", frame.instruction_pointer.as_u64());
+}
+
+extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, err: PageFaultErrorCode) {
+    halt(&alloc::format!(
+        "page fault at {:#x} err {:?}",
+        frame.instruction_pointer.as_u64(),
+        err
+    ));
+}
+
+extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, err: u64) {
+    halt(&alloc::format!(
+        "general protection fault at {:#x} err {}",
+        frame.instruction_pointer.as_u64(),
+        err
+    ));
+}
+
+extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, err: u64) -> ! {
+    let _ = (frame, err);
+    halt("double fault");
+}

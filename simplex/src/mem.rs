@@ -1,0 +1,178 @@
+use alloc::vec::Vec;
+use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
+use linked_list_allocator::LockedHeap;
+use spin::Mutex;
+use x86_64::registers::control::Cr3;
+use x86_64::structures::paging::{
+    FrameAllocator, Page, PageTableFlags, PhysFrame, Size4KiB,
+};
+use x86_64::{PhysAddr, VirtAddr};
+
+use crate::frame::tables;
+
+#[global_allocator]
+static HEAP: LockedHeap = LockedHeap::empty();
+
+pub static FRAMES: Mutex<Frames> = Mutex::new(Frames::empty());
+
+const HEAP_BASE: u64 = 0x9000_0000_0000;
+const HEAP_PAGES: u64 = 1024;
+
+pub struct Frames {
+    regions: &'static [MemoryRegion],
+    idx: usize,
+    next: u64,
+    end: u64,
+}
+
+impl Frames {
+    pub const fn empty() -> Self {
+        Frames {
+            regions: &[],
+            idx: 0,
+            next: 0,
+            end: 0,
+        }
+    }
+
+    pub fn fill(&mut self, regions: &'static [MemoryRegion]) {
+        self.regions = regions;
+        self.idx = 0;
+        self.next = 0;
+        self.end = 0;
+        self.refill();
+    }
+
+    fn refill(&mut self) {
+        while self.idx < self.regions.len() {
+            let r = &self.regions[self.idx];
+            self.idx += 1;
+            if r.kind != MemoryRegionKind::Usable {
+                continue;
+            }
+            let (start, end) = (r.start, r.end);
+            let aligned = (start + 0xFFF) & !0xFFF;
+            if aligned < end {
+                self.next = aligned;
+                self.end = end & !0xFFF;
+                return;
+            }
+        }
+        self.next = 0;
+        self.end = 0;
+    }
+
+    pub fn alloc(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        if self.next >= self.end {
+            self.refill();
+        }
+        if self.next >= self.end {
+            return None;
+        }
+        let f = PhysFrame::containing_address(PhysAddr::new(self.next));
+        self.next += 4096;
+        Some(f)
+    }
+}
+
+unsafe impl FrameAllocator<Size4KiB> for Frames {
+    fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        self.alloc()
+    }
+}
+
+pub fn frames_init(regions: &'static [MemoryRegion]) {
+    FRAMES.lock().fill(regions);
+}
+
+pub fn alloc_frame() -> Option<PhysFrame<Size4KiB>> {
+    FRAMES.lock().alloc()
+}
+
+pub fn heap_init() {
+    let mut fa = FRAMES.lock();
+    let (p4, _) = Cr3::read();
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+    for i in 0..HEAP_PAGES {
+        let page = Page::containing_address(VirtAddr::new(HEAP_BASE + i * 4096));
+        let frame = fa.alloc().expect("out of frames for heap");
+        tables::map_at(p4, page, frame, false, flags, &mut *fa);
+    }
+    unsafe {
+        HEAP.lock()
+            .init(HEAP_BASE as *mut u8, (HEAP_PAGES * 4096) as usize)
+    };
+}
+
+pub struct AddressSpace {
+    pub p4: PhysFrame<Size4KiB>,
+}
+
+impl AddressSpace {
+    pub fn new() -> Self {
+        let p4 = alloc_frame().expect("out of frames for address space");
+        let t = tables::ptable(p4.start_address());
+        unsafe { core::ptr::write_bytes(t as *mut x86_64::structures::paging::PageTable, 0, 1) };
+        let (cur, _) = Cr3::read();
+        let cur_t = tables::ptable(cur.start_address());
+        for i in 256..512 {
+            t[i].set_addr(cur_t[i].addr(), cur_t[i].flags());
+        }
+        AddressSpace { p4 }
+    }
+
+    pub fn map_page(
+        &self,
+        page: Page<Size4KiB>,
+        frame: PhysFrame<Size4KiB>,
+        exec: bool,
+    ) {
+        let mut flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE;
+        if !exec {
+            flags |= PageTableFlags::NO_EXECUTE;
+        }
+        let mut fa = FRAMES.lock();
+        tables::map_at(self.p4, page, frame, true, flags, &mut *fa);
+    }
+}
+
+pub fn user_read(virt: VirtAddr, len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    let mut addr = virt.as_u64();
+    let mut left = len as u64;
+    while left > 0 {
+        let page_off = addr & 0xFFF;
+        let n = (4096 - page_off).min(left);
+        let (phys, flags) = tables::translate(VirtAddr::new(addr))?;
+        if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+            return None;
+        }
+        let p = tables::phys_to_virt(phys).as_u64() as *const u8;
+        out.extend_from_slice(unsafe { core::slice::from_raw_parts(p, n as usize) });
+        addr += n;
+        left -= n;
+    }
+    Some(out)
+}
+
+pub fn user_write(virt: VirtAddr, bytes: &[u8]) -> Option<usize> {
+    let mut addr = virt.as_u64();
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let page_off = addr & 0xFFF;
+        let n = (4096 - page_off).min((bytes.len() - done) as u64);
+        let (phys, flags) = tables::translate(VirtAddr::new(addr))?;
+        if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+            return None;
+        }
+        let p = tables::phys_to_virt(phys).as_u64() as *mut u8;
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr().add(done), p, n as usize);
+        }
+        addr += n;
+        done += n as usize;
+    }
+    Some(done)
+}
