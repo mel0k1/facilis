@@ -10,11 +10,18 @@ mod mem;
 mod proc;
 mod syscall;
 
+use bootloader_api::config::{BootloaderConfig, Mapping};
 use bootloader_api::info::Optional;
 use bootloader_api::BootInfo;
 use x86_64::instructions::interrupts;
 
-bootloader_api::entry_point!(kernel_start);
+static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::FixedAddress(0x3000_0000_0000));
+    config
+};
+
+bootloader_api::entry_point!(kernel_start, config = &BOOTLOADER_CONFIG);
 
 fn kernel_start(boot_info: &'static mut BootInfo) -> ! {
     interrupts::disable();
