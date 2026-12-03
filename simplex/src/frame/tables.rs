@@ -62,10 +62,11 @@ fn ensure_table(
     if !present(entry) {
         let f = alloc.allocate_frame().expect("out of frames");
         zero_table(f);
-        let mut flags =
-            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        let mut flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
         if user {
             flags |= PageTableFlags::USER_ACCESSIBLE;
+        } else {
+            flags |= PageTableFlags::NO_EXECUTE;
         }
         entry.set_addr(f.start_address(), flags);
     }
