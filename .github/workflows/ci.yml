@@ -22,7 +22,7 @@ jobs:
           cat qemu.log
           grep -q "simplex framekernel boot" qemu.log
           grep -q "facilis init: starting fetch" qemu.log
-          grep -q ":%@@@@@%-" qemu.log
+          grep -q ":@@@@@%-" qemu.log
           grep -q "facilis init: fetch exited with 0" qemu.log
           grep -q "no runnable tasks, halting" qemu.log
       - uses: actions/upload-artifact@v4
