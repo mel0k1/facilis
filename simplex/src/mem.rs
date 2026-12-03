@@ -15,7 +15,7 @@ static HEAP: LockedHeap = LockedHeap::empty();
 
 pub static FRAMES: Mutex<Frames> = Mutex::new(Frames::empty());
 
-const HEAP_BASE: u64 = 0x9000_0000_0000;
+const HEAP_BASE: u64 = 0xFFFF_9000_0000_0000;
 const HEAP_PAGES: u64 = 1024;
 
 pub struct Frames {
