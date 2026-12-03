@@ -48,8 +48,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     if let Some(loc) = info.location() {
         log!("panic at {}:{}:{}", loc.file(), loc.line(), loc.column());
     }
-    if let Some(msg) = info.message() {
-        log!("panic: {}", msg);
-    }
+    let msg = info.message();
+    log!("panic: {}", msg);
     frame::halt("kernel panic")
 }
