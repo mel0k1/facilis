@@ -167,6 +167,7 @@ fn push_task(blob: &'static [u8]) -> u64 {
     t.id = id;
     s.tasks.push(t);
     s.ready.push_back(id);
+    log!("task {} ready", id);
     id
 }
 

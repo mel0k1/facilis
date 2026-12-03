@@ -47,6 +47,21 @@ pub fn halt(reason: &str) -> ! {
     }
 }
 
+pub fn switch_to_boot_stack(continuation: usize, arg: usize) -> ! {
+    let top = unsafe { VirtAddr::from_ptr(&*core::ptr::addr_of!(BOOT_STACK)) + 65536 };
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "xor ebp, ebp",
+            "call {cont}",
+            top = in(reg) top.as_u64(),
+            cont = in(reg) continuation,
+            in("rdi") arg,
+            options(noreturn)
+        )
+    }
+}
+
 fn stub_addr(f: unsafe extern "C" fn()) -> VirtAddr {
     VirtAddr::new(f as usize as u64)
 }
@@ -139,6 +154,11 @@ extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, err: u64) {
 }
 
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, err: u64) -> ! {
-    let _ = (frame, err);
+    log!(
+        "double fault at {:#x} rsp {:#x} cs {:#x}",
+        frame.instruction_pointer.as_u64(),
+        frame.stack_pointer.as_u64(),
+        frame.code_segment()
+    );
     halt("double fault");
 }

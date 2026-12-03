@@ -27,6 +27,10 @@ fn kernel_start(boot_info: &'static mut BootInfo) -> ! {
     interrupts::disable();
     frame::serial::init();
     log!("simplex framekernel boot");
+    frame::switch_to_boot_stack(kernel_run as usize, boot_info as *mut BootInfo as usize)
+}
+
+extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     let offset = match boot_info.physical_memory_offset {
         Optional::Some(v) => v,
         Optional::None => frame::halt("bootloader did not map physical memory"),
