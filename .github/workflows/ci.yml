@@ -1,0 +1,31 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src, llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - name: build
+        run: ./build.sh
+      - name: boot test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86
+          timeout 180 qemu-system-x86_64 -drive format=raw,file=build/facilis.img -display none -serial file:qemu.log -m 256 -no-reboot || true
+          cat qemu.log
+          grep -q "simplex framekernel boot" qemu.log
+          grep -q "facilis init: starting fetch" qemu.log
+          grep -q "=%@@@@@%-" qemu.log
+          grep -q "facilis init: fetch exited with 0" qemu.log
+          grep -q "no runnable tasks, halting" qemu.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: facilis-img
+          path: build/facilis.img
