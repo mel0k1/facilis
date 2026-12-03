@@ -3,7 +3,9 @@
 
 use simplex_api::{exit, pipe, putnum, puts, read, spawn, spawn_in, wait, write};
 
-const CMDS: &[&[u8]] = &[b"hello", b"fetch", b"clock", b"gen", b"sum"];
+const CMDS: &[&[u8]] = &[
+    b"hello", b"fetch", b"clock", b"gen", b"sum", b"ls", b"cat", b"fdump",
+];
 
 fn read_char() -> u8 {
     let mut b = [0u8; 1];
@@ -13,6 +15,18 @@ fn read_char() -> u8 {
             return b[0];
         }
     }
+}
+
+fn run(cmd: &[u8]) {
+    let pid = spawn(cmd);
+    if pid == 0 {
+        puts("shell: spawn failed\n");
+        return;
+    }
+    let code = wait(pid);
+    puts("[shell] exit ");
+    putnum(code);
+    puts("\n");
 }
 
 #[no_mangle]
@@ -61,16 +75,29 @@ pub extern "C" fn _start() -> ! {
             puts("[shell] pipe done\n");
             continue;
         }
-        if CMDS.iter().any(|c| *c == cmd) {
-            let pid = spawn(cmd);
-            if pid == 0 {
+        if cmd == b"rights" {
+            let h = pipe();
+            if h == 0 {
+                puts("shell: pipe failed\n");
+                continue;
+            }
+            let w = spawn_in(b"probe", h, 1);
+            if w == 0 {
                 puts("shell: spawn failed\n");
                 continue;
             }
-            let code = wait(pid);
-            puts("[shell] exit ");
-            putnum(code);
-            puts("\n");
+            wait(w);
+            let r = spawn_in(b"probe", h, 0);
+            if r == 0 {
+                puts("shell: spawn failed\n");
+                continue;
+            }
+            wait(r);
+            puts("[shell] rights ok\n");
+            continue;
+        }
+        if CMDS.iter().any(|c| *c == cmd) {
+            run(cmd);
             continue;
         }
         if cmd.is_empty() {

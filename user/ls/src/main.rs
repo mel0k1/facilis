@@ -1,0 +1,34 @@
+#![no_std]
+#![no_main]
+
+use simplex_api::{exit, list, puts, Iter, KIND_DIR};
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    let mut buf = [0u8; 512];
+    let n = list(b"/", &mut buf);
+    if n == u64::MAX || n == 0 {
+        puts("ls: root fail\n");
+        exit(1)
+    }
+    for e in Iter::new(&buf, n as usize) {
+        if e.kind == KIND_DIR {
+            puts(e.name());
+            puts(":\n");
+            let mut sub = [0u8; 512];
+            let m = list(e.name_bytes(), &mut sub);
+            if m != u64::MAX {
+                for f in Iter::new(&sub, m as usize) {
+                    puts("  ");
+                    puts(f.name());
+                    puts("\n");
+                }
+            }
+        } else {
+            puts("  ");
+            puts(e.name());
+            puts("\n");
+        }
+    }
+    exit(0)
+}

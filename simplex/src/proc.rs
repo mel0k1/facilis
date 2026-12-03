@@ -20,6 +20,8 @@ const IDLE_STACK_SIZE: usize = 65536;
 const IMAGE_SIZE: u64 = 20 * 8;
 const RAX_OFFSET: u64 = 14 * 8;
 const PIPE_CAP: usize = 4096;
+const FD_READ: u8 = 1;
+const FD_WRITE: u8 = 2;
 
 static PROGRAMS: &[(&str, &[u8])] = &[(
     "init",
@@ -38,21 +40,35 @@ enum State {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum In {
+enum FdKind {
+    Closed,
     Keyboard,
+    Console,
     Pipe(u64),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Out {
-    Console,
-    Pipe(u64),
+#[derive(Clone, Copy)]
+struct FdEntry {
+    kind: FdKind,
+    rights: u8,
+}
+
+impl FdEntry {
+    fn closed() -> Self {
+        FdEntry { kind: FdKind::Closed, rights: 0 }
+    }
+    fn keyboard() -> Self {
+        FdEntry { kind: FdKind::Keyboard, rights: FD_READ }
+    }
+    fn console() -> Self {
+        FdEntry { kind: FdKind::Console, rights: FD_READ | FD_WRITE }
+    }
 }
 
 struct Pipe {
     buf: VecDeque<u8>,
     eof: bool,
-    write_owner: Option<u64>,
+    writers: u32,
 }
 
 static PIPES: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
@@ -68,8 +84,19 @@ pub struct Task {
     io_ptr: u64,
     io_cap: u64,
     io_done: u64,
-    fd_in: In,
-    fd_out: Out,
+    fds: Vec<FdEntry>,
+}
+
+impl Task {
+    fn alloc_fd(&mut self) -> u64 {
+        for i in 0..self.fds.len() {
+            if self.fds[i].kind == FdKind::Closed {
+                return i as u64;
+            }
+        }
+        self.fds.push(FdEntry::closed());
+        (self.fds.len() - 1) as u64
+    }
 }
 
 pub struct Scheduler {
@@ -247,8 +274,7 @@ fn create_task(blob: &[u8]) -> Task {
         io_ptr: 0,
         io_cap: 0,
         io_done: 0,
-        fd_in: In::Keyboard,
-        fd_out: Out::Console,
+        fds: alloc::vec![FdEntry::keyboard(), FdEntry::console(), FdEntry::console()],
     }
 }
 
@@ -285,7 +311,7 @@ pub fn pipe_create() -> u64 {
     ps.push(Pipe {
         buf: VecDeque::new(),
         eof: false,
-        write_owner: None,
+        writers: 0,
     });
     ps.len() as u64
 }
@@ -308,10 +334,10 @@ pub fn spawn_in(name: &[u8], handle: u64, mode: u64) -> u64 {
     let mut t = create_task(&blob);
     t.id = id;
     match mode {
-        0 => t.fd_in = In::Pipe(handle),
+        0 => t.fds[0] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_READ },
         1 => {
-            t.fd_out = Out::Pipe(handle);
-            PIPES.lock()[(handle - 1) as usize].write_owner = Some(id);
+            t.fds[1] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_WRITE };
+            PIPES.lock()[(handle - 1) as usize].writers += 1;
         }
         _ => {}
     }
@@ -401,6 +427,154 @@ pub fn key_wake() {
     s.tasks[idx].state = State::Ready;
     let id = s.tasks[idx].id;
     s.ready.push_back(id);
+}
+
+pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
+    let entry = {
+        let s = SCHED.lock();
+        let id = match s.current {
+            Some(i) => i,
+            None => return u64::MAX,
+        };
+        match s.tasks[id as usize].fds.get(fd as usize) {
+            Some(e) => *e,
+            None => return u64::MAX,
+        }
+    };
+    match entry.kind {
+        FdKind::Keyboard if entry.rights & FD_READ != 0 => {
+            match frame::keyboard::take(cap as usize) {
+                Some(data) => crate::mem::user_write(VirtAddr::new(ptr), &data)
+                    .map(|n| n as u64)
+                    .unwrap_or(u64::MAX),
+                None => block_for_key(ptr, cap),
+            }
+        }
+        FdKind::Pipe(h) if entry.rights & FD_READ != 0 => pipe_read(h, ptr, cap),
+        _ => u64::MAX,
+    }
+}
+
+pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
+    let entry = {
+        let s = SCHED.lock();
+        let id = match s.current {
+            Some(i) => i,
+            None => return u64::MAX,
+        };
+        match s.tasks[id as usize].fds.get(fd as usize) {
+            Some(e) => *e,
+            None => return u64::MAX,
+        }
+    };
+    match entry.kind {
+        FdKind::Console if entry.rights & FD_WRITE != 0 => {
+            match crate::mem::user_read(VirtAddr::new(ptr), len as usize) {
+                Some(data) => {
+                    frame::serial::write_bytes(&data);
+                    data.len() as u64
+                }
+                None => u64::MAX,
+            }
+        }
+        FdKind::Pipe(h) if entry.rights & FD_WRITE != 0 => pipe_write(h, ptr, len),
+        _ => u64::MAX,
+    }
+}
+
+pub fn fd_info(fd: u64) -> u64 {
+    let s = SCHED.lock();
+    let id = match s.current {
+        Some(i) => i,
+        None => return u64::MAX,
+    };
+    match s.tasks[id as usize].fds.get(fd as usize) {
+        Some(e) => match e.kind {
+            FdKind::Closed => 0,
+            FdKind::Keyboard => 1 | ((e.rights as u64) << 8),
+            FdKind::Console => 2 | ((e.rights as u64) << 8),
+            FdKind::Pipe(h) => 3 | ((e.rights as u64) << 8) | (h << 16),
+        },
+        None => u64::MAX,
+    }
+}
+
+pub fn fd_dup(fd: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let id = match s.current {
+        Some(i) => i,
+        None => return u64::MAX,
+    };
+    let e = match s.tasks[id as usize].fds.get(fd as usize) {
+        Some(e) if e.kind != FdKind::Closed => *e,
+        _ => return u64::MAX,
+    };
+    let new = s.tasks[id as usize].alloc_fd();
+    if let FdKind::Pipe(h) = e.kind {
+        if e.rights & FD_WRITE != 0 {
+            PIPES.lock()[(h - 1) as usize].writers += 1;
+        }
+    }
+    s.tasks[id as usize].fds[new as usize] = e;
+    new
+}
+
+fn wake_pipe_readers_locked(s: &mut Scheduler, h: u64) {
+    let idx = match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedPipeR(h)) {
+        Some(i) => i,
+        None => return,
+    };
+    let (ptr, cap, cr3, rsp) = {
+        let t = &s.tasks[idx];
+        (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
+    };
+    let data = {
+        let mut ps = PIPES.lock();
+        let p = &mut ps[(h - 1) as usize];
+        let n = p.buf.len().min(cap as usize);
+        p.buf.drain(..n).collect::<Vec<u8>>()
+    };
+    let res = crate::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
+        .map(|n| n as u64)
+        .unwrap_or(u64::MAX);
+    set_rax(rsp, res);
+    s.tasks[idx].state = State::Ready;
+    let id = s.tasks[idx].id;
+    s.ready.push_back(id);
+}
+
+fn pipe_writer_gone_locked(s: &mut Scheduler, h: u64) {
+    {
+        let mut ps = PIPES.lock();
+        let p = &mut ps[(h - 1) as usize];
+        p.writers = p.writers.saturating_sub(1);
+        if p.writers == 0 {
+            p.eof = true;
+        }
+    }
+    wake_pipe_readers_locked(s, h);
+}
+
+pub fn fd_close(fd: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let id = match s.current {
+        Some(i) => i,
+        None => return u64::MAX,
+    };
+    let e = match s.tasks[id as usize].fds.get(fd as usize) {
+        Some(e) => *e,
+        None => return u64::MAX,
+    };
+    if e.kind == FdKind::Closed {
+        return u64::MAX;
+    }
+    if let FdKind::Pipe(h) = e.kind {
+        if e.rights & FD_WRITE != 0 {
+            pipe_writer_gone_locked(&mut s, h);
+        }
+    }
+    s.tasks[id as usize].fds[fd as usize] = FdEntry::closed();
+    0
 }
 
 pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
@@ -555,24 +729,6 @@ fn deliver_reader(h: u64) {
     s.ready.push_back(id);
 }
 
-pub fn in_pipe() -> Option<u64> {
-    let s = SCHED.lock();
-    let id = s.current?;
-    match s.tasks[id as usize].fd_in {
-        In::Keyboard => None,
-        In::Pipe(h) => Some(h),
-    }
-}
-
-pub fn out_pipe() -> Option<u64> {
-    let s = SCHED.lock();
-    let id = s.current?;
-    match s.tasks[id as usize].fd_out {
-        Out::Console => None,
-        Out::Pipe(h) => Some(h),
-    }
-}
-
 pub fn yield_now() {
     let s = SCHED.lock();
     let id = s.current.expect("yield outside task");
@@ -586,42 +742,17 @@ pub fn exit_current(code: u64) -> ! {
     let mut s = SCHED.lock();
     let id = s.current.expect("no current task");
     s.tasks[id as usize].state = State::Done(code);
-    {
-        let mut ps = PIPES.lock();
-        for p in ps.iter_mut() {
-            if p.write_owner == Some(id) {
-                p.eof = true;
-            }
-        }
-        let eof_handles: Vec<u64> = ps
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.eof)
-            .map(|(i, _)| i as u64 + 1)
-            .collect();
-        for h in eof_handles {
-            let idx =
-                match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedPipeR(h)) {
-                    Some(i) => i,
-                    None => continue,
-                };
-            let (ptr, cap, cr3, rsp) = {
-                let t = &s.tasks[idx];
-                (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
-            };
-            let data = {
-                let p = &mut ps[(h - 1) as usize];
-                let n = p.buf.len().min(cap as usize);
-                p.buf.drain(..n).collect::<Vec<u8>>()
-            };
-            let res = crate::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
-                .map(|n| n as u64)
-                .unwrap_or(u64::MAX);
-            set_rax(rsp, res);
-            s.tasks[idx].state = State::Ready;
-            let tid = s.tasks[idx].id;
-            s.ready.push_back(tid);
-        }
+    let write_ends: Vec<u64> = s.tasks[id as usize]
+        .fds
+        .iter()
+        .filter(|e| matches!(e.kind, FdKind::Pipe(_)) && e.rights & FD_WRITE != 0)
+        .filter_map(|e| match e.kind {
+            FdKind::Pipe(h) => Some(h),
+            _ => None,
+        })
+        .collect();
+    for h in write_ends {
+        pipe_writer_gone_locked(&mut s, h);
     }
     for i in 0..s.tasks.len() {
         let blocked = matches!(s.tasks[i].state, State::BlockedOn(x) if x == id);

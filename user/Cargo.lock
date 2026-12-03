@@ -3,7 +3,21 @@
 version = 4
 
 [[package]]
+name = "facilis-cat"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-clock"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-fdump"
 version = "0.1.0"
 dependencies = [
  "simplex-api",
@@ -32,6 +46,20 @@ dependencies = [
 
 [[package]]
 name = "facilis-init"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-ls"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-probe"
 version = "0.1.0"
 dependencies = [
  "simplex-api",

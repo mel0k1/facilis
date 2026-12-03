@@ -1,4 +1,5 @@
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write;
 use x86_64::VirtAddr;
 
@@ -18,6 +19,11 @@ const SYS_GETPID: u64 = 8;
 const SYS_YIELD: u64 = 9;
 const SYS_SPAWNIN: u64 = 10;
 const SYS_PIPE: u64 = 11;
+const SYS_FDINFO: u64 = 12;
+const SYS_DUP: u64 = 13;
+const SYS_CLOSE: u64 = 14;
+const SYS_LIST: u64 = 15;
+const SYS_READFILE: u64 = 16;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
@@ -45,6 +51,11 @@ extern "sysv64" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, saved_r
             sys_spawnin(a1, a2, handle, mode)
         }
         SYS_PIPE => proc::pipe_create(),
+        SYS_FDINFO => proc::fd_info(a1),
+        SYS_DUP => proc::fd_dup(a1),
+        SYS_CLOSE => proc::fd_close(a1),
+        SYS_LIST => sys_list(a1, a2, a3),
+        SYS_READFILE => sys_readfile(a1, a2, a3),
         _ => ERR,
     }
 }
@@ -53,34 +64,14 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
     if ptr == 0 || len == 0 || len > MAX_IO {
         return ERR;
     }
-    if fd != 1 {
-        return ERR;
-    }
-    if let Some(h) = proc::out_pipe() {
-        return proc::pipe_write(h, ptr, len);
-    }
-    match mem::user_read(VirtAddr::new(ptr), len as usize) {
-        Some(data) => {
-            frame::serial::write_bytes(&data);
-            data.len() as u64
-        }
-        None => ERR,
-    }
+    proc::write_fd(fd, ptr, len)
 }
 
 fn sys_read(fd: u64, ptr: u64, cap: u64) -> u64 {
-    if fd != 0 || ptr == 0 || cap == 0 || cap > MAX_IO {
+    if ptr == 0 || cap == 0 || cap > MAX_IO {
         return ERR;
     }
-    if let Some(h) = proc::in_pipe() {
-        return proc::pipe_read(h, ptr, cap);
-    }
-    match frame::keyboard::take(cap as usize) {
-        Some(data) => mem::user_write(VirtAddr::new(ptr), &data)
-            .map(|n| n as u64)
-            .unwrap_or(ERR),
-        None => proc::block_for_key(ptr, cap),
-    }
+    proc::read_fd(fd, ptr, cap)
 }
 
 fn sys_clock(ptr: u64, cap: u64) -> u64 {
@@ -128,6 +119,67 @@ fn sys_wait(target: u64) -> u64 {
     }
 }
 
+fn unpack_buf(a3: u64) -> (u64, u64) {
+    (a3 & 0xFFFF_FFFF_FFFF, a3 >> 48)
+}
+
+fn sys_list(ptr: u64, len: u64, a3: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return ERR;
+    }
+    let (buf, cap) = unpack_buf(a3);
+    if buf == 0 || cap == 0 || cap > 65536 {
+        return ERR;
+    }
+    let path = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    let entries = match crate::fs::list(&path) {
+        Some(e) => e,
+        None => return ERR,
+    };
+    let mut out = Vec::new();
+    for (kind, name) in &entries {
+        out.push(*kind);
+        let end = name.iter().position(|&b| b == 0).unwrap_or(16);
+        out.extend_from_slice(&name[..end]);
+        out.push(0);
+    }
+    if out.len() as u64 > cap {
+        return ERR;
+    }
+    match mem::user_write(VirtAddr::new(buf), &out) {
+        Some(_) => entries.len() as u64,
+        None => ERR,
+    }
+}
+
+fn sys_readfile(ptr: u64, len: u64, a3: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return ERR;
+    }
+    let (buf, cap) = unpack_buf(a3);
+    if buf == 0 || cap == 0 || cap > MAX_IO {
+        return ERR;
+    }
+    let path = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    let data = match crate::fs::readfile(&path) {
+        Some(d) => d,
+        None => return ERR,
+    };
+    if data.len() as u64 > cap {
+        return ERR;
+    }
+    match mem::user_write(VirtAddr::new(buf), &data) {
+        Some(n) => n as u64,
+        None => ERR,
+    }
+}
+
 fn sys_info(ptr: u64, cap: u64) -> u64 {
     if ptr == 0 || cap == 0 {
         return ERR;
@@ -135,7 +187,7 @@ fn sys_info(ptr: u64, cap: u64) -> u64 {
     let mut s = String::new();
     let _ = write!(
         s,
-        "os       facilis 0.3.0\nkernel   simplex 0.3.0\nuptime   {} ms\n",
+        "os       facilis 0.4.0\nkernel   simplex 0.4.0\nuptime   {} ms\n",
         frame::legacy::uptime_ms()
     );
     let n = (cap as usize).min(s.len());

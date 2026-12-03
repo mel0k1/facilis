@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["api", "init", "fetch", "hello", "clock", "shell", "gen", "sum"]
+members = ["api", "init", "fetch", "hello", "clock", "shell", "gen", "sum", "fdump", "probe", "ls", "cat"]
 
 [profile.release]
 panic = "abort"
