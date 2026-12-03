@@ -158,7 +158,7 @@ extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, err: 
         "double fault at {:#x} rsp {:#x} cs {:#x}",
         frame.instruction_pointer.as_u64(),
         frame.stack_pointer.as_u64(),
-        frame.code_segment()
+        frame.code_segment.0
     );
     halt("double fault");
 }
