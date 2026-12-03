@@ -13,6 +13,8 @@ pub const SYS_CLOCK: u64 = 6;
 pub const SYS_SLEEP: u64 = 7;
 pub const SYS_GETPID: u64 = 8;
 pub const SYS_YIELD: u64 = 9;
+pub const SYS_SPAWNIN: u64 = 10;
+pub const SYS_PIPE: u64 = 11;
 
 fn sys3(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     let ret;
@@ -61,6 +63,19 @@ pub fn yield_now() -> u64 {
 
 pub fn spawn(name: &[u8]) -> u64 {
     sys3(SYS_SPAWN, name.as_ptr() as u64, name.len() as u64, 0)
+}
+
+pub fn spawn_in(name: &[u8], handle: u64, mode: u64) -> u64 {
+    sys3(
+        SYS_SPAWNIN,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        handle | (mode << 32),
+    )
+}
+
+pub fn pipe() -> u64 {
+    sys3(SYS_PIPE, 0, 0, 0)
 }
 
 pub fn wait(pid: u64) -> u64 {

@@ -1,3 +1,4 @@
+pub mod ata;
 pub mod keyboard;
 pub mod legacy;
 pub mod rtc;

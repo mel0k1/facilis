@@ -16,6 +16,8 @@ const SYS_CLOCK: u64 = 6;
 const SYS_SLEEP: u64 = 7;
 const SYS_GETPID: u64 = 8;
 const SYS_YIELD: u64 = 9;
+const SYS_SPAWNIN: u64 = 10;
+const SYS_PIPE: u64 = 11;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
@@ -37,13 +39,25 @@ extern "sysv64" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, saved_r
             proc::yield_now();
             0
         }
+        SYS_SPAWNIN => {
+            let handle = a3 & 0xFFFF_FFFF;
+            let mode = a3 >> 32;
+            sys_spawnin(a1, a2, handle, mode)
+        }
+        SYS_PIPE => proc::pipe_create(),
         _ => ERR,
     }
 }
 
-fn sys_write(_fd: u64, ptr: u64, len: u64) -> u64 {
+fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
     if ptr == 0 || len == 0 || len > MAX_IO {
         return ERR;
+    }
+    if fd != 1 {
+        return ERR;
+    }
+    if let Some(h) = proc::out_pipe() {
+        return proc::pipe_write(h, ptr, len);
     }
     match mem::user_read(VirtAddr::new(ptr), len as usize) {
         Some(data) => {
@@ -57,6 +71,9 @@ fn sys_write(_fd: u64, ptr: u64, len: u64) -> u64 {
 fn sys_read(fd: u64, ptr: u64, cap: u64) -> u64 {
     if fd != 0 || ptr == 0 || cap == 0 || cap > MAX_IO {
         return ERR;
+    }
+    if let Some(h) = proc::in_pipe() {
+        return proc::pipe_read(h, ptr, cap);
     }
     match frame::keyboard::take(cap as usize) {
         Some(data) => mem::user_write(VirtAddr::new(ptr), &data)
@@ -90,6 +107,16 @@ fn sys_spawn(ptr: u64, len: u64) -> u64 {
     }
 }
 
+fn sys_spawnin(ptr: u64, len: u64, handle: u64, mode: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 || handle == 0 || mode > 1 {
+        return 0;
+    }
+    match mem::user_read(VirtAddr::new(ptr), len as usize) {
+        Some(name) => proc::spawn_in(&name, handle, mode),
+        None => 0,
+    }
+}
+
 fn sys_wait(target: u64) -> u64 {
     let current = proc::current_id();
     if current == u64::MAX {
@@ -108,7 +135,7 @@ fn sys_info(ptr: u64, cap: u64) -> u64 {
     let mut s = String::new();
     let _ = write!(
         s,
-        "os       facilis 0.2.0\nkernel   simplex 0.2.0\nuptime   {} ms\n",
+        "os       facilis 0.3.0\nkernel   simplex 0.3.0\nuptime   {} ms\n",
         frame::legacy::uptime_ms()
     );
     let n = (cap as usize).min(s.len());

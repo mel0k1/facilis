@@ -2,7 +2,6 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use alloc::alloc::{alloc as raw_alloc, Layout};
-use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::{Page, PhysFrame, Size4KiB};
@@ -20,38 +19,43 @@ const KSTACK_SIZE: usize = 65536;
 const IDLE_STACK_SIZE: usize = 65536;
 const IMAGE_SIZE: u64 = 20 * 8;
 const RAX_OFFSET: u64 = 14 * 8;
+const PIPE_CAP: usize = 4096;
 
-static PROGRAMS: &[(&str, &[u8])] = &[
-    (
-        "init",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/embed/init")),
-    ),
-    (
-        "fetch",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/embed/fetch")),
-    ),
-    (
-        "hello",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/embed/hello")),
-    ),
-    (
-        "clock",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/embed/clock")),
-    ),
-    (
-        "shell",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/embed/shell")),
-    ),
-];
+static PROGRAMS: &[(&str, &[u8])] = &[(
+    "init",
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/embed/init")),
+)];
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
     Ready,
     BlockedOn(u64),
     BlockedKey,
+    BlockedPipeR(u64),
+    BlockedPipeW(u64),
     Sleeping(u64),
     Done(u64),
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum In {
+    Keyboard,
+    Pipe(u64),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Out {
+    Console,
+    Pipe(u64),
+}
+
+struct Pipe {
+    buf: VecDeque<u8>,
+    eof: bool,
+    write_owner: Option<u64>,
+}
+
+static PIPES: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
 
 pub struct Task {
     id: u64,
@@ -63,6 +67,9 @@ pub struct Task {
     kstack_top: u64,
     io_ptr: u64,
     io_cap: u64,
+    io_done: u64,
+    fd_in: In,
+    fd_out: Out,
 }
 
 pub struct Scheduler {
@@ -187,7 +194,17 @@ fn programs_blob(name: &[u8]) -> Option<&'static [u8]> {
         .map(|(_, b)| *b)
 }
 
-fn create_task(blob: &'static [u8]) -> Task {
+fn load_blob(name: &[u8]) -> Option<Vec<u8>> {
+    if let Some(b) = crate::fs::load(name) {
+        return Some(b);
+    }
+    if name == b"init" {
+        return Some(programs_blob(b"init").expect("init program missing").to_vec());
+    }
+    None
+}
+
+fn create_task(blob: &[u8]) -> Task {
     let space = AddressSpace::new();
     let entry = elf::load(blob, &space).expect("bad elf");
     for i in 1..=USER_STACK_PAGES {
@@ -229,10 +246,13 @@ fn create_task(blob: &'static [u8]) -> Task {
         kstack_top,
         io_ptr: 0,
         io_cap: 0,
+        io_done: 0,
+        fd_in: In::Keyboard,
+        fd_out: Out::Console,
     }
 }
 
-fn push_task(blob: &'static [u8]) -> u64 {
+fn push_task(blob: &[u8]) -> u64 {
     let mut s = SCHED.lock();
     let id = s.next_id;
     s.next_id += 1;
@@ -245,19 +265,59 @@ fn push_task(blob: &'static [u8]) -> u64 {
 
 pub fn boot() -> ! {
     unsafe { stubs::init_fp() };
-    let blob = programs_blob(b"init").expect("init program missing");
+    let blob = load_blob(b"init").expect("init program missing");
     log!("starting init");
-    push_task(blob);
+    push_task(&blob);
     loop {
         schedule_switch();
     }
 }
 
 pub fn spawn(name: &[u8]) -> u64 {
-    match programs_blob(name) {
-        Some(blob) => push_task(blob),
+    match load_blob(name) {
+        Some(blob) => push_task(&blob),
         None => 0,
     }
+}
+
+pub fn pipe_create() -> u64 {
+    let mut ps = PIPES.lock();
+    ps.push(Pipe {
+        buf: VecDeque::new(),
+        eof: false,
+        write_owner: None,
+    });
+    ps.len() as u64
+}
+
+pub fn spawn_in(name: &[u8], handle: u64, mode: u64) -> u64 {
+    let ok = {
+        let ps = PIPES.lock();
+        handle > 0 && (handle as usize) <= ps.len()
+    };
+    if !ok {
+        return 0;
+    }
+    let blob = match load_blob(name) {
+        Some(b) => b,
+        None => return 0,
+    };
+    let mut s = SCHED.lock();
+    let id = s.next_id;
+    s.next_id += 1;
+    let mut t = create_task(&blob);
+    t.id = id;
+    match mode {
+        0 => t.fd_in = In::Pipe(handle),
+        1 => {
+            t.fd_out = Out::Pipe(handle);
+            PIPES.lock()[(handle - 1) as usize].write_owner = Some(id);
+        }
+        _ => {}
+    }
+    s.tasks.push(t);
+    s.ready.push_back(id);
+    id
 }
 
 pub fn wait(target: u64, current: u64) -> Result<u64, ()> {
@@ -312,6 +372,7 @@ pub fn block_for_key(ptr: u64, cap: u64) -> ! {
         let t = &mut s.tasks[id as usize];
         t.io_ptr = ptr;
         t.io_cap = cap;
+        t.io_done = 0;
         t.state = State::BlockedKey;
     }
     drop(s);
@@ -342,6 +403,176 @@ pub fn key_wake() {
     s.ready.push_back(id);
 }
 
+pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
+    let empty_eof = {
+        let mut ps = PIPES.lock();
+        let p = &mut ps[(h - 1) as usize];
+        if p.buf.is_empty() {
+            p.eof
+        } else {
+            let n = p.buf.len().min(cap as usize);
+            let data: Vec<u8> = p.buf.drain(..n).collect();
+            drop(ps);
+            let res = crate::mem::user_write(VirtAddr::new(ptr), &data)
+                .map(|k| k as u64)
+                .unwrap_or(u64::MAX);
+            if res != u64::MAX {
+                complete_writer(h);
+            }
+            return res;
+        }
+    };
+    if empty_eof {
+        return 0;
+    }
+    let mut s = SCHED.lock();
+    let id = s.current.expect("read outside task");
+    {
+        let t = &mut s.tasks[id as usize];
+        t.io_ptr = ptr;
+        t.io_cap = cap;
+        t.io_done = 0;
+        t.state = State::BlockedPipeR(h);
+    }
+    drop(s);
+    loop {
+        schedule_switch();
+    }
+}
+
+pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
+    let wrote = {
+        let mut ps = PIPES.lock();
+        let p = &mut ps[(h - 1) as usize];
+        let free = (PIPE_CAP - p.buf.len()) as u64;
+        let n = free.min(len);
+        if n == 0 {
+            0
+        } else {
+            match crate::mem::user_read(VirtAddr::new(ptr), n as usize) {
+                Some(data) => {
+                    let l = data.len() as u64;
+                    p.buf.extend(data);
+                    l
+                }
+                None => u64::MAX,
+            }
+        }
+    };
+    if wrote == u64::MAX {
+        return u64::MAX;
+    }
+    deliver_reader(h);
+    if wrote < len {
+        let mut s = SCHED.lock();
+        let id = s.current.expect("write outside task");
+        {
+            let t = &mut s.tasks[id as usize];
+            t.io_ptr = ptr + wrote;
+            t.io_cap = len - wrote;
+            t.io_done = wrote;
+            t.state = State::BlockedPipeW(h);
+        }
+        drop(s);
+        loop {
+            schedule_switch();
+        }
+    }
+    wrote
+}
+
+fn complete_writer(h: u64) {
+    let mut s = SCHED.lock();
+    let idx = match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedPipeW(h)) {
+        Some(i) => i,
+        None => return,
+    };
+    let (ptr, cap, done, cr3, rsp) = {
+        let t = &s.tasks[idx];
+        (t.io_ptr, t.io_cap, t.io_done, t.cr3, t.saved_rsp)
+    };
+    let wrote = {
+        let mut ps = PIPES.lock();
+        let p = &mut ps[(h - 1) as usize];
+        let free = (PIPE_CAP - p.buf.len()) as u64;
+        let m = free.min(cap);
+        if m == 0 {
+            0
+        } else {
+            match crate::mem::user_read_in(cr3, VirtAddr::new(ptr), m as usize) {
+                Some(data) => {
+                    let l = data.len() as u64;
+                    p.buf.extend(data);
+                    l
+                }
+                None => u64::MAX,
+            }
+        }
+    };
+    if wrote == u64::MAX {
+        set_rax(rsp, u64::MAX);
+        s.tasks[idx].state = State::Ready;
+        let id = s.tasks[idx].id;
+        s.ready.push_back(id);
+    } else if wrote > 0 {
+        let total = done + wrote;
+        if wrote >= cap {
+            set_rax(rsp, total);
+            s.tasks[idx].state = State::Ready;
+            let id = s.tasks[idx].id;
+            s.ready.push_back(id);
+        } else {
+            let t = &mut s.tasks[idx];
+            t.io_ptr += wrote;
+            t.io_cap -= wrote;
+            t.io_done = total;
+        }
+    }
+}
+
+fn deliver_reader(h: u64) {
+    let mut s = SCHED.lock();
+    let idx = match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedPipeR(h)) {
+        Some(i) => i,
+        None => return,
+    };
+    let (ptr, cap, cr3, rsp) = {
+        let t = &s.tasks[idx];
+        (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
+    };
+    let data = {
+        let mut ps = PIPES.lock();
+        let p = &mut ps[(h - 1) as usize];
+        let n = p.buf.len().min(cap as usize);
+        p.buf.drain(..n).collect::<Vec<u8>>()
+    };
+    let res = crate::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
+        .map(|n| n as u64)
+        .unwrap_or(u64::MAX);
+    set_rax(rsp, res);
+    s.tasks[idx].state = State::Ready;
+    let id = s.tasks[idx].id;
+    s.ready.push_back(id);
+}
+
+pub fn in_pipe() -> Option<u64> {
+    let s = SCHED.lock();
+    let id = s.current?;
+    match s.tasks[id as usize].fd_in {
+        In::Keyboard => None,
+        In::Pipe(h) => Some(h),
+    }
+}
+
+pub fn out_pipe() -> Option<u64> {
+    let s = SCHED.lock();
+    let id = s.current?;
+    match s.tasks[id as usize].fd_out {
+        Out::Console => None,
+        Out::Pipe(h) => Some(h),
+    }
+}
+
 pub fn yield_now() {
     let s = SCHED.lock();
     let id = s.current.expect("yield outside task");
@@ -355,6 +586,43 @@ pub fn exit_current(code: u64) -> ! {
     let mut s = SCHED.lock();
     let id = s.current.expect("no current task");
     s.tasks[id as usize].state = State::Done(code);
+    {
+        let mut ps = PIPES.lock();
+        for p in ps.iter_mut() {
+            if p.write_owner == Some(id) {
+                p.eof = true;
+            }
+        }
+        let eof_handles: Vec<u64> = ps
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.eof)
+            .map(|(i, _)| i as u64 + 1)
+            .collect();
+        for h in eof_handles {
+            let idx =
+                match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedPipeR(h)) {
+                    Some(i) => i,
+                    None => continue,
+                };
+            let (ptr, cap, cr3, rsp) = {
+                let t = &s.tasks[idx];
+                (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
+            };
+            let data = {
+                let p = &mut ps[(h - 1) as usize];
+                let n = p.buf.len().min(cap as usize);
+                p.buf.drain(..n).collect::<Vec<u8>>()
+            };
+            let res = crate::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
+                .map(|n| n as u64)
+                .unwrap_or(u64::MAX);
+            set_rax(rsp, res);
+            s.tasks[idx].state = State::Ready;
+            let tid = s.tasks[idx].id;
+            s.ready.push_back(tid);
+        }
+    }
     for i in 0..s.tasks.len() {
         let blocked = matches!(s.tasks[i].state, State::BlockedOn(x) if x == id);
         if blocked {

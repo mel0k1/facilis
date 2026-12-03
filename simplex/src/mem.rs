@@ -193,6 +193,25 @@ pub fn user_read(virt: VirtAddr, len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub fn user_read_in(p4: PhysFrame<Size4KiB>, virt: VirtAddr, len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    let mut addr = virt.as_u64();
+    let mut left = len as u64;
+    while left > 0 {
+        let page_off = addr & 0xFFF;
+        let n = (4096 - page_off).min(left);
+        let (phys, flags) = tables::translate_at(p4, VirtAddr::new(addr))?;
+        if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+            return None;
+        }
+        let p = tables::phys_to_virt(phys).as_u64() as *const u8;
+        out.extend_from_slice(unsafe { core::slice::from_raw_parts(p, n as usize) });
+        addr += n;
+        left -= n;
+    }
+    Some(out)
+}
+
 pub fn user_write(virt: VirtAddr, bytes: &[u8]) -> Option<usize> {
     let mut addr = virt.as_u64();
     let mut done = 0usize;

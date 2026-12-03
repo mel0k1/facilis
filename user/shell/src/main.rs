@@ -1,9 +1,9 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{exit, putnum, puts, read, spawn, wait, write};
+use simplex_api::{exit, pipe, putnum, puts, read, spawn, spawn_in, wait, write};
 
-const CMDS: &[&[u8]] = &[b"hello", b"fetch", b"clock"];
+const CMDS: &[&[u8]] = &[b"hello", b"fetch", b"clock", b"gen", b"sum"];
 
 fn read_char() -> u8 {
     let mut b = [0u8; 1];
@@ -43,6 +43,23 @@ pub extern "C" fn _start() -> ! {
         let cmd = &line[..len];
         if cmd == b"exit" {
             exit(0)
+        }
+        if cmd == b"pipe" {
+            let h = pipe();
+            if h == 0 {
+                puts("shell: pipe failed\n");
+                continue;
+            }
+            let w = spawn_in(b"gen", h, 1);
+            let r = spawn_in(b"sum", h, 0);
+            if w == 0 || r == 0 {
+                puts("shell: spawn failed\n");
+                continue;
+            }
+            wait(w);
+            wait(r);
+            puts("[shell] pipe done\n");
+            continue;
         }
         if CMDS.iter().any(|c| *c == cmd) {
             let pid = spawn(cmd);

@@ -17,6 +17,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-gen"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-hello"
 version = "0.1.0"
 dependencies = [
@@ -32,6 +39,13 @@ dependencies = [
 
 [[package]]
 name = "facilis-shell"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-sum"
 version = "0.1.0"
 dependencies = [
  "simplex-api",

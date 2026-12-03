@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod elf;
 mod frame;
+mod fs;
 mod mem;
 mod proc;
 mod syscall;
@@ -44,6 +45,12 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     log!("heap ready");
     frame::legacy::init();
     log!("timers ready");
+    if frame::ata::init() {
+        log!("ata ready");
+        fs::init();
+    } else {
+        log!("ata: no drive, only embedded programs");
+    }
     let cr4 = x86_64::registers::control::Cr4::read();
     unsafe {
         x86_64::registers::control::Cr4::write(

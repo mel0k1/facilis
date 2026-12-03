@@ -24,12 +24,16 @@ jobs:
           wait || true
           cat qemu.log
           grep -q "simplex framekernel boot" qemu.log
+          grep -q "\[simplex\] ata ready" qemu.log
+          grep -q "\[simplex\] disk: 6 programs" qemu.log
           grep -q "facilis init: starting fetch" qemu.log
           grep -q ":@@@@@%-" qemu.log
           grep -q "facilis init: fetch exited with 0" qemu.log
           grep -q "hello: pid " qemu.log
           grep -qE "20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}" qemu.log
           grep -q "facilis shell ready" qemu.log
+          grep -q "sum: 15" qemu.log
+          grep -q "\[shell\] pipe done" qemu.log
           grep -q "\[shell\] exit 0" qemu.log
           grep -q "facilis init: shell exited with 0" qemu.log
           grep -q "no runnable tasks, halting" qemu.log
