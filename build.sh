@@ -6,8 +6,9 @@ ROOT=$PWD
 IMAGE=$ROOT/build/facilis.img
 (cd user && RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/link.ld" cargo build --release --target "$PWD/x86_64-facilis.json")
 mkdir -p simplex/embed
-cp user/target/x86_64-facilis/release/init simplex/embed/init
-cp user/target/x86_64-facilis/release/fetch simplex/embed/fetch
+for prog in init fetch hello clock shell; do
+    cp user/target/x86_64-facilis/release/$prog simplex/embed/$prog
+done
 (cd simplex && RUSTFLAGS="-Z unstable-options" cargo build)
 mkdir -p build
 KERNEL=$ROOT/target/x86_64-simplex/debug/simplex

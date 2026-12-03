@@ -1,0 +1,34 @@
+import socket
+import sys
+import time
+
+sock_path = sys.argv[1]
+
+
+def type_keys(sock, keys):
+    for k in keys:
+        sock.sendall(f"sendkey {k}\n".encode())
+        time.sleep(0.15)
+        try:
+            sock.settimeout(0.2)
+            sock.recv(4096)
+        except (socket.timeout, BlockingIOError):
+            pass
+
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+s.settimeout(0.5)
+time.sleep(1)
+try:
+    s.recv(4096)
+except socket.timeout:
+    pass
+time.sleep(6)
+type_keys(s, list("hello") + ["ret"])
+time.sleep(2)
+type_keys(s, list("clock") + ["ret"])
+time.sleep(4)
+type_keys(s, list("exit") + ["ret"])
+time.sleep(2)
+s.close()

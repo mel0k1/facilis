@@ -1,4 +1,6 @@
+pub mod keyboard;
 pub mod legacy;
+pub mod rtc;
 pub mod serial;
 pub mod stubs;
 pub mod tables;
@@ -24,6 +26,8 @@ static mut GDT: Option<GlobalDescriptorTable> = None;
 static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 static USER_CS_SEL: AtomicU16 = AtomicU16::new(0);
 static USER_SS_SEL: AtomicU16 = AtomicU16::new(0);
+static KCS_SEL: AtomicU16 = AtomicU16::new(0);
+static KSS_SEL: AtomicU16 = AtomicU16::new(0);
 
 pub fn user_cs() -> u16 {
     USER_CS_SEL.load(Ordering::Relaxed)
@@ -31,6 +35,14 @@ pub fn user_cs() -> u16 {
 
 pub fn user_ss() -> u16 {
     USER_SS_SEL.load(Ordering::Relaxed)
+}
+
+pub fn kernel_cs() -> u16 {
+    KCS_SEL.load(Ordering::Relaxed)
+}
+
+pub fn kernel_ss() -> u16 {
+    KSS_SEL.load(Ordering::Relaxed)
 }
 
 pub fn set_kernel_stack(top: VirtAddr) {
@@ -69,6 +81,7 @@ fn stub_addr(f: unsafe extern "C" fn()) -> VirtAddr {
 unsafe extern "C" {
     fn syscall_stub();
     fn timer_stub();
+    fn keyboard_stub();
 }
 
 pub fn init_protection() {
@@ -113,6 +126,8 @@ pub fn init_protection() {
     }
     USER_CS_SEL.store(uc.0 | 3, Ordering::Relaxed);
     USER_SS_SEL.store(ud.0 | 3, Ordering::Relaxed);
+    KCS_SEL.store(kc.0, Ordering::Relaxed);
+    KSS_SEL.store(kd.0, Ordering::Relaxed);
     let idt = unsafe { &mut *core::ptr::addr_of_mut!(IDT) };
     idt.breakpoint.set_handler_fn(breakpoint_handler);
     idt.page_fault.set_handler_fn(page_fault_handler);
@@ -122,6 +137,7 @@ pub fn init_protection() {
             .set_handler_fn(double_fault_handler)
             .set_stack_index(0);
         idt[0x20].set_handler_addr(stub_addr(timer_stub));
+        idt[0x21].set_handler_addr(stub_addr(keyboard_stub));
         idt[0x80]
             .set_handler_addr(stub_addr(syscall_stub))
             .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
@@ -156,7 +172,7 @@ extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, err: u64) {
     halt("general protection fault");
 }
 
-extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, err: u64) -> ! {
+extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _err: u64) -> ! {
     log!(
         "double fault at {:#x} rsp {:#x} cs {:#x}",
         frame.instruction_pointer.as_u64(),

@@ -2,8 +2,7 @@ use alloc::string::String;
 use core::fmt::Write;
 use x86_64::VirtAddr;
 
-use crate::frame::legacy;
-use crate::frame::serial;
+use crate::frame;
 use crate::mem;
 use crate::proc;
 
@@ -12,6 +11,11 @@ const SYS_EXIT: u64 = 1;
 const SYS_SPAWN: u64 = 2;
 const SYS_WAIT: u64 = 3;
 const SYS_INFO: u64 = 4;
+const SYS_READ: u64 = 5;
+const SYS_CLOCK: u64 = 6;
+const SYS_SLEEP: u64 = 7;
+const SYS_GETPID: u64 = 8;
+const SYS_YIELD: u64 = 9;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
@@ -25,6 +29,14 @@ extern "sysv64" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, saved_r
         SYS_SPAWN => sys_spawn(a1, a2),
         SYS_WAIT => sys_wait(a1),
         SYS_INFO => sys_info(a1, a2),
+        SYS_READ => sys_read(a1, a2, a3),
+        SYS_CLOCK => sys_clock(a1, a2),
+        SYS_SLEEP => proc::sleep_for(a1),
+        SYS_GETPID => proc::current_id(),
+        SYS_YIELD => {
+            proc::yield_now();
+            0
+        }
         _ => ERR,
     }
 }
@@ -35,19 +47,36 @@ fn sys_write(_fd: u64, ptr: u64, len: u64) -> u64 {
     }
     match mem::user_read(VirtAddr::new(ptr), len as usize) {
         Some(data) => {
-            serial::write_bytes(&data);
+            frame::serial::write_bytes(&data);
             data.len() as u64
         }
-        None => {
-            let (p4, _) = x86_64::registers::control::Cr3::read();
-            crate::log!(
-                "write fail ptr {:#x} cr3 {:#x}",
-                ptr,
-                p4.start_address().as_u64()
-            );
-            mem::tables_dump(VirtAddr::new(ptr));
-            ERR
-        }
+        None => ERR,
+    }
+}
+
+fn sys_read(fd: u64, ptr: u64, cap: u64) -> u64 {
+    if fd != 0 || ptr == 0 || cap == 0 || cap > MAX_IO {
+        return ERR;
+    }
+    match frame::keyboard::take(cap as usize) {
+        Some(data) => mem::user_write(VirtAddr::new(ptr), &data)
+            .map(|n| n as u64)
+            .unwrap_or(ERR),
+        None => proc::block_for_key(ptr, cap),
+    }
+}
+
+fn sys_clock(ptr: u64, cap: u64) -> u64 {
+    if ptr == 0 || cap == 0 {
+        return ERR;
+    }
+    let (y, mo, d, h, mi, s) = frame::rtc::datetime();
+    let mut out = String::new();
+    let _ = write!(out, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}\n", y, mo, d, h, mi, s);
+    let n = (cap as usize).min(out.len());
+    match mem::user_write(VirtAddr::new(ptr), &out.as_bytes()[..n]) {
+        Some(k) => k as u64,
+        None => ERR,
     }
 }
 
@@ -79,8 +108,8 @@ fn sys_info(ptr: u64, cap: u64) -> u64 {
     let mut s = String::new();
     let _ = write!(
         s,
-        "os       facilis 0.1.0\nkernel   simplex 0.1.0\nuptime   {} ms\n",
-        legacy::uptime_ms()
+        "os       facilis 0.2.0\nkernel   simplex 0.2.0\nuptime   {} ms\n",
+        frame::legacy::uptime_ms()
     );
     let n = (cap as usize).min(s.len());
     match mem::user_write(VirtAddr::new(ptr), &s.as_bytes()[..n]) {

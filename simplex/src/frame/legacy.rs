@@ -13,7 +13,7 @@ pub fn init() {
     let mut master_mask: Port<u8> = Port::new(0x21);
     let mut slave_mask: Port<u8> = Port::new(0xA1);
     unsafe {
-        master_mask.write(0b1111_1010u8);
+        master_mask.write(0b1111_1000u8);
         slave_mask.write(0xFFu8);
     }
     let mut cmd: Port<u8> = Port::new(0x43);
@@ -29,6 +29,12 @@ pub fn init() {
 pub fn eoi_timer() {
     unsafe {
         (*core::ptr::addr_of_mut!(PICS)).notify_end_of_interrupt(0x20);
+    }
+}
+
+pub fn eoi_keyboard() {
+    unsafe {
+        (*core::ptr::addr_of_mut!(PICS)).notify_end_of_interrupt(0x21);
     }
 }
 

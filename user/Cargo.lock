@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "facilis-clock"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-fetch"
 version = "0.1.0"
 dependencies = [
@@ -10,7 +17,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-hello"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-init"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-shell"
 version = "0.1.0"
 dependencies = [
  "simplex-api",

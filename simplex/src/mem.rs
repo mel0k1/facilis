@@ -213,6 +213,30 @@ pub fn user_write(virt: VirtAddr, bytes: &[u8]) -> Option<usize> {
     Some(done)
 }
 
+pub fn user_write_in(
+    p4: PhysFrame<Size4KiB>,
+    virt: VirtAddr,
+    bytes: &[u8],
+) -> Option<usize> {
+    let mut addr = virt.as_u64();
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let page_off = addr & 0xFFF;
+        let n = (4096 - page_off).min((bytes.len() - done) as u64);
+        let (phys, flags) = tables::translate_at(p4, VirtAddr::new(addr))?;
+        if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+            return None;
+        }
+        let p = tables::phys_to_virt(phys).as_u64() as *mut u8;
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr().add(done), p, n as usize);
+        }
+        addr += n;
+        done += n as usize;
+    }
+    Some(done)
+}
+
 pub fn tables_dump(virt: VirtAddr) {
     let (p4, _) = Cr3::read();
     tables::walk_dump(p4, virt);
