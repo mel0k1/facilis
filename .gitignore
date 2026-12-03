@@ -1,0 +1,5 @@
+target
+build
+simplex/embed
+*.img
+qemu.log
