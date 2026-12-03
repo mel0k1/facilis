@@ -71,6 +71,12 @@ pub fn init_protection() {
         (*core::ptr::addr_of_mut!(TSS)).interrupt_stack_table[0] =
             VirtAddr::from_ptr(&*core::ptr::addr_of!(DOUBLE_FAULT_STACK)) + 8192;
     }
+    unsafe {
+        core::ptr::write(
+            core::ptr::addr_of_mut!(GDT),
+            Some(GlobalDescriptorTable::new()),
+        );
+    }
     let gdt = unsafe { (&mut *core::ptr::addr_of_mut!(GDT)).as_mut().unwrap() };
     let kc = gdt.append(Descriptor::kernel_code_segment());
     let kd = gdt.append(Descriptor::kernel_data_segment());
