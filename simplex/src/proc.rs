@@ -86,6 +86,12 @@ pub fn schedule_switch() -> ! {
                 }
             },
         };
+        if let Some(c) = prev {
+            if c != idx as u64 && s.tasks[c as usize].state == State::Ready {
+                s.ready.push_back(c as u64);
+                crate::log!("preempt {} back after {}", c, idx);
+            }
+        }
         let prev_fpu = prev.map(|c| s.tasks[c as usize].fpu.as_ptr() as *mut u8);
         let next_fpu = s.tasks[idx].fpu.as_ptr() as *mut u8;
         let same_task = prev == Some(idx as u64);
