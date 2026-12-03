@@ -33,13 +33,23 @@ fn kernel_start(boot_info: &'static mut BootInfo) -> ! {
     };
     frame::tables::set_offset(offset);
     mem::frames_init(&boot_info.memory_regions);
+    log!("frames ready");
     mem::heap_init();
+    log!("heap ready");
     frame::legacy::init();
+    log!("timers ready");
     frame::init_protection();
+    log!("protection ready");
     proc::boot();
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    if let Some(loc) = info.location() {
+        log!("panic at {}:{}:{}", loc.file(), loc.line(), loc.column());
+    }
+    if let Some(msg) = info.message() {
+        log!("panic: {}", msg);
+    }
     frame::halt("kernel panic")
 }
