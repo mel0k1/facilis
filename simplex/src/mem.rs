@@ -139,25 +139,20 @@ impl AddressSpace {
         let k3t = tables::ptable(base_t[KERNEL_P4_INDEX].addr());
         let p3 = alloc_frame().expect("out of frames for address space");
         let t3 = tables::ptable(p3.start_address());
-        for i in 0..512 {
-            t3[i].set_addr(
-                k3t[i].addr(),
-                k3t[i].flags() | PageTableFlags::USER_ACCESSIBLE,
-            );
-        }
-        t[KERNEL_P4_INDEX].set_addr(
-            p3.start_address(),
-            base_t[KERNEL_P4_INDEX].flags() | PageTableFlags::USER_ACCESSIBLE,
-        );
+        unsafe { core::ptr::write_bytes(t3 as *mut PageTable, 0, 1) };
         let p2 = alloc_frame().expect("out of frames for address space");
         let t2 = tables::ptable(p2.start_address());
+        unsafe { core::ptr::write_bytes(t2 as *mut PageTable, 0, 1) };
+        let img = ((crate::kernel_run as usize as u64) >> 21) as usize & 0x1FF;
         let k2t = tables::ptable(k3t[0].addr());
-        for i in 0..512 {
-            t2[i].set_addr(k2t[i].addr(), k2t[i].flags());
-        }
+        t2[img].set_addr(k2t[img].addr(), k2t[img].flags());
         t3[0].set_addr(
             p2.start_address(),
             k3t[0].flags() | PageTableFlags::USER_ACCESSIBLE,
+        );
+        t[KERNEL_P4_INDEX].set_addr(
+            p3.start_address(),
+            base_t[KERNEL_P4_INDEX].flags() | PageTableFlags::USER_ACCESSIBLE,
         );
         AddressSpace { p4 }
     }
