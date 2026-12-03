@@ -120,10 +120,10 @@ core::arch::global_asm!(
 pub struct FpuArea(pub [u8; 512]);
 
 #[no_mangle]
-pub static FPU_SCRATCH: FpuArea = FpuArea([0; 512]);
+pub static mut FPU_SCRATCH: FpuArea = FpuArea([0; 512]);
 
 pub fn scratch_ptr() -> *mut u8 {
-    &FPU_SCRATCH as *const FpuArea as *mut u8
+    core::ptr::addr_of_mut!(FPU_SCRATCH) as *mut u8
 }
 
 unsafe extern "C" {

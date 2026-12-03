@@ -18,8 +18,8 @@ use x86_64::VirtAddr;
 struct AlignedStack<const N: usize>([u8; N]);
 
 static mut TSS: TaskStateSegment = TaskStateSegment::new();
-static DOUBLE_FAULT_STACK: AlignedStack<8192> = AlignedStack([0; 8192]);
-static BOOT_STACK: AlignedStack<65536> = AlignedStack([0; 65536]);
+static mut DOUBLE_FAULT_STACK: AlignedStack<8192> = AlignedStack([0; 8192]);
+static mut BOOT_STACK: AlignedStack<65536> = AlignedStack([0; 65536]);
 static mut GDT: Option<GlobalDescriptorTable> = None;
 static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 static USER_CS_SEL: AtomicU16 = AtomicU16::new(0);
