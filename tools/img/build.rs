@@ -10,7 +10,7 @@ const FAT_ENTRIES: u64 = FAT_SECTORS * 128;
 const DATA_START: u64 = FAT_LBA + FAT_SECTORS;
 const SECTOR: u64 = 512;
 const EOC: u32 = 0xFFFF_FFFF;
-const MOTD: &[u8] = b"welcome to facilis 0.6.0\n";
+const MOTD: &[u8] = b"welcome to facilis 0.7.0\n";
 
 struct FileNode {
     name: [u8; 16],
@@ -32,8 +32,7 @@ fn write_dir_cluster(img: &mut [u8], c: u32, entries: &[([u8; 16], u8, u32, u32)
     img[off..off + 8].copy_from_slice(b"FCFSDIR\0");
     img[off + 8..off + 12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
     img[off + 12..off + 16].copy_from_slice(&0u32.to_le_bytes());
-    for (i, (name, kind, start, size)) in entries.iter().enumerate() {
-        let e = off + 16 + i * 28;
+    for (i, (name, kind, start, size)) in entries.iter().enumerate() {        let e = off + 16 + i * 28;
         img[e..e + 16].copy_from_slice(name);
         img[e + 16] = *kind;
         img[e + 20..e + 24].copy_from_slice(&start.to_le_bytes());
@@ -97,7 +96,9 @@ fn main() {
         data: MOTD.to_vec(),
     };
     let root_c = alloc_clusters(&mut fat, &mut cursor, 1);
-    let bin_c = alloc_clusters(&mut fat, &mut cursor, 1);
+    // bin/ may exceed 17 entries: allocate a dir chain of chunks
+    let bin_chunks = (bin_files.len() + 16) / 17;
+    let bin_c = alloc_clusters(&mut fat, &mut cursor, bin_chunks);
     let etc_c = alloc_clusters(&mut fat, &mut cursor, 1);
 
     let mut img = vec![0u8; IMG_SIZE.max((DATA_START + cursor as u64) * SECTOR) as usize];
@@ -112,7 +113,9 @@ fn main() {
         .iter()
         .map(|f| (f.name, 0u8, f.start, f.size))
         .collect();
-    write_dir_cluster(&mut img, bin_c, &bin_entries);
+    for (i, chunk) in bin_entries.chunks(17).enumerate() {
+        write_dir_cluster(&mut img, bin_c + i as u32, chunk);
+    }
     write_dir_cluster(&mut img, etc_c, &[(motd.name, 0u8, motd.start, motd.size)]);
     write_dir_cluster(&mut img, root_c, &[
         (name_bytes("bin"), 1u8, bin_c, 0),

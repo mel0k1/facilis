@@ -57,6 +57,11 @@ pub const SYS_CACHESTAT: u64 = 23;
 pub const SYS_SEM_CREATE: u64 = 24;
 pub const SYS_SEM_WAIT: u64 = 25;
 pub const SYS_SEM_POST: u64 = 26;
+pub const SYS_CV_CREATE: u64 = 27;
+pub const SYS_CV_WAIT: u64 = 28;
+pub const SYS_CV_SIGNAL: u64 = 29;
+pub const SYS_CV_BROADCAST: u64 = 30;
+pub const SYS_RMTREE: u64 = 31;
 
 pub const FD_CLOSED: u64 = 0;
 pub const FD_KEYBOARD: u64 = 1;
@@ -262,6 +267,26 @@ pub fn sem_wait(h: u64) -> u64 {
 
 pub fn sem_post(h: u64) -> u64 {
     sys3(SYS_SEM_POST, h, 0, 0)
+}
+
+pub fn cv_create() -> u64 {
+    sys3(SYS_CV_CREATE, 0, 0, 0)
+}
+
+pub fn cv_wait(hcv: u64, hsem: u64) -> u64 {
+    sys3(SYS_CV_WAIT, hcv, hsem, 0)
+}
+
+pub fn cv_signal(hcv: u64) -> u64 {
+    sys3(SYS_CV_SIGNAL, hcv, 0, 0)
+}
+
+pub fn cv_broadcast(hcv: u64) -> u64 {
+    sys3(SYS_CV_BROADCAST, hcv, 0, 0)
+}
+
+pub fn rmtree(path: &[u8]) -> u64 {
+    sys3(SYS_RMTREE, path.as_ptr() as u64, path.len() as u64, 0)
 }
 
 pub fn parse_u64(bytes: &[u8]) -> u64 {

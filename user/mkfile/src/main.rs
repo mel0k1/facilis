@@ -49,5 +49,27 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8, _envp: *const *con
     puts("mkfile: wrote 600 read ");
     putnum(n2);
     puts(" match ok\n");
+    // small tree for mv-dir and rm -r demos
+    let s1 = mkdir(b"tmp/sub");
+    let s2 = mkdir(b"tmp/sub/deep");
+    if s1 != 0 || s2 != 0 {
+        puts("mkfile: mkdir sub fail\n");
+        exit(1)
+    }
+    let f1 = open(b"tmp/sub/y", MODE_WRONLY | O_CREAT);
+    if f1 == u64::MAX {
+        puts("mkfile: sub/y fail\n");
+        exit(1)
+    }
+    write_res(f1, b"SUBYVAL\n");
+    let _ = close(f1);
+    let f2 = open(b"tmp/sub/deep/x", MODE_WRONLY | O_CREAT);
+    if f2 == u64::MAX {
+        puts("mkfile: deep/x fail\n");
+        exit(1)
+    }
+    write_res(f2, b"DEEPXVAL\n");
+    let _ = close(f2);
+    puts("mkfile: tree ok\n");
     exit(0)
 }

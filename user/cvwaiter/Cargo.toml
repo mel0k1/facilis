@@ -1,0 +1,11 @@
+[package]
+name = "facilis-cvwaiter"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "cvwaiter"
+path = "src/main.rs"
+
+[dependencies]
+simplex-api = { path = "../api" }

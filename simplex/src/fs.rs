@@ -33,6 +33,7 @@ struct Node {
     size: u64,
     parent: usize,
     children: Vec<usize>,
+    freed: bool,
 }
 
 static TREE: Mutex<Vec<Node>> = Mutex::new(Vec::new());
@@ -45,12 +46,15 @@ struct CacheSlot {
     dirty: bool,
     lba: u64,
     stamp: u64,
+    dirty_ms: u64,
     data: [u8; 512],
 }
 
 static CACHE: Mutex<Vec<CacheSlot>> = Mutex::new(Vec::new());
 static CACHE_STATS: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
 static CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+const FLUSH_AGE_MS: u64 = 2000;
 
 fn cache_init() {
     let mut cache = CACHE.lock();
@@ -61,6 +65,7 @@ fn cache_init() {
             dirty: false,
             lba: 0,
             stamp: 0,
+            dirty_ms: 0,
             data: [0; 512],
         });
     }
@@ -84,55 +89,96 @@ fn cache_pick_victim(cache: &mut Vec<CacheSlot>) -> usize {
 }
 
 fn cache_read(lba: u64, buf: &mut [u8; 512]) -> bool {
-    let mut cache = CACHE.lock();
-    for i in 0..cache.len() {
-        if cache[i].used && cache[i].lba == lba {
-            *buf = cache[i].data;
-            cache[i].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
-            CACHE_STATS.lock().0 += 1;
-            return true;
+    {
+        let mut cache = CACHE.lock();
+        for i in 0..cache.len() {
+            if cache[i].used && cache[i].lba == lba {
+                *buf = cache[i].data;
+                cache[i].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+                CACHE_STATS.lock().0 += 1;
+                return true;
+            }
         }
+        CACHE_STATS.lock().1 += 1;
     }
-    CACHE_STATS.lock().1 += 1;
-    let victim = cache_pick_victim(&mut cache);
-    if cache[victim].used && cache[victim].dirty {
-        ata::write_sectors(cache[victim].lba, 1, &cache[victim].data);
-        CACHE_STATS.lock().2 += 1;
-    }
-    let ok = ata::read_sectors(lba, 1, &mut cache[victim].data);
-    if !ok {
+    // disk I/O happens without holding the cache lock, so timer flushes and
+    // other tasks' cache hits never wait on an ATA transfer
+    let mut tmp = [0u8; 512];
+    if !ata::read_sectors(lba, 1, &mut tmp) {
         return false;
     }
+    let mut cache = CACHE.lock();
+    let victim = cache_pick_victim(&mut cache);
+    let (flushed, dirty_lba, dirty_data) = if cache[victim].used && cache[victim].dirty {
+        (true, cache[victim].lba, cache[victim].data)
+    } else {
+        (false, 0, [0u8; 512])
+    };
     cache[victim].used = true;
     cache[victim].dirty = false;
     cache[victim].lba = lba;
     cache[victim].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
-    *buf = cache[victim].data;
+    cache[victim].dirty_ms = 0;
+    cache[victim].data = tmp;
+    *buf = tmp;
+    drop(cache);
+    if flushed {
+        ata::write_sectors(dirty_lba, 1, &dirty_data);
+        CACHE_STATS.lock().2 += 1;
+    }
     true
 }
 
 fn cache_write(lba: u64, data: &[u8; 512]) -> bool {
-    let mut cache = CACHE.lock();
-    for i in 0..cache.len() {
-        if cache[i].used && cache[i].lba == lba {
-            cache[i].data = *data;
-            cache[i].dirty = true;
-            cache[i].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
-            return true;
+    let now = crate::frame::legacy::uptime_ms();
+    {
+        let mut cache = CACHE.lock();
+        for i in 0..cache.len() {
+            if cache[i].used && cache[i].lba == lba {
+                if !cache[i].dirty {
+                    cache[i].dirty_ms = now;
+                }
+                cache[i].data = *data;
+                cache[i].dirty = true;
+                cache[i].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        CACHE_STATS.lock().1 += 1;
+        let victim = cache_pick_victim(&mut cache);
+        let (flushed, dirty_lba, dirty_data) = if cache[victim].used && cache[victim].dirty {
+            (true, cache[victim].lba, cache[victim].data)
+        } else {
+            (false, 0, [0u8; 512])
+        };
+        cache[victim].used = true;
+        cache[victim].dirty = true;
+        cache[victim].lba = lba;
+        cache[victim].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+        cache[victim].dirty_ms = now;
+        cache[victim].data = *data;
+        drop(cache);
+        if flushed {
+            ata::write_sectors(dirty_lba, 1, &dirty_data);
+            CACHE_STATS.lock().2 += 1;
         }
     }
-    CACHE_STATS.lock().1 += 1;
-    let victim = cache_pick_victim(&mut cache);
-    if cache[victim].used && cache[victim].dirty {
-        ata::write_sectors(cache[victim].lba, 1, &cache[victim].data);
-        CACHE_STATS.lock().2 += 1;
-    }
-    cache[victim].used = true;
-    cache[victim].dirty = true;
-    cache[victim].lba = lba;
-    cache[victim].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
-    cache[victim].data = *data;
     true
+}
+
+pub fn cache_flush_aged(now: u64) {
+    let mut cache = CACHE.lock();
+    for i in 0..cache.len() {
+        if cache[i].used && cache[i].dirty && now.saturating_sub(cache[i].dirty_ms) >= FLUSH_AGE_MS {
+            let lba = cache[i].lba;
+            let data = cache[i].data;
+            cache[i].dirty = false;
+            drop(cache);
+            ata::write_sectors(lba, 1, &data);
+            CACHE_STATS.lock().2 += 1;
+            cache = CACHE.lock();
+        }
+    }
 }
 
 pub fn cache_stats() -> (u64, u64, u64) {
@@ -322,6 +368,9 @@ fn update_dir_entry_size(parent: usize, name: &[u8; 16], size: u32) {
         let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
         for i in 0..count {
             let off = 16 + i * 28;
+            if buf[off + 16] == TOMBSTONE {
+                continue;
+            }
             let mut cur = [0u8; 16];
             cur.copy_from_slice(&buf[off..off + 16]);
             if &cur == name {
@@ -351,6 +400,7 @@ fn add_dir_cluster(c: u32, name: [u8; 16], depth: usize, stats: &mut (u32, u32))
             size: 0,
             parent: idx,
             children: Vec::new(),
+            freed: false,
         });
     }
     stats.0 += 1;
@@ -365,6 +415,7 @@ fn add_dir_cluster(c: u32, name: [u8; 16], depth: usize, stats: &mut (u32, u32))
                     size: size as u64,
                     parent: idx,
                     children: Vec::new(),
+                    freed: false,
                 });
                 let new_idx = tree.len() - 1;
                 tree[idx].children.push(new_idx);
@@ -509,16 +560,15 @@ fn rewrite_entry_name(dir_start: u32, old: &[u8; 16], new: &[u8; 16]) -> bool {
     false
 }
 
-fn unlink_node(node: usize) -> bool {
-    let (kind, start, parent, name, empty) = {
+/// remove the directory entry on disk and mark the tree node dead.
+/// does NOT free the cluster chain - callers decide when the data goes away.
+fn unlink_disk(node: usize) -> bool {
+    let (kind, parent, name) = {
         let tree = TREE.lock();
         let n = &tree[node];
-        (n.kind, n.start, n.parent, n.name, n.children.is_empty())
+        (n.kind, n.parent, n.name)
     };
     if kind == KIND_DEAD {
-        return false;
-    }
-    if kind == KIND_DIR && !empty {
         return false;
     }
     let dir_start = {
@@ -528,14 +578,105 @@ fn unlink_node(node: usize) -> bool {
     if !tombstone_entry(dir_start, &name) {
         return false;
     }
-    free_chain(start);
-    {
-        let mut tree = TREE.lock();
-        tree[node].kind = KIND_DEAD;
-        tree[node].children.clear();
-        tree[parent].children.retain(|&i| i != node);
-    }
+    let mut tree = TREE.lock();
+    tree[node].kind = KIND_DEAD;
+    tree[node].children.clear();
+    tree[parent].children.retain(|&i| i != node);
     true
+}
+
+fn unlink_node(node: usize) -> bool {
+    let (kind, start, freed, empty) = {
+        let tree = TREE.lock();
+        let n = &tree[node];
+        (n.kind, n.start, n.freed, n.children.is_empty())
+    };
+    if freed {
+        return false;
+    }
+    if kind == KIND_DIR && !empty {
+        return false;
+    }
+    if !unlink_disk(node) {
+        return false;
+    }
+    free_chain(start);
+    let mut tree = TREE.lock();
+    tree[node].freed = true;
+    true
+}
+
+/// unix semantics: unlinked name, data survives while open fds exist.
+/// called from syscall layer when at least one fd references the node.
+pub fn unlink_soft(node: usize) -> bool {
+    let freed = {
+        let tree = TREE.lock();
+        tree[node].freed
+    };
+    if freed {
+        return false;
+    }
+    unlink_disk(node)
+}
+
+/// last fd on a dead node was closed - release the deferred cluster chain.
+pub fn on_last_close(node: usize) {
+    let (kind, start, freed) = {
+        let tree = TREE.lock();
+        let n = &tree[node];
+        (n.kind, n.start, n.freed)
+    };
+    if kind != KIND_DEAD || freed {
+        return;
+    }
+    free_chain(start);
+    let mut tree = TREE.lock();
+    tree[node].freed = true;
+}
+
+fn rmtree_node(node: usize) -> bool {
+    let (kind, start, children) = {
+        let tree = TREE.lock();
+        let n = &tree[node];
+        (n.kind, n.start, n.children.clone())
+    };
+    if kind == KIND_DEAD {
+        return false;
+    }
+    for c in children {
+        let ckind = {
+            let tree = TREE.lock();
+            tree[c].kind
+        };
+        if ckind == KIND_DIR {
+            if !rmtree_node(c) {
+                return false;
+            }
+        } else if !unlink_node(c) {
+            return false;
+        }
+    }
+    unlink_node(node)
+}
+
+pub fn rmtree(path: &[u8]) -> bool {
+    let tree_len = TREE.lock().len();
+    if tree_len == 0 {
+        return false;
+    }
+    match lookup(path) {
+        Some(node) => {
+            let is_dir = {
+                let tree = TREE.lock();
+                tree[node].kind == KIND_DIR
+            };
+            if !is_dir {
+                return false;
+            }
+            rmtree_node(node)
+        }
+        None => false,
+    }
 }
 
 pub fn unlink(path: &[u8]) -> bool {
@@ -543,10 +684,18 @@ pub fn unlink(path: &[u8]) -> bool {
     if tree_len == 0 {
         return false;
     }
-    match lookup(path) {
-        Some(node) => unlink_node(node),
-        None => false,
+    let node = match lookup(path) {
+        Some(n) => n,
+        None => return false,
+    };
+    let is_file = {
+        let tree = TREE.lock();
+        tree[node].kind == KIND_FILE
+    };
+    if !is_file {
+        return false;
     }
+    unlink_node(node)
 }
 
 pub fn rmdir(path: &[u8]) -> bool {
@@ -622,8 +771,22 @@ pub fn rename(old: &[u8], new: &[u8]) -> bool {
         tree[onode].name = nname_b;
         true
     } else {
-        if kind != KIND_FILE {
-            return false;
+        // cannot move a directory into its own subtree
+        if kind == KIND_DIR {
+            let mut cur = ndir;
+            loop {
+                if cur == onode {
+                    return false;
+                }
+                let parent = {
+                    let tree = TREE.lock();
+                    tree[cur].parent
+                };
+                if cur == parent {
+                    break;
+                }
+                cur = parent;
+            }
         }
         let odir_start = {
             let tree = TREE.lock();
@@ -733,6 +896,7 @@ fn create_node(parent: usize, name: &[u8; 16], kind: u8) -> Option<usize> {
         size: 0,
         parent,
         children: Vec::new(),
+        freed: false,
     });
     let new_idx = tree.len() - 1;
     tree[parent].children.push(new_idx);
@@ -817,12 +981,14 @@ pub fn read_at(node: usize, offset: u64, buf: &mut [u8]) -> u64 {
     if buf.is_empty() {
         return 0;
     }
-    let (start, size, kind) = {
+    let (start, size, kind, freed) = {
         let tree = TREE.lock();
         let n = &tree[node];
-        (n.start, n.size, n.kind)
+        (n.start, n.size, n.kind, n.freed)
     };
-    if kind != KIND_FILE {
+    // unlinked but not yet freed: open fds keep reading the data
+    let zombie = kind == KIND_DEAD && !freed;
+    if kind != KIND_FILE && !zombie {
         return u64::MAX;
     }
     if offset >= size {
@@ -836,12 +1002,13 @@ pub fn write_at(node: usize, offset: u64, data: &[u8]) -> u64 {
     if data.is_empty() {
         return 0;
     }
-    let (start, size, kind, parent, name) = {
+    let (start, size, kind, freed, parent, name) = {
         let tree = TREE.lock();
         let n = &tree[node];
-        (n.start, n.size, n.kind, n.parent, n.name)
+        (n.start, n.size, n.kind, n.freed, n.parent, n.name)
     };
-    if kind != KIND_FILE {
+    let zombie = kind == KIND_DEAD && !freed;
+    if kind != KIND_FILE && !zombie {
         return u64::MAX;
     }
     let end = (offset + data.len() as u64).max(size);

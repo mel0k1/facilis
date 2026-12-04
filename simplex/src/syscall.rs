@@ -34,6 +34,11 @@ const SYS_CACHESTAT: u64 = 23;
 const SYS_SEM_CREATE: u64 = 24;
 const SYS_SEM_WAIT: u64 = 25;
 const SYS_SEM_POST: u64 = 26;
+const SYS_CV_CREATE: u64 = 27;
+const SYS_CV_WAIT: u64 = 28;
+const SYS_CV_SIGNAL: u64 = 29;
+const SYS_CV_BROADCAST: u64 = 30;
+const SYS_RMTREE: u64 = 31;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
@@ -76,6 +81,11 @@ extern "sysv64" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, saved_r
         SYS_SEM_CREATE => proc::sem_create(a1),
         SYS_SEM_WAIT => proc::sem_wait(a1),
         SYS_SEM_POST => proc::sem_post(a1),
+        SYS_CV_CREATE => proc::cv_create(),
+        SYS_CV_WAIT => proc::cv_wait(a1, a2),
+        SYS_CV_SIGNAL => proc::cv_signal(a1),
+        SYS_CV_BROADCAST => proc::cv_broadcast(a1),
+        SYS_RMTREE => sys_rmtree(a1, a2),
         _ => ERR,
     }
 }
@@ -253,20 +263,42 @@ fn sys_unlink(ptr: u64, len: u64, dir: bool) -> u64 {
         Some(p) => p,
         None => return ERR,
     };
-    let node = match crate::fs::lookup(&path) {
-        Some(n) => n,
-        None => return ERR,
-    };
-    if proc::fd_open_on(node) {
-        return ERR;
-    }
     if dir {
         if crate::fs::rmdir(&path) {
             0
         } else {
             ERR
         }
-    } else if crate::fs::unlink(&path) {
+    } else {
+        // unix semantics: an unlinked file with open fds keeps its data
+        // until the last fd closes
+        let node = match crate::fs::lookup(&path) {
+            Some(n) => n,
+            None => return ERR,
+        };
+        if proc::fd_count_on(node) > 0 {
+            if crate::fs::unlink_soft(node) {
+                0
+            } else {
+                ERR
+            }
+        } else if crate::fs::unlink(&path) {
+            0
+        } else {
+            ERR
+        }
+    }
+}
+
+fn sys_rmtree(ptr: u64, len: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return ERR;
+    }
+    let path = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    if crate::fs::rmtree(&path) {
         0
     } else {
         ERR

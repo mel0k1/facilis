@@ -36,6 +36,7 @@ enum State {
     BlockedPipeR(u64),
     BlockedPipeW(u64),
     BlockedSem(u64),
+    BlockedCv(u64),
     Sleeping(u64),
     Done(u64),
 }
@@ -212,11 +213,13 @@ pub fn schedule_switch() {
                 }
                 if s.current.is_none() {
                     drop(s);
+                    crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
                     return;
                 }
                 s.current = None;
                 let rsp = write_idle_frame();
                 drop(s);
+                crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
                 unsafe { stubs::restore_task(rsp) };
             }
         }
@@ -676,25 +679,50 @@ fn pipe_writer_gone_locked(s: &mut Scheduler, h: u64) {
 }
 
 pub fn fd_close(fd: u64) -> u64 {
-    let mut s = SCHED.lock();
-    let id = match s.current {
-        Some(i) => i,
-        None => return u64::MAX,
+    let closed_node = {
+        let mut s = SCHED.lock();
+        let id = match s.current {
+            Some(i) => i,
+            None => return u64::MAX,
+        };
+        let e = match s.tasks[id as usize].fds.get(fd as usize) {
+            Some(e) => *e,
+            None => return u64::MAX,
+        };
+        if e.kind == FdKind::Closed {
+            return u64::MAX;
+        }
+        if let FdKind::Pipe(h) = e.kind {
+            if e.rights & FD_WRITE != 0 {
+                pipe_writer_gone_locked(&mut s, h);
+            }
+        }
+        let node = match e.kind {
+            FdKind::File(n) => Some(n),
+            _ => None,
+        };
+        s.tasks[id as usize].fds[fd as usize] = FdEntry::closed();
+        node
     };
-    let e = match s.tasks[id as usize].fds.get(fd as usize) {
-        Some(e) => *e,
-        None => return u64::MAX,
-    };
-    if e.kind == FdKind::Closed {
-        return u64::MAX;
-    }
-    if let FdKind::Pipe(h) = e.kind {
-        if e.rights & FD_WRITE != 0 {
-            pipe_writer_gone_locked(&mut s, h);
+    if let Some(node) = closed_node {
+        if fd_count_on(node) == 0 {
+            crate::fs::on_last_close(node);
         }
     }
-    s.tasks[id as usize].fds[fd as usize] = FdEntry::closed();
     0
+}
+
+pub fn fd_count_on(node: usize) -> u32 {
+    let s = SCHED.lock();
+    s.tasks
+        .iter()
+        .map(|t| {
+            t.fds
+                .iter()
+                .filter(|e| matches!(e.kind, FdKind::File(n) if n == node))
+                .count() as u32
+        })
+        .sum()
 }
 
 pub fn fd_open(path: &[u8], flags: u64) -> u64 {
@@ -720,8 +748,7 @@ pub fn fd_open_on(node: usize) -> bool {
         .any(|t| t.fds.iter().any(|e| matches!(e.kind, FdKind::File(n) if n == node)))
 }
 
-pub fn sem_create(init: u64) -> u64 {
-    let mut sems = SEMS.lock();
+pub fn sem_create(init: u64) -> u64 {    let mut sems = SEMS.lock();
     sems.push(Sem { count: init as i64 });
     sems.len() as u64
 }
@@ -769,6 +796,71 @@ pub fn sem_post(h: u64) -> u64 {
     let mut sems = SEMS.lock();
     sems[h as usize - 1].count += 1;
     0
+}
+
+static CVS: Mutex<Vec<()>> = Mutex::new(Vec::new());
+
+pub fn cv_create() -> u64 {
+    let mut cvs = CVS.lock();
+    cvs.push(());
+    cvs.len() as u64
+}
+
+fn cv_valid(h: u64) -> bool {
+    h > 0 && (h as usize) <= CVS.lock().len()
+}
+
+pub fn cv_wait(hcv: u64, hsem: u64) -> u64 {
+    if !cv_valid(hcv) || !sem_valid(hsem) {
+        return u64::MAX;
+    }
+    {
+        // release the mutex: plain increment, no wake scan - sem waiters
+        // and cv waiters are separate wait queues
+        let mut sems = SEMS.lock();
+        sems[hsem as usize - 1].count += 1;
+    }
+    let mut s = SCHED.lock();
+    let id = s.current.expect("cv_wait outside task");
+    s.tasks[id as usize].state = State::BlockedCv(hcv);
+    drop(s);
+    loop {
+        schedule_switch();
+    }
+}
+
+pub fn cv_signal(hcv: u64) -> u64 {
+    if !cv_valid(hcv) {
+        return u64::MAX;
+    }
+    let mut s = SCHED.lock();
+    if let Some(idx) = (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedCv(hcv)) {
+        let rsp = s.tasks[idx].saved_rsp;
+        set_rax(rsp, 0);
+        s.tasks[idx].state = State::Ready;
+        let id = s.tasks[idx].id;
+        s.ready.push_back(id);
+    }
+    0
+}
+
+pub fn cv_broadcast(hcv: u64) -> u64 {
+    if !cv_valid(hcv) {
+        return u64::MAX;
+    }
+    let mut s = SCHED.lock();
+    let mut woken = 0u64;
+    for i in 0..s.tasks.len() {
+        if s.tasks[i].state == State::BlockedCv(hcv) {
+            let rsp = s.tasks[i].saved_rsp;
+            set_rax(rsp, 0);
+            s.tasks[i].state = State::Ready;
+            let id = s.tasks[i].id;
+            s.ready.push_back(id);
+            woken += 1;
+        }
+    }
+    woken
 }
 
 pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
@@ -933,32 +1025,53 @@ pub fn yield_now() {
 }
 
 pub fn exit_current(code: u64) -> ! {
-    let mut s = SCHED.lock();
-    let id = s.current.expect("no current task");
-    s.tasks[id as usize].state = State::Done(code);
-    let write_ends: Vec<u64> = s.tasks[id as usize]
-        .fds
-        .iter()
-        .filter(|e| matches!(e.kind, FdKind::Pipe(_)) && e.rights & FD_WRITE != 0)
-        .filter_map(|e| match e.kind {
-            FdKind::Pipe(h) => Some(h),
-            _ => None,
-        })
-        .collect();
-    for h in write_ends {
-        pipe_writer_gone_locked(&mut s, h);
-    }
-    for i in 0..s.tasks.len() {
-        let blocked = matches!(s.tasks[i].state, State::BlockedOn(x) if x == id);
-        if blocked {
-            let t = &mut s.tasks[i];
-            set_rax(t.saved_rsp, code);
-            t.state = State::Ready;
-            let tid = t.id;
-            s.ready.push_back(tid);
+    let file_nodes = {
+        let mut s = SCHED.lock();
+        let id = s.current.expect("no current task");
+        let file_nodes: Vec<usize> = s.tasks[id as usize]
+            .fds
+            .iter()
+            .filter_map(|e| match e.kind {
+                FdKind::File(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        for fd in 0..s.tasks[id as usize].fds.len() {
+            if matches!(s.tasks[id as usize].fds[fd].kind, FdKind::File(_)) {
+                s.tasks[id as usize].fds[fd] = FdEntry::closed();
+            }
+        }
+        s.tasks[id as usize].state = State::Done(code);
+        let write_ends: Vec<u64> = s.tasks[id as usize]
+            .fds
+            .iter()
+            .filter(|e| matches!(e.kind, FdKind::Pipe(_)) && e.rights & FD_WRITE != 0)
+            .filter_map(|e| match e.kind {
+                FdKind::Pipe(h) => Some(h),
+                _ => None,
+            })
+            .collect();
+        for h in write_ends {
+            pipe_writer_gone_locked(&mut s, h);
+        }
+        for i in 0..s.tasks.len() {
+            let blocked = matches!(s.tasks[i].state, State::BlockedOn(x) if x == id);
+            if blocked {
+                let t = &mut s.tasks[i];
+                set_rax(t.saved_rsp, code);
+                t.state = State::Ready;
+                let tid = t.id;
+                s.ready.push_back(tid);
+            }
+        }
+        file_nodes
+    };
+    // zombie files: this task held the last fd of an unlinked file
+    for node in file_nodes {
+        if fd_count_on(node) == 0 {
+            crate::fs::on_last_close(node);
         }
     }
-    drop(s);
     loop {
         schedule_switch();
     }

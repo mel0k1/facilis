@@ -1,10 +1,13 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{exit, pipe, putnum, puts, read, rename, spawn_in, spawnex, unlink, wait, write};
+use simplex_api::{
+    exit, pipe, putnum, puts, rmtree, spawn_in, spawnex, unlink, wait, write, read, rename,
+};
 
 const CMDS: &[&[u8]] = &[
     b"hello", b"fetch", b"clock", b"gen", b"sum", b"ls", b"cat", b"fdump", b"mkfile", b"race",
+    b"zap", b"cv",
 ];
 
 fn read_char() -> u8 {
@@ -101,6 +104,14 @@ pub extern "C" fn _start() -> ! {
             }
             wait(r);
             puts("[shell] rights ok\n");
+            continue;
+        }
+        if cmd == b"rm" && nw == 3 && words[1] == b"-r" {
+            if rmtree(words[2]) == 0 {
+                puts("rm: ok\n");
+            } else {
+                puts("rm: fail\n");
+            }
             continue;
         }
         if cmd == b"rm" && nw == 2 {

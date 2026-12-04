@@ -24,6 +24,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-cvdemo"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-cvwaiter"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-fdump"
 version = "0.1.0"
 dependencies = [
@@ -95,6 +109,20 @@ dependencies = [
 
 [[package]]
 name = "facilis-sum"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-zap"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-zapkill"
 version = "0.1.0"
 dependencies = [
  "simplex-api",
