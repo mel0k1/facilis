@@ -59,6 +59,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-mkfile"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-probe"
 version = "0.1.0"
 dependencies = [

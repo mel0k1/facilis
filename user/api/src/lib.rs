@@ -1,7 +1,34 @@
 #![no_std]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::panic::PanicInfo;
+
+struct Bump;
+
+static mut HEAP: [u8; 65536] = [0; 65536];
+static mut POS: usize = 0;
+
+unsafe impl GlobalAlloc for Bump {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let pos_ptr = core::ptr::addr_of_mut!(POS);
+        let heap_ptr = core::ptr::addr_of_mut!(HEAP) as *mut u8;
+        let pos = *pos_ptr;
+        let aligned = (pos + l.align() - 1) & !(l.align() - 1);
+        if aligned + l.size() > HEAP.len() {
+            return core::ptr::null_mut();
+        }
+        *pos_ptr = aligned + l.size();
+        heap_ptr.add(aligned)
+    }
+    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}
+}
+
+#[global_allocator]
+static ALLOC: Bump = Bump;
 
 pub const SYS_WRITE: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
@@ -20,11 +47,20 @@ pub const SYS_DUP: u64 = 13;
 pub const SYS_CLOSE: u64 = 14;
 pub const SYS_LIST: u64 = 15;
 pub const SYS_READFILE: u64 = 16;
+pub const SYS_OPEN: u64 = 17;
+pub const SYS_MKDIR: u64 = 18;
+pub const SYS_SPAWNE: u64 = 19;
 
 pub const FD_CLOSED: u64 = 0;
 pub const FD_KEYBOARD: u64 = 1;
 pub const FD_CONSOLE: u64 = 2;
 pub const FD_PIPE: u64 = 3;
+pub const FD_FILE: u64 = 4;
+
+pub const MODE_RDONLY: u64 = 0;
+pub const MODE_WRONLY: u64 = 1;
+pub const MODE_RDWR: u64 = 2;
+pub const O_CREAT: u64 = 4;
 
 pub const KIND_FILE: u8 = 0;
 pub const KIND_DIR: u8 = 1;
@@ -163,6 +199,48 @@ pub fn readfile(path: &[u8], buf: &mut [u8]) -> u64 {
         path.len() as u64,
         buf.as_mut_ptr() as u64 | ((buf.len() as u64) << 48),
     )
+}
+
+pub fn open(path: &[u8], flags: u64) -> u64 {
+    sys3(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, flags)
+}
+
+pub fn mkdir(path: &[u8]) -> u64 {
+    sys3(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0)
+}
+
+pub fn spawnex(name: &[u8], args: &[&[u8]]) -> u64 {
+    let mut blob: Vec<u8> = Vec::new();
+    for a in args {
+        blob.extend_from_slice(a);
+        blob.push(0);
+    }
+    blob.push(0);
+    sys3(
+        SYS_SPAWNE,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        blob.as_ptr() as u64 | ((blob.len() as u64) << 48),
+    )
+}
+
+pub fn args(argc: u64, argv: *const *const u8) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for i in 0..argc as usize {
+        unsafe {
+            let p = *argv.add(i);
+            if p.is_null() {
+                break;
+            }
+            let mut len = 0usize;
+            while *p.add(len) != 0 {
+                len += 1;
+            }
+            let bytes = core::slice::from_raw_parts(p, len);
+            out.push(bytes.to_vec());
+        }
+    }
+    out
 }
 
 pub fn puts_fd(fd: u64, s: &str) {

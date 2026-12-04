@@ -45,23 +45,25 @@ enum FdKind {
     Keyboard,
     Console,
     Pipe(u64),
+    File(usize),
 }
 
 #[derive(Clone, Copy)]
 struct FdEntry {
     kind: FdKind,
     rights: u8,
+    offset: u64,
 }
 
 impl FdEntry {
     fn closed() -> Self {
-        FdEntry { kind: FdKind::Closed, rights: 0 }
+        FdEntry { kind: FdKind::Closed, rights: 0, offset: 0 }
     }
     fn keyboard() -> Self {
-        FdEntry { kind: FdKind::Keyboard, rights: FD_READ }
+        FdEntry { kind: FdKind::Keyboard, rights: FD_READ, offset: 0 }
     }
     fn console() -> Self {
-        FdEntry { kind: FdKind::Console, rights: FD_READ | FD_WRITE }
+        FdEntry { kind: FdKind::Console, rights: FD_READ | FD_WRITE, offset: 0 }
     }
 }
 
@@ -231,7 +233,7 @@ fn load_blob(name: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn create_task(blob: &[u8]) -> Task {
+fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
     let space = AddressSpace::new();
     let entry = elf::load(blob, &space).expect("bad elf");
     for i in 1..=USER_STACK_PAGES {
@@ -239,6 +241,50 @@ fn create_task(blob: &[u8]) -> Task {
         let frame = alloc_frame().expect("out of frames for user stack");
         space.map_page(page, frame, false);
     }
+    let cr3 = space.p4;
+    let mut sp = USER_STACK_TOP;
+    let mut arg_ptrs: Vec<u64> = Vec::new();
+    let mut env_ptrs: Vec<u64> = Vec::new();
+    let mut put_str = |s: &[u8], sp: &mut u64| -> u64 {
+        *sp -= (s.len() + 1) as u64;
+        let mut bytes = Vec::with_capacity(s.len() + 1);
+        bytes.extend_from_slice(s);
+        bytes.push(0);
+        let _ = crate::mem::user_write_in(cr3, VirtAddr::new(*sp), &bytes);
+        *sp
+    };
+    for s in env {
+        let p = put_str(s, &mut sp);
+        env_ptrs.push(p);
+    }
+    for s in argv {
+        let p = put_str(s, &mut sp);
+        arg_ptrs.push(p);
+    }
+    sp &= !7;
+    let envp = sp - 8 * (env.len() + 1) as u64;
+    {
+        let mut arr = Vec::new();
+        for p in &env_ptrs {
+            arr.extend_from_slice(&p.to_le_bytes());
+        }
+        arr.extend_from_slice(&0u64.to_le_bytes());
+        let _ = crate::mem::user_write_in(cr3, VirtAddr::new(envp), &arr);
+    }
+    let argvp = envp - 8 * (argv.len() + 1) as u64;
+    {
+        let mut arr = Vec::new();
+        for p in &arg_ptrs {
+            arr.extend_from_slice(&p.to_le_bytes());
+        }
+        arr.extend_from_slice(&0u64.to_le_bytes());
+        let _ = crate::mem::user_write_in(cr3, VirtAddr::new(argvp), &arr);
+    }
+    sp = argvp - 8;
+    if sp % 16 == 0 {
+        sp -= 8;
+    }
+    let _ = crate::mem::user_write_in(cr3, VirtAddr::new(sp), &(argv.len() as u64).to_le_bytes());
     let layout = Layout::from_size_align(KSTACK_SIZE, 16).unwrap();
     let ptr = unsafe { raw_alloc(layout) };
     let kslice = unsafe { core::slice::from_raw_parts_mut(ptr, KSTACK_SIZE) };
@@ -251,14 +297,15 @@ fn create_task(blob: &[u8]) -> Task {
     };
     let kstack_top = ptr as u64 + KSTACK_SIZE as u64;
     let saved_rsp = kstack_top - IMAGE_SIZE;
-    let vals: [u64; 20] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        entry,
-        frame::user_cs() as u64,
-        0x202,
-        USER_ENTRY_RSP,
-        frame::user_ss() as u64,
-    ];
+    let mut vals: [u64; 20] = [0; 20];
+    vals[9] = argv.len() as u64;
+    vals[10] = argvp;
+    vals[11] = envp;
+    vals[15] = entry;
+    vals[16] = frame::user_cs() as u64;
+    vals[17] = 0x202;
+    vals[18] = sp;
+    vals[19] = frame::user_ss() as u64;
     let base = saved_rsp as *mut u64;
     for (i, v) in vals.iter().enumerate() {
         unsafe { base.add(i).write(*v) };
@@ -278,15 +325,19 @@ fn create_task(blob: &[u8]) -> Task {
     }
 }
 
-fn push_task(blob: &[u8]) -> u64 {
+fn push_task_with(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> u64 {
     let mut s = SCHED.lock();
     let id = s.next_id;
     s.next_id += 1;
-    let mut t = create_task(blob);
+    let mut t = create_task(blob, argv, env);
     t.id = id;
     s.tasks.push(t);
     s.ready.push_back(id);
     id
+}
+
+fn push_task(blob: &[u8]) -> u64 {
+    push_task_with(blob, &[], &[])
 }
 
 pub fn boot() -> ! {
@@ -304,6 +355,32 @@ pub fn spawn(name: &[u8]) -> u64 {
         Some(blob) => push_task(&blob),
         None => 0,
     }
+}
+
+pub fn spawnex(name: &[u8], blob: &[u8]) -> u64 {
+    let blob_data = match load_blob(name) {
+        Some(b) => b,
+        None => return 0,
+    };
+    let mut argv: Vec<Vec<u8>> = Vec::new();
+    argv.push(name.to_vec());
+    let mut env: Vec<Vec<u8>> = Vec::new();
+    let mut in_env = false;
+    for part in blob.split(|&b| b == 0) {
+        if part.is_empty() {
+            if in_env {
+                break;
+            }
+            in_env = true;
+            continue;
+        }
+        if in_env {
+            env.push(part.to_vec());
+        } else {
+            argv.push(part.to_vec());
+        }
+    }
+    push_task_with(&blob_data, &argv, &env)
 }
 
 pub fn pipe_create() -> u64 {
@@ -331,12 +408,12 @@ pub fn spawn_in(name: &[u8], handle: u64, mode: u64) -> u64 {
     let mut s = SCHED.lock();
     let id = s.next_id;
     s.next_id += 1;
-    let mut t = create_task(&blob);
+    let mut t = create_task(&blob, &[], &[]);
     t.id = id;
     match mode {
-        0 => t.fds[0] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_READ },
+        0 => t.fds[0] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_READ, offset: 0 },
         1 => {
-            t.fds[1] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_WRITE };
+            t.fds[1] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_WRITE, offset: 0 };
             PIPES.lock()[(handle - 1) as usize].writers += 1;
         }
         _ => {}
@@ -451,6 +528,25 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
             }
         }
         FdKind::Pipe(h) if entry.rights & FD_READ != 0 => pipe_read(h, ptr, cap),
+        FdKind::File(node) if entry.rights & FD_READ != 0 => {
+            let mut tmp = alloc::vec![0u8; cap as usize];
+            let n = crate::fs::read_at(node, entry.offset, &mut tmp);
+            if n == u64::MAX {
+                return u64::MAX;
+            }
+            let res = crate::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize])
+                .map(|k| k as u64)
+                .unwrap_or(u64::MAX);
+            if res != u64::MAX {
+                let mut s = SCHED.lock();
+                let id = match s.current {
+                    Some(i) => i,
+                    None => return res,
+                };
+                s.tasks[id as usize].fds[fd as usize].offset += n;
+            }
+            res
+        }
         _ => u64::MAX,
     }
 }
@@ -478,6 +574,22 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
             }
         }
         FdKind::Pipe(h) if entry.rights & FD_WRITE != 0 => pipe_write(h, ptr, len),
+        FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
+            let data = match crate::mem::user_read(VirtAddr::new(ptr), len as usize) {
+                Some(d) => d,
+                None => return u64::MAX,
+            };
+            let n = crate::fs::write_at(node, entry.offset, &data);
+            if n != u64::MAX {
+                let mut s = SCHED.lock();
+                let id = match s.current {
+                    Some(i) => i,
+                    None => return n,
+                };
+                s.tasks[id as usize].fds[fd as usize].offset += n;
+            }
+            n
+        }
         _ => u64::MAX,
     }
 }
@@ -494,6 +606,7 @@ pub fn fd_info(fd: u64) -> u64 {
             FdKind::Keyboard => 1 | ((e.rights as u64) << 8),
             FdKind::Console => 2 | ((e.rights as u64) << 8),
             FdKind::Pipe(h) => 3 | ((e.rights as u64) << 8) | (h << 16),
+            FdKind::File(node) => 4 | ((e.rights as u64) << 8) | ((node as u64) << 16),
         },
         None => u64::MAX,
     }
@@ -575,6 +688,22 @@ pub fn fd_close(fd: u64) -> u64 {
     }
     s.tasks[id as usize].fds[fd as usize] = FdEntry::closed();
     0
+}
+
+pub fn fd_open(path: &[u8], flags: u64) -> u64 {
+    let (node, rights) = match crate::fs::open(path, flags) {
+        Some(v) => v,
+        None => return u64::MAX,
+    };
+    let mut s = SCHED.lock();
+    let id = match s.current {
+        Some(i) => i,
+        None => return u64::MAX,
+    };
+    let fd = s.tasks[id as usize].alloc_fd();
+    s.tasks[id as usize].fds[fd as usize] =
+        FdEntry { kind: FdKind::File(node), rights, offset: 0 };
+    fd
 }
 
 pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {

@@ -5,78 +5,237 @@ use crate::frame::ata;
 use crate::log;
 
 const SB_LBA: u64 = 8192;
-const SB_MAGIC: &[u8; 8] = b"FCFSv2\0\0";
-const DIR_MAGIC: &[u8; 7] = b"FCFSDIR";
+const SB_MAGIC: &[u8; 8] = b"FCFSv3\0\0";
+const DIR_MAGIC: &[u8; 8] = b"FCFSDIR\0";
 const KIND_FILE: u8 = 0;
 const KIND_DIR: u8 = 1;
+const EOC: u32 = 0xFFFF_FFFF;
+const FAT_ENTRIES: usize = 4096;
+const ENTRIES_PER_SECTOR: usize = 128;
+const DIR_ENTRIES_PER_CLUSTER: usize = 17;
 const MAX_DEPTH: usize = 8;
+
+pub const MODE_RDONLY: u64 = 0;
+pub const MODE_WRONLY: u64 = 1;
+pub const MODE_RDWR: u64 = 2;
+pub const O_CREAT: u64 = 4;
+pub const R_READ: u8 = 1;
+pub const R_WRITE: u8 = 2;
 
 struct Node {
     name: [u8; 16],
     kind: u8,
-    start: u64,
+    start: u32,
     size: u64,
+    parent: usize,
     children: Vec<usize>,
 }
 
 static TREE: Mutex<Vec<Node>> = Mutex::new(Vec::new());
+static FAT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static FAT_LBA: Mutex<u64> = Mutex::new(0);
+static DATA_START: Mutex<u64> = Mutex::new(0);
 
 fn le32(b: &[u8]) -> u64 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64
 }
 
-fn read_dir_block(lba: u64, out: &mut Vec<([u8; 16], u8, u64, u64, u64)>, chain: &mut usize) -> bool {
-    if lba == 0 || *chain > 64 {
-        return false;
-    }
-    *chain += 1;
-    let mut sector = [0u8; 512];
-    if !ata::read_sectors(lba, 1, &mut sector) {
-        return false;
-    }
-    if &sector[0..7] != DIR_MAGIC {
-        return false;
-    }
-    let count = le32(&sector[8..12]).min(12) as usize;
-    for i in 0..count {
-        let off = 16 + i * 40;
-        let mut name = [0u8; 16];
-        name.copy_from_slice(&sector[off..off + 16]);
-        let kind = sector[off + 16];
-        let start = le32(&sector[off + 20..off + 24]);
-        let size = le32(&sector[off + 24..off + 28]);
-        let child = le32(&sector[off + 28..off + 32]);
-        out.push((name, kind, start, size, child));
-    }
-    let next = le32(&sector[12..16]);
-    if next != 0 {
-        return read_dir_block(next, out, chain);
-    }
-    true
+fn cluster_lba(c: u32) -> u64 {
+    *DATA_START.lock() + c as u64
 }
 
-fn add_dir(lba: u64, name: [u8; 16], depth: usize, stats: &mut (u32, u32)) -> bool {
+fn read_cluster(c: u32, out: &mut [u8; 512]) -> bool {
+    ata::read_sectors(cluster_lba(c), 1, out)
+}
+
+fn write_cluster(c: u32, data: &[u8; 512]) -> bool {
+    ata::write_sectors(cluster_lba(c), 1, data)
+}
+
+fn fat_write_back(entry: usize) {
+    let sector = entry / ENTRIES_PER_SECTOR;
+    let fat = FAT.lock();
+    let fat_lba = *FAT_LBA.lock();
+    let mut buf = [0u8; 512];
+    for i in 0..ENTRIES_PER_SECTOR {
+        let idx = sector * ENTRIES_PER_SECTOR + i;
+        let v = fat.get(idx).copied().unwrap_or(0);
+        buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    drop(fat);
+    ata::write_sectors(fat_lba + sector as u64, 1, &buf);
+}
+
+fn alloc_cluster() -> Option<u32> {
+    let mut fat = FAT.lock();
+    let mut free = None;
+    for i in 0..FAT_ENTRIES.min(fat.len()) {
+        if fat[i] == 0 {
+            free = Some(i);
+            break;
+        }
+    }
+    match free {
+        Some(i) => {
+            fat[i] = EOC;
+            drop(fat);
+            fat_write_back(i);
+            Some(i as u32)
+        }
+        None => None,
+    }
+}
+
+fn chain_clusters(start: u32) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    let mut cur = start;
+    loop {
+        out.push(cur);
+        let next = {
+            let fat = FAT.lock();
+            fat.get(cur as usize).copied()
+        };
+        match next {
+            Some(EOC) => break,
+            Some(n) if n != 0 => cur = n,
+            _ => break,
+        }
+        if out.len() > 4096 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn chain_extend(tail: u32) -> Option<u32> {
+    let new = alloc_cluster()?;
+    {
+        let mut fat = FAT.lock();
+        fat[tail as usize] = new;
+    }
+    fat_write_back(tail as usize);
+    Some(new)
+}
+
+fn read_dir_chain(start: u32) -> Option<Vec<([u8; 16], u8, u32, u32)>> {
+    let mut out = Vec::new();
+    let clusters = chain_clusters(start)?;
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !read_cluster(c, &mut buf) {
+            return None;
+        }
+        if &buf[0..8] != DIR_MAGIC {
+            return None;
+        }
+        let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
+        for i in 0..count {
+            let off = 16 + i * 28;
+            let mut name = [0u8; 16];
+            name.copy_from_slice(&buf[off..off + 16]);
+            let kind = buf[off + 16];
+            let start = le32(&buf[off + 20..off + 24]) as u32;
+            let size = le32(&buf[off + 24..off + 28]) as u32;
+            out.push((name, kind, start, size));
+        }
+    }
+    Some(out)
+}
+
+fn init_dir_cluster(c: u32) -> bool {
+    let mut buf = [0u8; 512];
+    buf[0..8].copy_from_slice(DIR_MAGIC);
+    buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+    write_cluster(c, &buf)
+}
+
+fn dir_append_entry(dir_start: u32, name: [u8; 16], kind: u8, start: u32, size: u32) -> Option<()> {
+    let clusters = chain_clusters(dir_start)?;
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !read_cluster(c, &mut buf) {
+            return None;
+        }
+        if &buf[0..8] != DIR_MAGIC {
+            return None;
+        }
+        let count = le32(&buf[8..12]) as usize;
+        if count < DIR_ENTRIES_PER_CLUSTER {
+            let off = 16 + count * 28;
+            buf[off..off + 16].copy_from_slice(&name);
+            buf[off + 16] = kind;
+            buf[off + 20..off + 24].copy_from_slice(&start.to_le_bytes());
+            buf[off + 24..off + 28].copy_from_slice(&size.to_le_bytes());
+            buf[8..12].copy_from_slice(&((count + 1) as u32).to_le_bytes());
+            return if write_cluster(c, &buf) { Some(()) } else { None };
+        }
+    }
+    let last = *chain_clusters(dir_start)?.last()? as u32;
+    let new = chain_extend(last)?;
+    let mut buf = [0u8; 512];
+    buf[0..8].copy_from_slice(DIR_MAGIC);
+    buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+    buf[16..32].copy_from_slice(&name);
+    buf[32] = kind;
+    buf[36..40].copy_from_slice(&start.to_le_bytes());
+    buf[40..44].copy_from_slice(&size.to_le_bytes());
+    if write_cluster(new, &buf) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn update_dir_entry_size(parent: usize, name: &[u8; 16], size: u32) {
+    let dir_start = {
+        let tree = TREE.lock();
+        tree[parent].start
+    };
+    let clusters = match chain_clusters(dir_start) {
+        Some(c) => c,
+        None => return,
+    };
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !read_cluster(c, &mut buf) {
+            return;
+        }
+        let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
+        for i in 0..count {
+            let off = 16 + i * 28;
+            let mut cur = [0u8; 16];
+            cur.copy_from_slice(&buf[off..off + 16]);
+            if &cur == name {
+                buf[off + 24..off + 28].copy_from_slice(&size.to_le_bytes());
+                write_cluster(c, &buf);
+                return;
+            }
+        }
+    }
+}
+
+fn add_dir_cluster(c: u32, name: [u8; 16], depth: usize, stats: &mut (u32, u32)) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
-    let mut entries = Vec::new();
-    let mut chain = 0;
-    if !read_dir_block(lba, &mut entries, &mut chain) {
-        return false;
-    }
+    let entries = match read_dir_chain(c) {
+        Some(e) => e,
+        None => return false,
+    };
     let idx = TREE.lock().len();
     {
         let mut tree = TREE.lock();
         tree.push(Node {
             name,
             kind: KIND_DIR,
-            start: 0,
+            start: c,
             size: 0,
+            parent: idx,
             children: Vec::new(),
         });
     }
     stats.0 += 1;
-    for (name, kind, start, size, child) in entries {
+    for (name, kind, start, size) in entries {
         match kind {
             KIND_FILE => {
                 let mut tree = TREE.lock();
@@ -84,7 +243,8 @@ fn add_dir(lba: u64, name: [u8; 16], depth: usize, stats: &mut (u32, u32)) -> bo
                     name,
                     kind: KIND_FILE,
                     start,
-                    size,
+                    size: size as u64,
+                    parent: idx,
                     children: Vec::new(),
                 });
                 let new_idx = tree.len() - 1;
@@ -92,11 +252,8 @@ fn add_dir(lba: u64, name: [u8; 16], depth: usize, stats: &mut (u32, u32)) -> bo
                 stats.1 += 1;
             }
             KIND_DIR => {
-                if child == 0 {
-                    return false;
-                }
                 let child_idx = TREE.lock().len();
-                if !add_dir(child, name, depth + 1, stats) {
+                if !add_dir_cluster(start, name, depth + 1, stats) {
                     return false;
                 }
                 let mut tree = TREE.lock();
@@ -118,14 +275,27 @@ pub fn init() -> bool {
         log!("fs: bad superblock magic");
         return false;
     }
-    let root_lba = le32(&sector[8..12]);
-    if root_lba == 0 {
-        log!("fs: empty root");
-        return false;
+    let root_cluster = le32(&sector[8..12]) as u32;
+    let fat_lba = le32(&sector[12..16]);
+    let fat_sectors = le32(&sector[16..20]).max(1);
+    let data_start = le32(&sector[20..24]);
+    let mut fat = Vec::new();
+    for s in 0..fat_sectors {
+        let mut buf = [0u8; 512];
+        if !ata::read_sectors(fat_lba + s, 1, &mut buf) {
+            log!("fs: fat read failed");
+            return false;
+        }
+        for i in 0..ENTRIES_PER_SECTOR {
+            fat.push(le32(&buf[i * 4..i * 4 + 4]) as u32);
+        }
     }
+    *FAT.lock() = fat;
+    *FAT_LBA.lock() = fat_lba;
+    *DATA_START.lock() = data_start;
     let mut stats = (0u32, 0u32);
     let root_name = [0u8; 16];
-    if !add_dir(root_lba, root_name, 1, &mut stats) {
+    if !add_dir_cluster(root_cluster, root_name, 1, &mut stats) {
         log!("fs: tree parse failed");
         return false;
     }
@@ -159,56 +329,253 @@ fn resolve_dir(path: &[u8]) -> Option<usize> {
     Some(cur)
 }
 
-fn find_file(dir: usize, name: &[u8]) -> Option<(u64, u64)> {
+fn find_child_in(dir: usize, name: &[u8; 16]) -> Option<usize> {
     let children = {
         let tree = TREE.lock();
         tree[dir].children.clone()
     };
-    for c in children {
-        let found = {
-            let tree = TREE.lock();
-            let n = &tree[c];
-            let end = n.name.iter().position(|&b| b == 0).unwrap_or(16);
-            &n.name[..end] == name && n.kind == KIND_FILE
-        };
-        if found {
-            let tree = TREE.lock();
-            let n = &tree[c];
-            return Some((n.start, n.size));
-        }
-    }
-    None
+    children.into_iter().find(|&c| {
+        let tree = TREE.lock();
+        tree[c].name == *name
+    })
 }
 
-fn read_file(start: u64, size: u64) -> Option<Vec<u8>> {
-    if size == 0 || size > 1 << 20 {
+fn split_parent(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(p) => Some((&path[..p], &path[p + 1..])),
+        None => Some((&path[..0], path)),
+    }
+}
+
+fn name_bytes16(name: &[u8]) -> Option<[u8; 16]> {
+    if name.is_empty() || name.len() > 16 {
         return None;
     }
-    let sectors = ((size + 511) / 512) as u32;
-    let mut data = alloc::vec![0u8; sectors as usize * 512];
-    if !ata::read_sectors(start, sectors, &mut data) {
+    let mut nb = [0u8; 16];
+    nb[..name.len()].copy_from_slice(name);
+    Some(nb)
+}
+
+fn create_node(parent: usize, name: &[u8; 16], kind: u8) -> Option<usize> {
+    if find_child_in(parent, name).is_some() {
         return None;
     }
-    data.truncate(size as usize);
-    Some(data)
+    let dir_start = {
+        let tree = TREE.lock();
+        if tree[parent].kind != KIND_DIR {
+            return None;
+        }
+        tree[parent].start
+    };
+    let new = alloc_cluster()?;
+    match kind {
+        KIND_DIR => {
+            if !init_dir_cluster(new) || dir_append_entry(dir_start, *name, KIND_DIR, new, 0).is_none() {
+                return None;
+            }
+        }
+        _ => {
+            let zeros = [0u8; 512];
+            if !write_cluster(new, &zeros) || dir_append_entry(dir_start, *name, KIND_FILE, new, 0).is_none() {
+                return None;
+            }
+        }
+    }
+    let mut tree = TREE.lock();
+    tree.push(Node {
+        name: *name,
+        kind,
+        start: new,
+        size: 0,
+        parent,
+        children: Vec::new(),
+    });
+    let new_idx = tree.len() - 1;
+    tree[parent].children.push(new_idx);
+    Some(new_idx)
+}
+
+pub fn open(path: &[u8], flags: u64) -> Option<(usize, u8)> {
+    let mode = flags & 3;
+    let creat = flags & O_CREAT != 0;
+    let rights = match mode {
+        MODE_RDONLY => R_READ,
+        MODE_WRONLY => R_WRITE,
+        _ => R_READ | R_WRITE,
+    };
+    let (dir_path, name) = split_parent(path)?;
+    let name_b = name_bytes16(name)?;
+    let dir = resolve_dir(dir_path)?;
+    match find_child_in(dir, &name_b) {
+        Some(node) => {
+            let is_file = {
+                let tree = TREE.lock();
+                tree[node].kind == KIND_FILE
+            };
+            if !is_file {
+                return None;
+            }
+            Some((node, rights))
+        }
+        None if creat => {
+            let node = create_node(dir, &name_b, KIND_FILE)?;
+            Some((node, rights))
+        }
+        None => None,
+    }
+}
+
+pub fn mkdir(path: &[u8]) -> bool {
+    match split_parent(path) {
+        Some((dir_path, name)) => match name_bytes16(name) {
+            Some(name_b) => match resolve_dir(dir_path) {
+                Some(dir) => create_node(dir, &name_b, KIND_DIR).is_some(),
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
+fn read_file_clusters(start: u32, offset: u64, buf: &mut [u8]) -> u64 {
+    if buf.is_empty() {
+        return 0;
+    }
+    let first = (offset / 512) as usize;
+    let clusters = match chain_clusters(start) {
+        Some(c) => c,
+        None => return u64::MAX,
+    };
+    if first >= clusters.len() {
+        return 0;
+    }
+    let mut done = 0usize;
+    let mut skip = (offset % 512) as usize;
+    for c in clusters.into_iter().skip(first) {
+        let mut data = [0u8; 512];
+        if !read_cluster(c, &mut data) {
+            return u64::MAX;
+        }
+        let chunk = &data[skip..];
+        let n = (buf.len() - done).min(chunk.len());
+        buf[done..done + n].copy_from_slice(&chunk[..n]);
+        done += n;
+        skip = 0;
+        if done == buf.len() {
+            break;
+        }
+    }
+    done as u64
+}
+
+pub fn read_at(node: usize, offset: u64, buf: &mut [u8]) -> u64 {
+    if buf.is_empty() {
+        return 0;
+    }
+    let (start, size, kind) = {
+        let tree = TREE.lock();
+        let n = &tree[node];
+        (n.start, n.size, n.kind)
+    };
+    if kind != KIND_FILE {
+        return u64::MAX;
+    }
+    if offset >= size {
+        return 0;
+    }
+    let want = (size - offset).min(buf.len() as u64) as usize;
+    read_file_clusters(start, offset, &mut buf[..want])
+}
+
+pub fn write_at(node: usize, offset: u64, data: &[u8]) -> u64 {
+    if data.is_empty() {
+        return 0;
+    }
+    let (start, size, kind, parent, name) = {
+        let tree = TREE.lock();
+        let n = &tree[node];
+        (n.start, n.size, n.kind, n.parent, n.name)
+    };
+    if kind != KIND_FILE {
+        return u64::MAX;
+    }
+    let end = (offset + data.len() as u64).max(size);
+    let need = ((end + 511) / 512) as usize;
+    let mut clusters = match chain_clusters(start) {
+        Some(c) => c,
+        None => return u64::MAX,
+    };
+    while clusters.len() < need {
+        let tail = match clusters.last() {
+            Some(t) => *t,
+            None => return u64::MAX,
+        };
+        let new = match chain_extend(tail) {
+            Some(n) => n,
+            None => return u64::MAX,
+        };
+        let zeros = [0u8; 512];
+        if !write_cluster(new, &zeros) {
+            return u64::MAX;
+        }
+        clusters.push(new);
+    }
+    let mut pos = 0usize;
+    let mut ci = (offset / 512) as usize;
+    let mut off_in = (offset % 512) as usize;
+    while pos < data.len() {
+        if ci >= clusters.len() {
+            return u64::MAX;
+        }
+        let mut blk = [0u8; 512];
+        if !read_cluster(clusters[ci], &mut blk) {
+            return u64::MAX;
+        }
+        let n = (512 - off_in).min(data.len() - pos);
+        blk[off_in..off_in + n].copy_from_slice(&data[pos..pos + n]);
+        if !write_cluster(clusters[ci], &blk) {
+            return u64::MAX;
+        }
+        pos += n;
+        ci += 1;
+        off_in = 0;
+    }
+    if end > size {
+        {
+            let mut tree = TREE.lock();
+            tree[node].size = end;
+        }
+        update_dir_entry_size(parent, &name, end as u32);
+    }
+    data.len() as u64
 }
 
 pub fn load(name: &[u8]) -> Option<Vec<u8>> {
-    let tree = TREE.lock();
-    let tree_len = tree.len();
-    drop(tree);
+    let tree_len = TREE.lock().len();
     if tree_len == 0 {
         return None;
     }
     let dir = resolve_dir(b"bin")?;
-    let (start, size) = find_file(dir, name)?;
-    read_file(start, size)
+    let node = find_child_in(dir, &name_bytes16(name)?)?;
+    let size = {
+        let tree = TREE.lock();
+        if tree[node].kind != KIND_FILE {
+            return None;
+        }
+        tree[node].size as usize
+    };
+    let mut buf = alloc::vec![0u8; size];
+    let n = read_at(node, 0, &mut buf);
+    if n == u64::MAX {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(buf)
 }
 
 pub fn list(path: &[u8]) -> Option<Vec<(u8, [u8; 16])>> {
-    let tree = TREE.lock();
-    let tree_len = tree.len();
-    drop(tree);
+    let tree_len = TREE.lock().len();
     if tree_len == 0 {
         return None;
     }
@@ -227,17 +594,26 @@ pub fn list(path: &[u8]) -> Option<Vec<(u8, [u8; 16])>> {
 }
 
 pub fn readfile(path: &[u8]) -> Option<Vec<u8>> {
-    let tree = TREE.lock();
-    let tree_len = tree.len();
-    drop(tree);
+    let tree_len = TREE.lock().len();
     if tree_len == 0 {
         return None;
     }
-    let (dir_path, name) = match path.iter().rposition(|&b| b == b'/') {
-        Some(p) => (&path[..p], &path[p + 1..]),
-        None => (&path[..], path),
-    };
+    let (dir_path, name) = split_parent(path)?;
+    let name_b = name_bytes16(name)?;
     let dir = resolve_dir(dir_path)?;
-    let (start, size) = find_file(dir, name)?;
-    read_file(start, size)
+    let node = find_child_in(dir, &name_b)?;
+    let size = {
+        let tree = TREE.lock();
+        if tree[node].kind != KIND_FILE {
+            return None;
+        }
+        tree[node].size as usize
+    };
+    let mut buf = alloc::vec![0u8; size];
+    let n = read_at(node, 0, &mut buf);
+    if n == u64::MAX {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(buf)
 }

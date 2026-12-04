@@ -1,10 +1,10 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{exit, pipe, putnum, puts, read, spawn, spawn_in, wait, write};
+use simplex_api::{exit, pipe, putnum, puts, read, spawn_in, spawnex, wait, write};
 
 const CMDS: &[&[u8]] = &[
-    b"hello", b"fetch", b"clock", b"gen", b"sum", b"ls", b"cat", b"fdump",
+    b"hello", b"fetch", b"clock", b"gen", b"sum", b"ls", b"cat", b"fdump", b"mkfile",
 ];
 
 fn read_char() -> u8 {
@@ -17,22 +17,10 @@ fn read_char() -> u8 {
     }
 }
 
-fn run(cmd: &[u8]) {
-    let pid = spawn(cmd);
-    if pid == 0 {
-        puts("shell: spawn failed\n");
-        return;
-    }
-    let code = wait(pid);
-    puts("[shell] exit ");
-    putnum(code);
-    puts("\n");
-}
-
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     puts("facilis shell ready\n");
-    let mut line = [0u8; 32];
+    let mut line = [0u8; 64];
     loop {
         puts("> ");
         let mut len = 0usize;
@@ -54,7 +42,26 @@ pub extern "C" fn _start() -> ! {
                 len += 1;
             }
         }
-        let cmd = &line[..len];
+        let mut words: [&[u8]; 8] = [&b""[..]; 8];
+        let mut nw = 0usize;
+        let mut start: Option<usize> = None;
+        for i in 0..=len {
+            if i == len || line[i] == b' ' {
+                if let Some(s) = start {
+                    if nw < 8 && i > s {
+                        words[nw] = &line[s..i];
+                        nw += 1;
+                    }
+                    start = None;
+                }
+            } else if start.is_none() {
+                start = Some(i);
+            }
+        }
+        if nw == 0 {
+            continue;
+        }
+        let cmd = words[0];
         if cmd == b"exit" {
             exit(0)
         }
@@ -97,10 +104,15 @@ pub extern "C" fn _start() -> ! {
             continue;
         }
         if CMDS.iter().any(|c| *c == cmd) {
-            run(cmd);
-            continue;
-        }
-        if cmd.is_empty() {
+            let pid = spawnex(cmd, &words[1..nw]);
+            if pid == 0 {
+                puts("shell: spawn failed\n");
+                continue;
+            }
+            let code = wait(pid);
+            puts("[shell] exit ");
+            putnum(code);
+            puts("\n");
             continue;
         }
         puts("shell: unknown command\n");

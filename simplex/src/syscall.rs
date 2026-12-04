@@ -24,6 +24,9 @@ const SYS_DUP: u64 = 13;
 const SYS_CLOSE: u64 = 14;
 const SYS_LIST: u64 = 15;
 const SYS_READFILE: u64 = 16;
+const SYS_OPEN: u64 = 17;
+const SYS_MKDIR: u64 = 18;
+const SYS_SPAWNE: u64 = 19;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
@@ -56,6 +59,9 @@ extern "sysv64" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, saved_r
         SYS_CLOSE => proc::fd_close(a1),
         SYS_LIST => sys_list(a1, a2, a3),
         SYS_READFILE => sys_readfile(a1, a2, a3),
+        SYS_OPEN => sys_open(a1, a2, a3),
+        SYS_MKDIR => sys_mkdir(a1, a2),
+        SYS_SPAWNE => sys_spawnex(a1, a2, a3),
         _ => ERR,
     }
 }
@@ -178,6 +184,51 @@ fn sys_readfile(ptr: u64, len: u64, a3: u64) -> u64 {
         Some(n) => n as u64,
         None => ERR,
     }
+}
+
+fn sys_open(ptr: u64, len: u64, flags: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return ERR;
+    }
+    match mem::user_read(VirtAddr::new(ptr), len as usize) {
+        Some(path) => proc::fd_open(&path, flags),
+        None => ERR,
+    }
+}
+
+fn sys_mkdir(ptr: u64, len: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return ERR;
+    }
+    match mem::user_read(VirtAddr::new(ptr), len as usize) {
+        Some(path) => {
+            if crate::fs::mkdir(&path) {
+                0
+            } else {
+                ERR
+            }
+        }
+        None => ERR,
+    }
+}
+
+fn sys_spawnex(ptr: u64, len: u64, a3: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return 0;
+    }
+    let (blob, cap) = unpack_buf(a3);
+    if blob == 0 || cap > 1024 {
+        return 0;
+    }
+    let name = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+        Some(n) => n,
+        None => return 0,
+    };
+    let args = match mem::user_read(VirtAddr::new(blob), cap as usize) {
+        Some(b) => b,
+        None => return 0,
+    };
+    proc::spawnex(&name, &args)
 }
 
 fn sys_info(ptr: u64, cap: u64) -> u64 {

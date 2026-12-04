@@ -4,12 +4,17 @@ use std::path::PathBuf;
 
 const IMG_SIZE: u64 = 8 * 1024 * 1024;
 const SB_LBA: u64 = 8192;
+const FAT_LBA: u64 = 8193;
+const FAT_SECTORS: u64 = 32;
+const FAT_ENTRIES: u64 = FAT_SECTORS * 128;
+const DATA_START: u64 = FAT_LBA + FAT_SECTORS;
 const SECTOR: u64 = 512;
-const MOTD: &[u8] = b"welcome to facilis 0.4.0\n";
+const EOC: u32 = 0xFFFF_FFFF;
+const MOTD: &[u8] = b"welcome to facilis 0.5.0\n";
 
 struct FileNode {
     name: [u8; 16],
-    start: u64,
+    start: u32,
     size: u32,
     data: Vec<u8>,
 }
@@ -21,20 +26,18 @@ fn name_bytes(name: &str) -> [u8; 16] {
     nb
 }
 
-fn write_dir_block(img: &mut [u8], lba: u64, entries: &[([u8; 16], u8, u32, u32, u32)]) {
-    assert!(entries.len() <= 12, "dir block overflow");
-    let off = (lba * SECTOR) as usize;
-    img[off..off + 7].copy_from_slice(b"FCFSDIR");
+fn write_dir_cluster(img: &mut [u8], c: u32, entries: &[([u8; 16], u8, u32, u32)]) {
+    assert!(entries.len() <= 17, "dir cluster overflow");
+    let off = ((DATA_START + c as u64) * SECTOR) as usize;
+    img[off..off + 8].copy_from_slice(b"FCFSDIR\0");
     img[off + 8..off + 12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
     img[off + 12..off + 16].copy_from_slice(&0u32.to_le_bytes());
-    for (i, (name, kind, start, size, child)) in entries.iter().enumerate() {
-        let e = off + 16 + i * 40;
+    for (i, (name, kind, start, size)) in entries.iter().enumerate() {
+        let e = off + 16 + i * 28;
         img[e..e + 16].copy_from_slice(name);
         img[e + 16] = *kind;
         img[e + 20..e + 24].copy_from_slice(&start.to_le_bytes());
         img[e + 24..e + 28].copy_from_slice(&size.to_le_bytes());
-        img[e + 28..e + 32].copy_from_slice(&child.to_le_bytes());
-        img[e + 32..e + 36].copy_from_slice(&0u32.to_le_bytes());
     }
 }
 
@@ -63,63 +66,79 @@ fn main() {
         .collect();
     names.sort();
 
-    let root_lba = SB_LBA + 1;
-    let bin_lba = SB_LBA + 2;
-    let etc_lba = SB_LBA + 3;
-    let mut cursor = SB_LBA + 4;
+    let mut fat = vec![0u32; FAT_ENTRIES as usize];
+    let mut cursor: u32 = 0;
+    fn alloc_clusters(fat: &mut Vec<u32>, cursor: &mut u32, n: usize) -> u32 {
+        let start = *cursor;
+        for i in 0..n {
+            let c = start + i as u32;
+            fat[c as usize] = if i == n - 1 { EOC } else { c + 1 };
+        }
+        *cursor += n as u32;
+        start
+    }
 
     let mut bin_files = Vec::new();
     for name in &names {
         let data = fs::read(embed.join(name)).expect("read program");
+        let n = ((data.len() as u64 + SECTOR - 1) / SECTOR) as usize;
+        let start = alloc_clusters(&mut fat, &mut cursor, n);
         bin_files.push(FileNode {
             name: name_bytes(name),
-            start: cursor,
+            start,
             size: data.len() as u32,
             data,
         });
-        cursor += (bin_files.last().unwrap().data.len() as u64 + SECTOR - 1) / SECTOR;
     }
     let motd = FileNode {
         name: name_bytes("motd"),
-        start: cursor,
+        start: alloc_clusters(&mut fat, &mut cursor, 1),
         size: MOTD.len() as u32,
         data: MOTD.to_vec(),
     };
-    cursor += (MOTD.len() as u64 + SECTOR - 1) / SECTOR;
+    let root_c = alloc_clusters(&mut fat, &mut cursor, 1);
+    let bin_c = alloc_clusters(&mut fat, &mut cursor, 1);
+    let etc_c = alloc_clusters(&mut fat, &mut cursor, 1);
 
-    let mut img = vec![0u8; IMG_SIZE.max(cursor) as usize];
+    let mut img = vec![0u8; IMG_SIZE.max((DATA_START + cursor as u64) * SECTOR) as usize];
     fs::read(&out).expect("read bios image").into_iter().enumerate().for_each(|(i, b)| img[i] = b);
 
     for f in bin_files.iter().chain(core::iter::once(&motd)) {
-        let off = (f.start * SECTOR) as usize;
+        let off = ((DATA_START + f.start as u64) * SECTOR) as usize;
         img[off..off + f.data.len()].copy_from_slice(&f.data);
     }
 
-    let bin_entries: Vec<([u8; 16], u8, u32, u32, u32)> = bin_files
+    let bin_entries: Vec<([u8; 16], u8, u32, u32)> = bin_files
         .iter()
-        .map(|f| (f.name, 0u8, f.start as u32, f.size, 0u32))
+        .map(|f| (f.name, 0u8, f.start, f.size))
         .collect();
-    write_dir_block(&mut img, bin_lba, &bin_entries);
-    write_dir_block(&mut img, etc_lba, &[(
-        motd.name,
-        0u8,
-        motd.start as u32,
-        motd.size,
-        0u32,
-    )]);
-    write_dir_block(&mut img, root_lba, &[
-        (name_bytes("bin"), 1u8, 0, 0, bin_lba as u32),
-        (name_bytes("etc"), 1u8, 0, 0, etc_lba as u32),
+    write_dir_cluster(&mut img, bin_c, &bin_entries);
+    write_dir_cluster(&mut img, etc_c, &[(motd.name, 0u8, motd.start, motd.size)]);
+    write_dir_cluster(&mut img, root_c, &[
+        (name_bytes("bin"), 1u8, bin_c, 0),
+        (name_bytes("etc"), 1u8, etc_c, 0),
     ]);
 
+    for s in 0..FAT_SECTORS {
+        let off = ((FAT_LBA + s) * SECTOR) as usize;
+        for i in 0..128usize {
+            let idx = (s as usize) * 128 + i;
+            let v = fat.get(idx).copied().unwrap_or(0);
+            img[off + i * 4..off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
     let sb = (SB_LBA * SECTOR) as usize;
-    img[sb..sb + 8].copy_from_slice(b"FCFSv2\0\0");
-    img[sb + 8..sb + 12].copy_from_slice(&(root_lba as u32).to_le_bytes());
+    img[sb..sb + 8].copy_from_slice(b"FCFSv3\0\0");
+    img[sb + 8..sb + 12].copy_from_slice(&root_c.to_le_bytes());
+    img[sb + 12..sb + 16].copy_from_slice(&(FAT_LBA as u32).to_le_bytes());
+    img[sb + 16..sb + 20].copy_from_slice(&(FAT_SECTORS as u32).to_le_bytes());
+    img[sb + 20..sb + 24].copy_from_slice(&(DATA_START as u32).to_le_bytes());
 
     fs::write(&out, &img).expect("write image");
     println!(
-        "cargo:warning=fs: {} files in bin/, 1 in etc/, image {} bytes",
+        "cargo:warning=fs: {} files in bin/, {} clusters used",
         bin_files.len(),
-        IMG_SIZE.max(cursor)
+        cursor
     );
 }

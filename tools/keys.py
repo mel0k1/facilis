@@ -7,7 +7,8 @@ sock_path = sys.argv[1]
 
 def type_keys(sock, keys):
     for k in keys:
-        sock.sendall(f"sendkey {k}\n".encode())
+        name = {" ": "spc", "/": "slash"}.get(k, k)
+        sock.sendall(f"sendkey {name}\n".encode())
         time.sleep(0.15)
         try:
             sock.settimeout(0.2)
@@ -35,7 +36,11 @@ type_keys(s, list("fdump") + ["ret"])
 time.sleep(2)
 type_keys(s, list("rights") + ["ret"])
 time.sleep(3)
-type_keys(s, list("ls") + ["ret"])
+type_keys(s, list("mkfile") + ["ret"])
+time.sleep(4)
+type_keys(s, list("cat tmp/note") + ["ret"])
+time.sleep(3)
+type_keys(s, list("ls tmp") + ["ret"])
 time.sleep(3)
 type_keys(s, list("cat") + ["ret"])
 time.sleep(2)
