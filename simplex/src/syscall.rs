@@ -27,6 +27,13 @@ const SYS_READFILE: u64 = 16;
 const SYS_OPEN: u64 = 17;
 const SYS_MKDIR: u64 = 18;
 const SYS_SPAWNE: u64 = 19;
+const SYS_UNLINK: u64 = 20;
+const SYS_RMDIR: u64 = 21;
+const SYS_RENAME: u64 = 22;
+const SYS_CACHESTAT: u64 = 23;
+const SYS_SEM_CREATE: u64 = 24;
+const SYS_SEM_WAIT: u64 = 25;
+const SYS_SEM_POST: u64 = 26;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
@@ -62,6 +69,13 @@ extern "sysv64" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, saved_r
         SYS_OPEN => sys_open(a1, a2, a3),
         SYS_MKDIR => sys_mkdir(a1, a2),
         SYS_SPAWNE => sys_spawnex(a1, a2, a3),
+        SYS_UNLINK => sys_unlink(a1, a2, false),
+        SYS_RMDIR => sys_unlink(a1, a2, true),
+        SYS_RENAME => sys_rename(a1, a2),
+        SYS_CACHESTAT => sys_cachestat(a1),
+        SYS_SEM_CREATE => proc::sem_create(a1),
+        SYS_SEM_WAIT => proc::sem_wait(a1),
+        SYS_SEM_POST => proc::sem_post(a1),
         _ => ERR,
     }
 }
@@ -229,6 +243,70 @@ fn sys_spawnex(ptr: u64, len: u64, a3: u64) -> u64 {
         None => return 0,
     };
     proc::spawnex(&name, &args)
+}
+
+fn sys_unlink(ptr: u64, len: u64, dir: bool) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return ERR;
+    }
+    let path = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    let node = match crate::fs::lookup(&path) {
+        Some(n) => n,
+        None => return ERR,
+    };
+    if proc::fd_open_on(node) {
+        return ERR;
+    }
+    if dir {
+        if crate::fs::rmdir(&path) {
+            0
+        } else {
+            ERR
+        }
+    } else if crate::fs::unlink(&path) {
+        0
+    } else {
+        ERR
+    }
+}
+
+fn sys_rename(a1: u64, a2: u64) -> u64 {
+    let (old, old_len) = unpack_buf(a1);
+    let (new, new_len) = unpack_buf(a2);
+    if old == 0 || old_len == 0 || old_len > 64 || new == 0 || new_len == 0 || new_len > 64 {
+        return ERR;
+    }
+    let old_p = match mem::user_read(VirtAddr::new(old), old_len as usize) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    let new_p = match mem::user_read(VirtAddr::new(new), new_len as usize) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    if crate::fs::rename(&old_p, &new_p) {
+        0
+    } else {
+        ERR
+    }
+}
+
+fn sys_cachestat(ptr: u64) -> u64 {
+    if ptr == 0 {
+        return ERR;
+    }
+    let (h, m, f) = crate::fs::cache_stats();
+    let mut buf = [0u8; 24];
+    buf[0..8].copy_from_slice(&h.to_le_bytes());
+    buf[8..16].copy_from_slice(&m.to_le_bytes());
+    buf[16..24].copy_from_slice(&f.to_le_bytes());
+    match mem::user_write(VirtAddr::new(ptr), &buf) {
+        Some(_) => 0,
+        None => ERR,
+    }
 }
 
 fn sys_info(ptr: u64, cap: u64) -> u64 {

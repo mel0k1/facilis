@@ -35,6 +35,7 @@ enum State {
     BlockedKey,
     BlockedPipeR(u64),
     BlockedPipeW(u64),
+    BlockedSem(u64),
     Sleeping(u64),
     Done(u64),
 }
@@ -74,6 +75,12 @@ struct Pipe {
 }
 
 static PIPES: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
+
+struct Sem {
+    count: i64,
+}
+
+static SEMS: Mutex<Vec<Sem>> = Mutex::new(Vec::new());
 
 pub struct Task {
     id: u64,
@@ -704,6 +711,64 @@ pub fn fd_open(path: &[u8], flags: u64) -> u64 {
     s.tasks[id as usize].fds[fd as usize] =
         FdEntry { kind: FdKind::File(node), rights, offset: 0 };
     fd
+}
+
+pub fn fd_open_on(node: usize) -> bool {
+    let s = SCHED.lock();
+    s.tasks
+        .iter()
+        .any(|t| t.fds.iter().any(|e| matches!(e.kind, FdKind::File(n) if n == node)))
+}
+
+pub fn sem_create(init: u64) -> u64 {
+    let mut sems = SEMS.lock();
+    sems.push(Sem { count: init as i64 });
+    sems.len() as u64
+}
+
+fn sem_valid(h: u64) -> bool {
+    h > 0 && (h as usize) <= SEMS.lock().len()
+}
+
+pub fn sem_wait(h: u64) -> u64 {
+    if !sem_valid(h) {
+        return u64::MAX;
+    }
+    {
+        let mut sems = SEMS.lock();
+        if sems[h as usize - 1].count > 0 {
+            sems[h as usize - 1].count -= 1;
+            drop(sems);
+            return 0;
+        }
+    }
+    let mut s = SCHED.lock();
+    let id = s.current.expect("sem_wait outside task");
+    s.tasks[id as usize].state = State::BlockedSem(h);
+    drop(s);
+    loop {
+        schedule_switch();
+    }
+}
+
+pub fn sem_post(h: u64) -> u64 {
+    if !sem_valid(h) {
+        return u64::MAX;
+    }
+    let mut s = SCHED.lock();
+    if let Some(idx) = (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedSem(h)) {
+        let rsp = s.tasks[idx].saved_rsp;
+        set_rax(rsp, 0);
+        s.tasks[idx].state = State::Ready;
+        let id = s.tasks[idx].id;
+        s.ready.push_back(id);
+        drop(s);
+        return 0;
+    }
+    drop(s);
+    let mut sems = SEMS.lock();
+    sems[h as usize - 1].count += 1;
+    0
 }
 
 pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {

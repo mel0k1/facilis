@@ -17,6 +17,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-counter"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-fdump"
 version = "0.1.0"
 dependencies = [
@@ -67,6 +74,13 @@ dependencies = [
 
 [[package]]
 name = "facilis-probe"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-race"
 version = "0.1.0"
 dependencies = [
  "simplex-api",

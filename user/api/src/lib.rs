@@ -50,6 +50,13 @@ pub const SYS_READFILE: u64 = 16;
 pub const SYS_OPEN: u64 = 17;
 pub const SYS_MKDIR: u64 = 18;
 pub const SYS_SPAWNE: u64 = 19;
+pub const SYS_UNLINK: u64 = 20;
+pub const SYS_RMDIR: u64 = 21;
+pub const SYS_RENAME: u64 = 22;
+pub const SYS_CACHESTAT: u64 = 23;
+pub const SYS_SEM_CREATE: u64 = 24;
+pub const SYS_SEM_WAIT: u64 = 25;
+pub const SYS_SEM_POST: u64 = 26;
 
 pub const FD_CLOSED: u64 = 0;
 pub const FD_KEYBOARD: u64 = 1;
@@ -222,6 +229,50 @@ pub fn spawnex(name: &[u8], args: &[&[u8]]) -> u64 {
         name.len() as u64,
         blob.as_ptr() as u64 | ((blob.len() as u64) << 48),
     )
+}
+
+pub fn unlink(path: &[u8]) -> u64 {
+    sys3(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0)
+}
+
+pub fn rmdir(path: &[u8]) -> u64 {
+    sys3(SYS_RMDIR, path.as_ptr() as u64, path.len() as u64, 0)
+}
+
+pub fn rename(old: &[u8], new: &[u8]) -> u64 {
+    sys3(
+        SYS_RENAME,
+        old.as_ptr() as u64 | ((old.len() as u64) << 48),
+        new.as_ptr() as u64 | ((new.len() as u64) << 48),
+        0,
+    )
+}
+
+pub fn cachestat(buf: &mut [u8; 24]) -> u64 {
+    sys3(SYS_CACHESTAT, buf.as_mut_ptr() as u64, 0, 0)
+}
+
+pub fn sem_create(init: u64) -> u64 {
+    sys3(SYS_SEM_CREATE, init, 0, 0)
+}
+
+pub fn sem_wait(h: u64) -> u64 {
+    sys3(SYS_SEM_WAIT, h, 0, 0)
+}
+
+pub fn sem_post(h: u64) -> u64 {
+    sys3(SYS_SEM_POST, h, 0, 0)
+}
+
+pub fn parse_u64(bytes: &[u8]) -> u64 {
+    let mut v: u64 = 0;
+    for b in bytes {
+        if *b < b'0' || *b > b'9' {
+            break;
+        }
+        v = v * 10 + (*b - b'0') as u64;
+    }
+    v
 }
 
 pub fn args(argc: u64, argv: *const *const u8) -> Vec<Vec<u8>> {

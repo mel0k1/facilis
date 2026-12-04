@@ -9,19 +9,16 @@ pub extern "C" fn _start(argc: u64, argv: *const *const u8, _envp: *const *const
     let mut buf = [0u8; 512];
     match args.get(1) {
         Some(p) => {
-            puts("ls: listing\n");
             let n = list(p, &mut buf);
             if n == u64::MAX {
                 puts("ls: no such dir\n");
                 exit(1)
             }
-            puts("ls: got entries\n");
             for e in Iter::new(&buf, n as usize) {
                 puts("  ");
                 puts(e.name());
                 puts("\n");
             }
-            puts("ls: done\n");
         }
         None => {
             let n = list(b"/", &mut buf);

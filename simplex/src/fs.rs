@@ -1,4 +1,5 @@
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::frame::ata;
@@ -9,11 +10,14 @@ const SB_MAGIC: &[u8; 8] = b"FCFSv3\0\0";
 const DIR_MAGIC: &[u8; 8] = b"FCFSDIR\0";
 const KIND_FILE: u8 = 0;
 const KIND_DIR: u8 = 1;
+const KIND_DEAD: u8 = 2;
+const TOMBSTONE: u8 = 0xFF;
 const EOC: u32 = 0xFFFF_FFFF;
 const FAT_ENTRIES: usize = 4096;
 const ENTRIES_PER_SECTOR: usize = 128;
 const DIR_ENTRIES_PER_CLUSTER: usize = 17;
 const MAX_DEPTH: usize = 8;
+const CACHE_SLOTS: usize = 128;
 
 pub const MODE_RDONLY: u64 = 0;
 pub const MODE_WRONLY: u64 = 1;
@@ -36,6 +40,105 @@ static FAT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static FAT_LBA: Mutex<u64> = Mutex::new(0);
 static DATA_START: Mutex<u64> = Mutex::new(0);
 
+struct CacheSlot {
+    used: bool,
+    dirty: bool,
+    lba: u64,
+    stamp: u64,
+    data: [u8; 512],
+}
+
+static CACHE: Mutex<Vec<CacheSlot>> = Mutex::new(Vec::new());
+static CACHE_STATS: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+static CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+fn cache_init() {
+    let mut cache = CACHE.lock();
+    cache.clear();
+    for _ in 0..CACHE_SLOTS {
+        cache.push(CacheSlot {
+            used: false,
+            dirty: false,
+            lba: 0,
+            stamp: 0,
+            data: [0; 512],
+        });
+    }
+}
+
+fn cache_pick_victim(cache: &mut Vec<CacheSlot>) -> usize {
+    let mut best = 0;
+    let mut best_stamp = u64::MAX;
+    for i in 0..cache.len() {
+        let s = &cache[i];
+        let stamp = if s.used { s.stamp } else { 0 };
+        if stamp < best_stamp {
+            best_stamp = stamp;
+            best = i;
+        }
+        if !s.used {
+            break;
+        }
+    }
+    best
+}
+
+fn cache_read(lba: u64, buf: &mut [u8; 512]) -> bool {
+    let mut cache = CACHE.lock();
+    for i in 0..cache.len() {
+        if cache[i].used && cache[i].lba == lba {
+            *buf = cache[i].data;
+            cache[i].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+            CACHE_STATS.lock().0 += 1;
+            return true;
+        }
+    }
+    CACHE_STATS.lock().1 += 1;
+    let victim = cache_pick_victim(&mut cache);
+    if cache[victim].used && cache[victim].dirty {
+        ata::write_sectors(cache[victim].lba, 1, &cache[victim].data);
+        CACHE_STATS.lock().2 += 1;
+    }
+    let ok = ata::read_sectors(lba, 1, &mut cache[victim].data);
+    if !ok {
+        return false;
+    }
+    cache[victim].used = true;
+    cache[victim].dirty = false;
+    cache[victim].lba = lba;
+    cache[victim].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+    *buf = cache[victim].data;
+    true
+}
+
+fn cache_write(lba: u64, data: &[u8; 512]) -> bool {
+    let mut cache = CACHE.lock();
+    for i in 0..cache.len() {
+        if cache[i].used && cache[i].lba == lba {
+            cache[i].data = *data;
+            cache[i].dirty = true;
+            cache[i].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+    }
+    CACHE_STATS.lock().1 += 1;
+    let victim = cache_pick_victim(&mut cache);
+    if cache[victim].used && cache[victim].dirty {
+        ata::write_sectors(cache[victim].lba, 1, &cache[victim].data);
+        CACHE_STATS.lock().2 += 1;
+    }
+    cache[victim].used = true;
+    cache[victim].dirty = true;
+    cache[victim].lba = lba;
+    cache[victim].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+    cache[victim].data = *data;
+    true
+}
+
+pub fn cache_stats() -> (u64, u64, u64) {
+    *CACHE_STATS.lock()
+}
+
 fn le32(b: &[u8]) -> u64 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64
 }
@@ -45,11 +148,11 @@ fn cluster_lba(c: u32) -> u64 {
 }
 
 fn read_cluster(c: u32, out: &mut [u8; 512]) -> bool {
-    ata::read_sectors(cluster_lba(c), 1, out)
+    cache_read(cluster_lba(c), out)
 }
 
 fn write_cluster(c: u32, data: &[u8; 512]) -> bool {
-    ata::write_sectors(cluster_lba(c), 1, data)
+    cache_write(cluster_lba(c), data)
 }
 
 fn fat_write_back(entry: usize) {
@@ -63,7 +166,7 @@ fn fat_write_back(entry: usize) {
         buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     drop(fat);
-    ata::write_sectors(fat_lba + sector as u64, 1, &buf);
+    cache_write(fat_lba + sector as u64, &buf);
 }
 
 fn alloc_cluster() -> Option<u32> {
@@ -131,9 +234,12 @@ fn read_dir_chain(start: u32) -> Option<Vec<([u8; 16], u8, u32, u32)>> {
         let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
         for i in 0..count {
             let off = 16 + i * 28;
+            let kind = buf[off + 16];
+            if kind == TOMBSTONE {
+                continue;
+            }
             let mut name = [0u8; 16];
             name.copy_from_slice(&buf[off..off + 16]);
-            let kind = buf[off + 16];
             let start = le32(&buf[off + 20..off + 24]) as u32;
             let size = le32(&buf[off + 24..off + 28]) as u32;
             out.push((name, kind, start, size));
@@ -160,15 +266,28 @@ fn dir_append_entry(dir_start: u32, name: [u8; 16], kind: u8, start: u32, size: 
             return None;
         }
         let count = le32(&buf[8..12]) as usize;
-        if count < DIR_ENTRIES_PER_CLUSTER {
-            let off = 16 + count * 28;
-            buf[off..off + 16].copy_from_slice(&name);
-            buf[off + 16] = kind;
-            buf[off + 20..off + 24].copy_from_slice(&start.to_le_bytes());
-            buf[off + 24..off + 28].copy_from_slice(&size.to_le_bytes());
-            buf[8..12].copy_from_slice(&((count + 1) as u32).to_le_bytes());
-            return if write_cluster(c, &buf) { Some(()) } else { None };
+        let mut reused = None;
+        for i in 0..count {
+            if buf[16 + i * 28 + 16] == TOMBSTONE {
+                reused = Some(i);
+                break;
+            }
         }
+        let off = match reused {
+            Some(i) => 16 + i * 28,
+            None => {
+                if count >= DIR_ENTRIES_PER_CLUSTER {
+                    continue;
+                }
+                buf[8..12].copy_from_slice(&((count + 1) as u32).to_le_bytes());
+                16 + count * 28
+            }
+        };
+        buf[off..off + 16].copy_from_slice(&name);
+        buf[off + 16] = kind;
+        buf[off + 20..off + 24].copy_from_slice(&start.to_le_bytes());
+        buf[off + 24..off + 28].copy_from_slice(&size.to_le_bytes());
+        return if write_cluster(c, &buf) { Some(()) } else { None };
     }
     let last = *chain_clusters(dir_start)?.last()? as u32;
     let new = chain_extend(last)?;
@@ -266,8 +385,9 @@ fn add_dir_cluster(c: u32, name: [u8; 16], depth: usize, stats: &mut (u32, u32))
 }
 
 pub fn init() -> bool {
+    cache_init();
     let mut sector = [0u8; 512];
-    if !ata::read_sectors(SB_LBA, 1, &mut sector) {
+    if !cache_read(SB_LBA, &mut sector) {
         log!("fs: superblock read failed");
         return false;
     }
@@ -282,7 +402,7 @@ pub fn init() -> bool {
     let mut fat = Vec::new();
     for s in 0..fat_sectors {
         let mut buf = [0u8; 512];
-        if !ata::read_sectors(fat_lba + s, 1, &mut buf) {
+        if !cache_read(fat_lba + s, &mut buf) {
             log!("fs: fat read failed");
             return false;
         }
@@ -302,6 +422,230 @@ pub fn init() -> bool {
     stats.0 -= 1;
     log!("fs: {} dirs, {} files", stats.0, stats.1);
     true
+}
+
+pub fn lookup(path: &[u8]) -> Option<usize> {
+    let tree_len = TREE.lock().len();
+    if tree_len == 0 {
+        return None;
+    }
+    let (dir_path, name) = split_parent(path)?;
+    let name_b = name_bytes16(name)?;
+    let dir = resolve_dir(dir_path)?;
+    find_child_in(dir, &name_b)
+}
+
+fn free_chain(start: u32) {
+    let clusters = match chain_clusters(start) {
+        Some(c) => c,
+        None => return,
+    };
+    {
+        let mut fat = FAT.lock();
+        for c in &clusters {
+            let i = *c as usize;
+            if i < fat.len() {
+                fat[i] = 0;
+            }
+        }
+    }
+    let mut touched: Vec<usize> = Vec::new();
+    for c in clusters {
+        let s = c as usize / ENTRIES_PER_SECTOR;
+        if !touched.contains(&s) {
+            touched.push(s);
+        }
+    }
+    for s in touched {
+        fat_write_back(s * ENTRIES_PER_SECTOR);
+    }
+}
+
+fn tombstone_entry(dir_start: u32, name: &[u8; 16]) -> bool {
+    let clusters = match chain_clusters(dir_start) {
+        Some(c) => c,
+        None => return false,
+    };
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !read_cluster(c, &mut buf) {
+            return false;
+        }
+        let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
+        for i in 0..count {
+            let off = 16 + i * 28;
+            let mut cur = [0u8; 16];
+            cur.copy_from_slice(&buf[off..off + 16]);
+            if &cur == name && buf[off + 16] != TOMBSTONE {
+                buf[off + 16] = TOMBSTONE;
+                return write_cluster(c, &buf);
+            }
+        }
+    }
+    false
+}
+
+fn rewrite_entry_name(dir_start: u32, old: &[u8; 16], new: &[u8; 16]) -> bool {
+    let clusters = match chain_clusters(dir_start) {
+        Some(c) => c,
+        None => return false,
+    };
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !read_cluster(c, &mut buf) {
+            return false;
+        }
+        let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
+        for i in 0..count {
+            let off = 16 + i * 28;
+            let mut cur = [0u8; 16];
+            cur.copy_from_slice(&buf[off..off + 16]);
+            if &cur == old && buf[off + 16] != TOMBSTONE {
+                buf[off..off + 16].copy_from_slice(new);
+                return write_cluster(c, &buf);
+            }
+        }
+    }
+    false
+}
+
+fn unlink_node(node: usize) -> bool {
+    let (kind, start, parent, name, empty) = {
+        let tree = TREE.lock();
+        let n = &tree[node];
+        (n.kind, n.start, n.parent, n.name, n.children.is_empty())
+    };
+    if kind == KIND_DEAD {
+        return false;
+    }
+    if kind == KIND_DIR && !empty {
+        return false;
+    }
+    let dir_start = {
+        let tree = TREE.lock();
+        tree[parent].start
+    };
+    if !tombstone_entry(dir_start, &name) {
+        return false;
+    }
+    free_chain(start);
+    {
+        let mut tree = TREE.lock();
+        tree[node].kind = KIND_DEAD;
+        tree[node].children.clear();
+        tree[parent].children.retain(|&i| i != node);
+    }
+    true
+}
+
+pub fn unlink(path: &[u8]) -> bool {
+    let tree_len = TREE.lock().len();
+    if tree_len == 0 {
+        return false;
+    }
+    match lookup(path) {
+        Some(node) => unlink_node(node),
+        None => false,
+    }
+}
+
+pub fn rmdir(path: &[u8]) -> bool {
+    let tree_len = TREE.lock().len();
+    if tree_len == 0 {
+        return false;
+    }
+    match lookup(path) {
+        Some(node) => {
+            let is_dir = {
+                let tree = TREE.lock();
+                tree[node].kind == KIND_DIR
+            };
+            if !is_dir {
+                return false;
+            }
+            unlink_node(node)
+        }
+        None => false,
+    }
+}
+
+pub fn rename(old: &[u8], new: &[u8]) -> bool {
+    let tree_len = TREE.lock().len();
+    if tree_len == 0 {
+        return false;
+    }
+    let (odir_path, oname) = match split_parent(old) {
+        Some(p) => p,
+        None => return false,
+    };
+    let oname_b = match name_bytes16(oname) {
+        Some(n) => n,
+        None => return false,
+    };
+    let (ndir_path, nname) = match split_parent(new) {
+        Some(p) => p,
+        None => return false,
+    };
+    let nname_b = match name_bytes16(nname) {
+        Some(n) => n,
+        None => return false,
+    };
+    let odir = match resolve_dir(odir_path) {
+        Some(d) => d,
+        None => return false,
+    };
+    let ndir = match resolve_dir(ndir_path) {
+        Some(d) => d,
+        None => return false,
+    };
+    let onode = match find_child_in(odir, &oname_b) {
+        Some(n) => n,
+        None => return false,
+    };
+    let (kind, start, size) = {
+        let tree = TREE.lock();
+        let n = &tree[onode];
+        (n.kind, n.start, n.size)
+    };
+    if find_child_in(ndir, &nname_b).is_some() {
+        return false;
+    }
+    if odir == ndir {
+        let dir_start = {
+            let tree = TREE.lock();
+            tree[odir].start
+        };
+        if !rewrite_entry_name(dir_start, &oname_b, &nname_b) {
+            return false;
+        }
+        let mut tree = TREE.lock();
+        tree[onode].name = nname_b;
+        true
+    } else {
+        if kind != KIND_FILE {
+            return false;
+        }
+        let odir_start = {
+            let tree = TREE.lock();
+            tree[odir].start
+        };
+        let ndir_start = {
+            let tree = TREE.lock();
+            tree[ndir].start
+        };
+        if dir_append_entry(ndir_start, nname_b, kind, start, size as u32).is_none() {
+            return false;
+        }
+        if !tombstone_entry(odir_start, &oname_b) {
+            return false;
+        }
+        let mut tree = TREE.lock();
+        tree[odir].children.retain(|&i| i != onode);
+        tree[ndir].children.push(onode);
+        tree[onode].parent = ndir;
+        tree[onode].name = nname_b;
+        true
+    }
 }
 
 fn resolve_dir(path: &[u8]) -> Option<usize> {
