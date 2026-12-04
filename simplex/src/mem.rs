@@ -129,7 +129,12 @@ impl AddressSpace {
         drop(root);
         let base_t = tables::ptable(base.start_address());
         for i in 0..512 {
-            if i == KERNEL_P4_INDEX || i == tables::offset_index() || i >= 256 {
+            let bi = crate::frame::boot_info_p4_index();
+            if i == KERNEL_P4_INDEX
+                || i == tables::offset_index()
+                || i as u64 == bi
+                || i >= 256
+            {
                 t[i].set_addr(
                     base_t[i].addr(),
                     base_t[i].flags() | PageTableFlags::USER_ACCESSIBLE,

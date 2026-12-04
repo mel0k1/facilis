@@ -14,6 +14,7 @@ mod syscall;
 use bootloader_api::config::{BootloaderConfig, Mapping};
 use bootloader_api::info::Optional;
 use bootloader_api::BootInfo;
+use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::instructions::interrupts;
 
 static BOOTLOADER_CONFIG: BootloaderConfig = {
@@ -22,12 +23,16 @@ static BOOTLOADER_CONFIG: BootloaderConfig = {
     config
 };
 
+static BOOT_INFO_P4_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
+
 bootloader_api::entry_point!(kernel_start, config = &BOOTLOADER_CONFIG);
 
 fn kernel_start(boot_info: &'static mut BootInfo) -> ! {
     interrupts::disable();
     frame::serial::init();
     log!("simplex framekernel boot");
+    let bi = boot_info as *const BootInfo as u64;
+    BOOT_INFO_P4_INDEX.store((bi >> 39) & 0x1FF, Ordering::Relaxed);
     frame::switch_to_boot_stack(kernel_run as usize, boot_info as *mut BootInfo as usize)
 }
 

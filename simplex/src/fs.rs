@@ -8,7 +8,7 @@ use crate::log;
 const SB_LBA: u64 = 8192;
 const SB_MAGIC: &[u8; 8] = b"FCFSv3\0\0";
 const DIR_MAGIC: &[u8; 8] = b"FCFSDIR\0";
-const KIND_FILE: u8 = 0;
+pub const KIND_FILE: u8 = 0;
 const KIND_DIR: u8 = 1;
 const KIND_DEAD: u8 = 2;
 const TOMBSTONE: u8 = 0xFF;
@@ -22,7 +22,7 @@ const CACHE_SLOTS: usize = 128;
 pub const MODE_RDONLY: u64 = 0;
 pub const MODE_WRONLY: u64 = 1;
 pub const MODE_RDWR: u64 = 2;
-pub const O_CREAT: u64 = 4;
+pub const O_CREAT: u64 = 0x40;
 pub const R_READ: u8 = 1;
 pub const R_WRITE: u8 = 2;
 
@@ -586,10 +586,10 @@ fn unlink_disk(node: usize) -> bool {
 }
 
 fn unlink_node(node: usize) -> bool {
-    let (kind, start, freed, empty) = {
+    let (kind, freed, empty) = {
         let tree = TREE.lock();
         let n = &tree[node];
-        (n.kind, n.start, n.freed, n.children.is_empty())
+        (n.kind, n.freed, n.children.is_empty())
     };
     if freed {
         return false;
@@ -600,10 +600,41 @@ fn unlink_node(node: usize) -> bool {
     if !unlink_disk(node) {
         return false;
     }
+    release_if_dead(node);
+    true
+}
+
+fn names_on(start: u32) -> u32 {
+    TREE.lock()
+        .iter()
+        .filter(|n| n.start == start && n.kind == KIND_FILE)
+        .count() as u32
+}
+
+/// the chain is released only when no live names and no open fds point at
+/// the same data; every dead node sharing the start is marked freed together
+fn release_if_dead(node: usize) {
+    let (start, freed) = {
+        let tree = TREE.lock();
+        let n = &tree[node];
+        (n.start, n.freed)
+    };
+    if freed {
+        return;
+    }
+    if names_on(start) > 0 {
+        return;
+    }
+    if crate::proc::fd_count_on_data(start) > 0 {
+        return;
+    }
     free_chain(start);
     let mut tree = TREE.lock();
-    tree[node].freed = true;
-    true
+    for n in tree.iter_mut() {
+        if n.start == start && n.kind == KIND_DEAD {
+            n.freed = true;
+        }
+    }
 }
 
 /// unix semantics: unlinked name, data survives while open fds exist.
@@ -621,17 +652,15 @@ pub fn unlink_soft(node: usize) -> bool {
 
 /// last fd on a dead node was closed - release the deferred cluster chain.
 pub fn on_last_close(node: usize) {
-    let (kind, start, freed) = {
+    let (kind, freed) = {
         let tree = TREE.lock();
         let n = &tree[node];
-        (n.kind, n.start, n.freed)
+        (n.kind, n.freed)
     };
     if kind != KIND_DEAD || freed {
         return;
     }
-    free_chain(start);
-    let mut tree = TREE.lock();
-    tree[node].freed = true;
+    release_if_dead(node);
 }
 
 fn rmtree_node(node: usize) -> bool {
@@ -716,6 +745,62 @@ pub fn rmdir(path: &[u8]) -> bool {
         }
         None => false,
     }
+}
+
+/// hard link: a new name pointing at the same cluster chain and size.
+/// the data dies only when the last name is gone and no fd holds it.
+pub fn link(old: &[u8], new: &[u8]) -> bool {
+    let tree_len = TREE.lock().len();
+    if tree_len == 0 {
+        return false;
+    }
+    let onode = match lookup(old) {
+        Some(n) => n,
+        None => return false,
+    };
+    let (kind, start, size) = {
+        let tree = TREE.lock();
+        let n = &tree[onode];
+        (n.kind, n.start, n.size)
+    };
+    if kind != KIND_FILE {
+        return false;
+    }
+    let (ndir_path, nname) = match split_parent(new) {
+        Some(p) => p,
+        None => return false,
+    };
+    let nname_b = match name_bytes16(nname) {
+        Some(n) => n,
+        None => return false,
+    };
+    let ndir = match resolve_dir(ndir_path) {
+        Some(d) => d,
+        None => return false,
+    };
+    if find_child_in(ndir, &nname_b).is_some() {
+        return false;
+    }
+    let ndir_start = {
+        let tree = TREE.lock();
+        tree[ndir].start
+    };
+    if dir_append_entry(ndir_start, nname_b, KIND_FILE, start, size as u32).is_none() {
+        return false;
+    }
+    let mut tree = TREE.lock();
+    tree.push(Node {
+        name: nname_b,
+        kind: KIND_FILE,
+        start,
+        size,
+        parent: ndir,
+        children: Vec::new(),
+        freed: false,
+    });
+    let idx = tree.len() - 1;
+    tree[ndir].children.push(idx);
+    true
 }
 
 pub fn rename(old: &[u8], new: &[u8]) -> bool {
@@ -903,6 +988,45 @@ fn create_node(parent: usize, name: &[u8; 16], kind: u8) -> Option<usize> {
     Some(new_idx)
 }
 
+pub fn node_kind(node: usize) -> u8 {
+    TREE.lock().get(node).map(|n| n.kind).unwrap_or(KIND_DEAD)
+}
+
+pub fn node_start(node: usize) -> Option<u32> {
+    let tree = TREE.lock();
+    tree.get(node).and_then(|n| {
+        if n.kind == KIND_FILE || (n.kind == KIND_DEAD && !n.freed) {
+            Some(n.start)
+        } else {
+            None
+        }
+    })
+}
+
+pub fn node_size(node: usize) -> u64 {
+    TREE.lock().get(node).map(|n| n.size).unwrap_or(0)
+}
+
+/// every name sharing the data sees the new size, on disk too
+fn sync_sizes(start: u32, size: u64) {
+    {
+        let mut tree = TREE.lock();
+        for n in tree.iter_mut() {
+            if n.start == start && (n.kind == KIND_FILE || (n.kind == KIND_DEAD && !n.freed)) {
+                n.size = size;
+            }
+        }
+    }
+    let entries: Vec<(usize, [u8; 16])> = TREE.lock()
+        .iter()
+        .filter(|n| n.start == start && n.kind == KIND_FILE)
+        .map(|n| (n.parent, n.name))
+        .collect();
+    for (parent, name) in entries {
+        update_dir_entry_size(parent, &name, size as u32);
+    }
+}
+
 pub fn open(path: &[u8], flags: u64) -> Option<(usize, u8)> {
     let mode = flags & 3;
     let creat = flags & O_CREAT != 0;
@@ -1002,10 +1126,10 @@ pub fn write_at(node: usize, offset: u64, data: &[u8]) -> u64 {
     if data.is_empty() {
         return 0;
     }
-    let (start, size, kind, freed, parent, name) = {
+    let (start, size, kind, freed) = {
         let tree = TREE.lock();
         let n = &tree[node];
-        (n.start, n.size, n.kind, n.freed, n.parent, n.name)
+        (n.start, n.size, n.kind, n.freed)
     };
     let zombie = kind == KIND_DEAD && !freed;
     if kind != KIND_FILE && !zombie {
@@ -1053,11 +1177,7 @@ pub fn write_at(node: usize, offset: u64, data: &[u8]) -> u64 {
         off_in = 0;
     }
     if end > size {
-        {
-            let mut tree = TREE.lock();
-            tree[node].size = end;
-        }
-        update_dir_entry_size(parent, &name, end as u32);
+        sync_sizes(start, end);
     }
     data.len() as u64
 }

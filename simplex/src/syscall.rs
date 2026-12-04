@@ -7,87 +7,139 @@ use crate::frame;
 use crate::mem;
 use crate::proc;
 
-const SYS_WRITE: u64 = 0;
-const SYS_EXIT: u64 = 1;
-const SYS_SPAWN: u64 = 2;
-const SYS_WAIT: u64 = 3;
-const SYS_INFO: u64 = 4;
-const SYS_READ: u64 = 5;
-const SYS_CLOCK: u64 = 6;
-const SYS_SLEEP: u64 = 7;
-const SYS_GETPID: u64 = 8;
-const SYS_YIELD: u64 = 9;
-const SYS_SPAWNIN: u64 = 10;
-const SYS_PIPE: u64 = 11;
-const SYS_FDINFO: u64 = 12;
-const SYS_DUP: u64 = 13;
-const SYS_CLOSE: u64 = 14;
-const SYS_LIST: u64 = 15;
-const SYS_READFILE: u64 = 16;
-const SYS_OPEN: u64 = 17;
-const SYS_MKDIR: u64 = 18;
-const SYS_SPAWNE: u64 = 19;
-const SYS_UNLINK: u64 = 20;
-const SYS_RMDIR: u64 = 21;
-const SYS_RENAME: u64 = 22;
-const SYS_CACHESTAT: u64 = 23;
-const SYS_SEM_CREATE: u64 = 24;
-const SYS_SEM_WAIT: u64 = 25;
-const SYS_SEM_POST: u64 = 26;
-const SYS_CV_CREATE: u64 = 27;
-const SYS_CV_WAIT: u64 = 28;
-const SYS_CV_SIGNAL: u64 = 29;
-const SYS_CV_BROADCAST: u64 = 30;
-const SYS_RMTREE: u64 = 31;
+const FABI: u64 = 4096;
+
+const SYS_READ: u64 = 0;
+const SYS_WRITE: u64 = 1;
+const SYS_OPEN: u64 = 2;
+const SYS_CLOSE: u64 = 3;
+const SYS_LSEEK: u64 = 8;
+const SYS_PREAD: u64 = 17;
+const SYS_PWRITE: u64 = 18;
+const SYS_PIPE: u64 = 22;
+const SYS_DUP: u64 = 32;
+const SYS_NANOSLEEP: u64 = 35;
+const SYS_GETPID: u64 = 39;
+const SYS_EXIT: u64 = 60;
+const SYS_RENAME: u64 = 82;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_LINK: u64 = 86;
+const SYS_UNLINK: u64 = 87;
+
+const F_SPAWN: u64 = FABI;
+const F_SPAWNE: u64 = FABI + 1;
+const F_SPAWNIN: u64 = FABI + 2;
+const F_WAIT: u64 = FABI + 3;
+const F_INFO: u64 = FABI + 4;
+const F_CLOCK: u64 = FABI + 5;
+const F_SLEEP: u64 = FABI + 6;
+const F_YIELD: u64 = FABI + 7;
+const F_FDINFO: u64 = FABI + 8;
+const F_LIST: u64 = FABI + 9;
+const F_READFILE: u64 = FABI + 10;
+const F_CACHESTAT: u64 = FABI + 11;
+const F_SEM_CREATE: u64 = FABI + 12;
+const F_SEM_WAIT: u64 = FABI + 13;
+const F_SEM_POST: u64 = FABI + 14;
+const F_CV_CREATE: u64 = FABI + 15;
+const F_CV_WAIT: u64 = FABI + 16;
+const F_CV_SIGNAL: u64 = FABI + 17;
+const F_CV_BROADCAST: u64 = FABI + 18;
+const F_RMTREE: u64 = FABI + 19;
+const F_MUTEX_CREATE: u64 = FABI + 20;
+const F_MUTEX_LOCK: u64 = FABI + 21;
+const F_MUTEX_UNLOCK: u64 = FABI + 22;
+const F_MUTEX_TRYLOCK: u64 = FABI + 23;
+const F_TASKSTAT: u64 = FABI + 24;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
+const MAX_PATH: usize = 64;
+
+pub const VERSION: &str = "0.8.0";
+pub const LINUX_SYSCALLS: u64 = 18;
+pub const FACILIS_SYSCALLS: u64 = 25;
 
 #[no_mangle]
-extern "sysv64" fn syscall_dispatch(num: u64, a1: u64, a2: u64, a3: u64, saved_rsp: u64) -> u64 {
+extern "sysv64" fn syscall_dispatch(
+    num: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    saved_rsp: u64,
+) -> u64 {
     proc::record_saved(saved_rsp);
     match num {
-        SYS_WRITE => sys_write(a1, a2, a3),
-        SYS_EXIT => proc::exit_current(a1),
-        SYS_SPAWN => sys_spawn(a1, a2),
-        SYS_WAIT => sys_wait(a1),
-        SYS_INFO => sys_info(a1, a2),
         SYS_READ => sys_read(a1, a2, a3),
-        SYS_CLOCK => sys_clock(a1, a2),
-        SYS_SLEEP => proc::sleep_for(a1),
+        SYS_WRITE => sys_write(a1, a2, a3),
+        SYS_OPEN => sys_open(a1, a2),
+        SYS_CLOSE => proc::fd_close(a1),
+        SYS_LSEEK => proc::fd_seek(a1, a2, a3),
+        SYS_PREAD => sys_pread(a1, a2, a3, a4),
+        SYS_PWRITE => sys_pwrite(a1, a2, a3, a4),
+        SYS_PIPE => sys_pipe(a1),
+        SYS_DUP => proc::fd_dup(a1),
+        SYS_NANOSLEEP => sys_nanosleep(a1),
         SYS_GETPID => proc::current_id(),
-        SYS_YIELD => {
-            proc::yield_now();
-            0
-        }
-        SYS_SPAWNIN => {
+        SYS_EXIT => proc::exit_current(a1),
+        SYS_RENAME => sys_rename(a1, a2),
+        SYS_MKDIR => sys_mkdir(a1),
+        SYS_RMDIR => sys_rmdir(a1),
+        SYS_LINK => sys_link(a1, a2),
+        SYS_UNLINK => sys_unlink(a1),
+        F_SPAWN => sys_spawn(a1, a2),
+        F_SPAWNE => sys_spawnex(a1, a2, a3),
+        F_SPAWNIN => {
             let handle = a3 & 0xFFFF_FFFF;
             let mode = a3 >> 32;
             sys_spawnin(a1, a2, handle, mode)
         }
-        SYS_PIPE => proc::pipe_create(),
-        SYS_FDINFO => proc::fd_info(a1),
-        SYS_DUP => proc::fd_dup(a1),
-        SYS_CLOSE => proc::fd_close(a1),
-        SYS_LIST => sys_list(a1, a2, a3),
-        SYS_READFILE => sys_readfile(a1, a2, a3),
-        SYS_OPEN => sys_open(a1, a2, a3),
-        SYS_MKDIR => sys_mkdir(a1, a2),
-        SYS_SPAWNE => sys_spawnex(a1, a2, a3),
-        SYS_UNLINK => sys_unlink(a1, a2, false),
-        SYS_RMDIR => sys_unlink(a1, a2, true),
-        SYS_RENAME => sys_rename(a1, a2),
-        SYS_CACHESTAT => sys_cachestat(a1),
-        SYS_SEM_CREATE => proc::sem_create(a1),
-        SYS_SEM_WAIT => proc::sem_wait(a1),
-        SYS_SEM_POST => proc::sem_post(a1),
-        SYS_CV_CREATE => proc::cv_create(),
-        SYS_CV_WAIT => proc::cv_wait(a1, a2),
-        SYS_CV_SIGNAL => proc::cv_signal(a1),
-        SYS_CV_BROADCAST => proc::cv_broadcast(a1),
-        SYS_RMTREE => sys_rmtree(a1, a2),
+        F_WAIT => sys_wait(a1),
+        F_INFO => sys_info(a1, a2),
+        F_CLOCK => sys_clock(a1, a2),
+        F_SLEEP => proc::sleep_for(a1),
+        F_YIELD => {
+            proc::yield_now();
+            0
+        }
+        F_FDINFO => proc::fd_info(a1),
+        F_LIST => sys_list(a1, a2, a3),
+        F_READFILE => sys_readfile(a1, a2, a3),
+        F_CACHESTAT => sys_cachestat(a1),
+        F_SEM_CREATE => proc::sem_create(a1),
+        F_SEM_WAIT => proc::sem_wait(a1),
+        F_SEM_POST => proc::sem_post(a1),
+        F_CV_CREATE => proc::cv_create(),
+        F_CV_WAIT => proc::cv_wait(a1, a2),
+        F_CV_SIGNAL => proc::cv_signal(a1),
+        F_CV_BROADCAST => proc::cv_broadcast(a1),
+        F_RMTREE => sys_rmtree(a1, a2),
+        F_MUTEX_CREATE => proc::mutex_create(),
+        F_MUTEX_LOCK => proc::mutex_lock(a1),
+        F_MUTEX_UNLOCK => proc::mutex_unlock(a1),
+        F_MUTEX_TRYLOCK => proc::mutex_trylock(a1),
+        F_TASKSTAT => proc::taskstat(),
         _ => ERR,
     }
+}
+
+fn user_path(ptr: u64) -> Option<Vec<u8>> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for _ in 0..MAX_PATH {
+        let byte = mem::user_read(VirtAddr::new(ptr + out.len() as u64), 1)?;
+        if byte[0] == 0 {
+            return Some(out);
+        }
+        out.push(byte[0]);
+    }
+    None
 }
 
 fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
@@ -102,6 +154,51 @@ fn sys_read(fd: u64, ptr: u64, cap: u64) -> u64 {
         return ERR;
     }
     proc::read_fd(fd, ptr, cap)
+}
+
+fn sys_pread(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
+    if ptr == 0 || cap == 0 || cap > MAX_IO {
+        return ERR;
+    }
+    proc::pread_fd(fd, ptr, cap, offset)
+}
+
+fn sys_pwrite(fd: u64, ptr: u64, len: u64, offset: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > MAX_IO {
+        return ERR;
+    }
+    proc::pwrite_fd(fd, ptr, len, offset)
+}
+
+fn sys_pipe(buf: u64) -> u64 {
+    if buf == 0 {
+        return ERR;
+    }
+    let (rd, wr) = match proc::pipe_pair() {
+        Some(v) => v,
+        None => return ERR,
+    };
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&rd.to_le_bytes());
+    out[8..16].copy_from_slice(&wr.to_le_bytes());
+    match mem::user_write(VirtAddr::new(buf), &out) {
+        Some(_) => 0,
+        None => ERR,
+    }
+}
+
+fn sys_nanosleep(ts: u64) -> u64 {
+    if ts == 0 {
+        return ERR;
+    }
+    let raw = match mem::user_read(VirtAddr::new(ts), 16) {
+        Some(b) => b,
+        None => return ERR,
+    };
+    let sec = u64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
+    let nsec = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
+    let ms = sec.saturating_mul(1000) + nsec / 1_000_000;
+    proc::sleep_for(ms)
 }
 
 fn sys_clock(ptr: u64, cap: u64) -> u64 {
@@ -210,29 +307,35 @@ fn sys_readfile(ptr: u64, len: u64, a3: u64) -> u64 {
     }
 }
 
-fn sys_open(ptr: u64, len: u64, flags: u64) -> u64 {
-    if ptr == 0 || len == 0 || len > 64 {
-        return ERR;
-    }
-    match mem::user_read(VirtAddr::new(ptr), len as usize) {
-        Some(path) => proc::fd_open(&path, flags),
-        None => ERR,
+fn sys_open(path_ptr: u64, flags: u64) -> u64 {
+    let path = match user_path(path_ptr) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    proc::fd_open(&path, flags)
+}
+
+fn sys_mkdir(path_ptr: u64) -> u64 {
+    let path = match user_path(path_ptr) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    if crate::fs::mkdir(&path) {
+        0
+    } else {
+        ERR
     }
 }
 
-fn sys_mkdir(ptr: u64, len: u64) -> u64 {
-    if ptr == 0 || len == 0 || len > 64 {
-        return ERR;
-    }
-    match mem::user_read(VirtAddr::new(ptr), len as usize) {
-        Some(path) => {
-            if crate::fs::mkdir(&path) {
-                0
-            } else {
-                ERR
-            }
-        }
-        None => ERR,
+fn sys_rmdir(path_ptr: u64) -> u64 {
+    let path = match user_path(path_ptr) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    if crate::fs::rmdir(&path) {
+        0
+    } else {
+        ERR
     }
 }
 
@@ -255,38 +358,32 @@ fn sys_spawnex(ptr: u64, len: u64, a3: u64) -> u64 {
     proc::spawnex(&name, &args)
 }
 
-fn sys_unlink(ptr: u64, len: u64, dir: bool) -> u64 {
-    if ptr == 0 || len == 0 || len > 64 {
-        return ERR;
-    }
-    let path = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+fn sys_unlink(path_ptr: u64) -> u64 {
+    let path = match user_path(path_ptr) {
         Some(p) => p,
         None => return ERR,
     };
-    if dir {
-        if crate::fs::rmdir(&path) {
+    let node = match crate::fs::lookup(&path) {
+        Some(n) => n,
+        None => return ERR,
+    };
+    if crate::fs::node_kind(node) != crate::fs::KIND_FILE {
+        return ERR;
+    }
+    let start = match crate::fs::node_start(node) {
+        Some(s) => s,
+        None => return ERR,
+    };
+    if proc::fd_count_on_data(start) > 0 {
+        if crate::fs::unlink_soft(node) {
             0
         } else {
             ERR
         }
+    } else if crate::fs::unlink(&path) {
+        0
     } else {
-        // unix semantics: an unlinked file with open fds keeps its data
-        // until the last fd closes
-        let node = match crate::fs::lookup(&path) {
-            Some(n) => n,
-            None => return ERR,
-        };
-        if proc::fd_count_on(node) > 0 {
-            if crate::fs::unlink_soft(node) {
-                0
-            } else {
-                ERR
-            }
-        } else if crate::fs::unlink(&path) {
-            0
-        } else {
-            ERR
-        }
+        ERR
     }
 }
 
@@ -305,21 +402,32 @@ fn sys_rmtree(ptr: u64, len: u64) -> u64 {
     }
 }
 
-fn sys_rename(a1: u64, a2: u64) -> u64 {
-    let (old, old_len) = unpack_buf(a1);
-    let (new, new_len) = unpack_buf(a2);
-    if old == 0 || old_len == 0 || old_len > 64 || new == 0 || new_len == 0 || new_len > 64 {
-        return ERR;
+fn sys_rename(old_ptr: u64, new_ptr: u64) -> u64 {
+    let old = match user_path(old_ptr) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    let new = match user_path(new_ptr) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    if crate::fs::rename(&old, &new) {
+        0
+    } else {
+        ERR
     }
-    let old_p = match mem::user_read(VirtAddr::new(old), old_len as usize) {
+}
+
+fn sys_link(old_ptr: u64, new_ptr: u64) -> u64 {
+    let old = match user_path(old_ptr) {
         Some(p) => p,
         None => return ERR,
     };
-    let new_p = match mem::user_read(VirtAddr::new(new), new_len as usize) {
+    let new = match user_path(new_ptr) {
         Some(p) => p,
         None => return ERR,
     };
-    if crate::fs::rename(&old_p, &new_p) {
+    if crate::fs::link(&old, &new) {
         0
     } else {
         ERR
@@ -348,7 +456,12 @@ fn sys_info(ptr: u64, cap: u64) -> u64 {
     let mut s = String::new();
     let _ = write!(
         s,
-        "os       facilis 0.4.0\nkernel   simplex 0.4.0\nuptime   {} ms\n",
+        "os       facilis {}\nkernel   simplex {}\narch     x86_64\nabi      linux {} + facilis {} (base {})\nuptime   {} ms\n",
+        VERSION,
+        VERSION,
+        LINUX_SYSCALLS,
+        FACILIS_SYSCALLS,
+        FABI,
         frame::legacy::uptime_ms()
     );
     let n = (cap as usize).min(s.len());

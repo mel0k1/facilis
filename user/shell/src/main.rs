@@ -2,12 +2,13 @@
 #![no_main]
 
 use simplex_api::{
-    exit, pipe, putnum, puts, rmtree, spawn_in, spawnex, unlink, wait, write, read, rename,
+    close, exit, fdinfo, pipe2, putnum, puts, rmtree, spawn_in, spawnex, unlink, wait, write, read,
+    rename,
 };
 
 const CMDS: &[&[u8]] = &[
     b"hello", b"fetch", b"clock", b"gen", b"sum", b"ls", b"cat", b"fdump", b"mkfile", b"race",
-    b"zap", b"cv",
+    b"zap", b"cv", b"pw", b"lnk", b"mux", b"slots", b"noop",
 ];
 
 fn read_char() -> u8 {
@@ -69,39 +70,50 @@ pub extern "C" fn _start() -> ! {
             exit(0)
         }
         if cmd == b"pipe" {
-            let h = pipe();
-            if h == 0 {
+            let (rd, wr) = pipe2();
+            if rd == 0 || wr == 0 {
                 puts("shell: pipe failed\n");
                 continue;
             }
+            let h = fdinfo(wr) >> 16;
             let w = spawn_in(b"gen", h, 1);
             let r = spawn_in(b"sum", h, 0);
             if w == 0 || r == 0 {
                 puts("shell: spawn failed\n");
+                close(wr);
+                close(rd);
                 continue;
             }
+            close(wr);
+            close(rd);
             wait(w);
             wait(r);
             puts("[shell] pipe done\n");
             continue;
         }
         if cmd == b"rights" {
-            let h = pipe();
-            if h == 0 {
+            let (rd, wr) = pipe2();
+            if rd == 0 || wr == 0 {
                 puts("shell: pipe failed\n");
                 continue;
             }
+            let h = fdinfo(wr) >> 16;
             let w = spawn_in(b"probe", h, 1);
             if w == 0 {
                 puts("shell: spawn failed\n");
+                close(wr);
+                close(rd);
                 continue;
             }
+            close(wr);
             wait(w);
             let r = spawn_in(b"probe", h, 0);
             if r == 0 {
                 puts("shell: spawn failed\n");
+                close(rd);
                 continue;
             }
+            close(rd);
             wait(r);
             puts("[shell] rights ok\n");
             continue;

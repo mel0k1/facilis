@@ -60,6 +60,10 @@ pub fn halt(reason: &str) -> ! {
     }
 }
 
+pub fn boot_info_p4_index() -> u64 {
+    crate::BOOT_INFO_P4_INDEX.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn switch_to_boot_stack(continuation: usize, arg: usize) -> ! {
     let top = unsafe { VirtAddr::from_ptr(&*core::ptr::addr_of!(BOOT_STACK)) + 65536 };
     unsafe {

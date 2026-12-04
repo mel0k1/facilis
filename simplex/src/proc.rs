@@ -22,6 +22,7 @@ const RAX_OFFSET: u64 = 14 * 8;
 const PIPE_CAP: usize = 4096;
 const FD_READ: u8 = 1;
 const FD_WRITE: u8 = 2;
+const MAX_TASKS: usize = 64;
 
 static PROGRAMS: &[(&str, &[u8])] = &[(
     "init",
@@ -36,6 +37,7 @@ enum State {
     BlockedPipeR(u64),
     BlockedPipeW(u64),
     BlockedSem(u64),
+    BlockedMutex(u64),
     BlockedCv(u64),
     Sleeping(u64),
     Done(u64),
@@ -83,9 +85,17 @@ struct Sem {
 
 static SEMS: Mutex<Vec<Sem>> = Mutex::new(Vec::new());
 
+struct Kmutex {
+    owner: u64,
+    count: u32,
+}
+
+static MUTEXES: Mutex<Vec<Kmutex>> = Mutex::new(Vec::new());
+
 pub struct Task {
     id: u64,
     state: State,
+    reaped: bool,
     saved_rsp: u64,
     cr3: PhysFrame<Size4KiB>,
     _kstack: Box<[u8]>,
@@ -112,6 +122,7 @@ impl Task {
 pub struct Scheduler {
     tasks: Vec<Task>,
     ready: VecDeque<u64>,
+    free_slots: Vec<usize>,
     current: Option<u64>,
     next_id: u64,
 }
@@ -119,6 +130,7 @@ pub struct Scheduler {
 static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
     tasks: Vec::new(),
     ready: VecDeque::new(),
+    free_slots: Vec::new(),
     current: None,
     next_id: 0,
 });
@@ -158,7 +170,11 @@ pub fn record_saved(rsp: u64) {
 }
 
 pub fn current_id() -> u64 {
-    SCHED.lock().current.unwrap_or(u64::MAX)
+    let s = SCHED.lock();
+    match s.current {
+        Some(c) => s.tasks[c as usize].id,
+        None => u64::MAX,
+    }
 }
 
 pub fn schedule_switch() {
@@ -323,6 +339,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
     Task {
         id: 0,
         state: State::Ready,
+        reaped: false,
         saved_rsp,
         cr3: space.p4,
         _kstack: kbox,
@@ -335,14 +352,42 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
     }
 }
 
+fn place_task(t: Task, s: &mut Scheduler) -> usize {
+    match s.free_slots.pop() {
+        Some(slot) => {
+            s.tasks[slot] = t;
+            slot
+        }
+        None => {
+            let slot = if s.tasks.len() >= MAX_TASKS {
+                s.tasks
+                    .iter()
+                    .position(|t| matches!(t.state, State::Done(_)))
+            } else {
+                None
+            };
+            match slot {
+                Some(i) => {
+                    s.tasks[i] = t;
+                    i
+                }
+                None => {
+                    s.tasks.push(t);
+                    s.tasks.len() - 1
+                }
+            }
+        }
+    }
+}
+
 fn push_task_with(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> u64 {
     let mut s = SCHED.lock();
     let id = s.next_id;
     s.next_id += 1;
     let mut t = create_task(blob, argv, env);
     t.id = id;
-    s.tasks.push(t);
-    s.ready.push_back(id);
+    let slot = place_task(t, &mut s);
+    s.ready.push_back(slot as u64);
     id
 }
 
@@ -428,8 +473,8 @@ pub fn spawn_in(name: &[u8], handle: u64, mode: u64) -> u64 {
         }
         _ => {}
     }
-    s.tasks.push(t);
-    s.ready.push_back(id);
+    let slot = place_task(t, &mut s);
+    s.ready.push_back(slot as u64);
     id
 }
 
@@ -438,14 +483,26 @@ pub fn wait(target: u64, current: u64) -> Result<u64, ()> {
         return Err(());
     }
     let mut s = SCHED.lock();
-    let state = match s.tasks.get(target as usize) {
+    let slot = match s.tasks.iter().position(|t| t.id == target) {
+        Some(i) => i,
         None => return Err(()),
-        Some(t) => t.state,
     };
+    let state = s.tasks[slot].state;
     match state {
-        State::Done(code) => Ok(code),
+        State::Done(code) => {
+            if s.tasks[slot].reaped {
+                return Err(());
+            }
+            s.tasks[slot].reaped = true;
+            s.free_slots.push(slot);
+            Ok(code)
+        }
         _ => {
-            s.tasks[current as usize].state = State::BlockedOn(target);
+            let cur_slot = match s.tasks.iter().position(|t| t.id == current) {
+                Some(i) => i,
+                None => return Err(()),
+            };
+            s.tasks[cur_slot].state = State::BlockedOn(target);
             drop(s);
             schedule_switch();
             Ok(0)
@@ -460,8 +517,7 @@ pub fn wake_sleepers(now: u64) {
             if now >= deadline {
                 set_rax(s.tasks[i].saved_rsp, 0);
                 s.tasks[i].state = State::Ready;
-                let id = s.tasks[i].id;
-                s.ready.push_back(id);
+                s.ready.push_back(i as u64);
             }
         }
     }
@@ -512,8 +568,7 @@ pub fn key_wake() {
     };
     set_rax(rsp, res);
     s.tasks[idx].state = State::Ready;
-    let id = s.tasks[idx].id;
-    s.ready.push_back(id);
+    s.ready.push_back(idx as u64);
 }
 
 pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
@@ -662,8 +717,7 @@ fn wake_pipe_readers_locked(s: &mut Scheduler, h: u64) {
         .unwrap_or(u64::MAX);
     set_rax(rsp, res);
     s.tasks[idx].state = State::Ready;
-    let id = s.tasks[idx].id;
-    s.ready.push_back(id);
+    s.ready.push_back(idx as u64);
 }
 
 fn pipe_writer_gone_locked(s: &mut Scheduler, h: u64) {
@@ -748,6 +802,212 @@ pub fn fd_open_on(node: usize) -> bool {
         .any(|t| t.fds.iter().any(|e| matches!(e.kind, FdKind::File(n) if n == node)))
 }
 
+pub fn fd_count_on_data(start: u32) -> u32 {
+    let s = SCHED.lock();
+    s.tasks
+        .iter()
+        .map(|t| {
+            t.fds
+                .iter()
+                .filter(|e| {
+                    matches!(e.kind, FdKind::File(n) if crate::fs::node_start(n) == Some(start))
+                })
+                .count() as u32
+        })
+        .sum()
+}
+
+pub fn pread_fd(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
+    let entry = {
+        let s = SCHED.lock();
+        let id = match s.current {
+            Some(i) => i,
+            None => return u64::MAX,
+        };
+        match s.tasks[id as usize].fds.get(fd as usize) {
+            Some(e) => *e,
+            None => return u64::MAX,
+        }
+    };
+    match entry.kind {
+        FdKind::File(node) if entry.rights & FD_READ != 0 => {
+            let mut tmp = alloc::vec![0u8; cap as usize];
+            let n = crate::fs::read_at(node, offset, &mut tmp);
+            if n == u64::MAX {
+                return u64::MAX;
+            }
+            match crate::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize]) {
+                Some(k) => k as u64,
+                None => u64::MAX,
+            }
+        }
+        _ => u64::MAX,
+    }
+}
+
+pub fn pwrite_fd(fd: u64, ptr: u64, len: u64, offset: u64) -> u64 {
+    let entry = {
+        let s = SCHED.lock();
+        let id = match s.current {
+            Some(i) => i,
+            None => return u64::MAX,
+        };
+        match s.tasks[id as usize].fds.get(fd as usize) {
+            Some(e) => *e,
+            None => return u64::MAX,
+        }
+    };
+    match entry.kind {
+        FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
+            let data = match crate::mem::user_read(VirtAddr::new(ptr), len as usize) {
+                Some(d) => d,
+                None => return u64::MAX,
+            };
+            crate::fs::write_at(node, offset, &data)
+        }
+        _ => u64::MAX,
+    }
+}
+
+pub fn fd_seek(fd: u64, off: u64, whence: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let id = match s.current {
+        Some(i) => i,
+        None => return u64::MAX,
+    };
+    let base = {
+        let t = &mut s.tasks[id as usize];
+        match t.fds.get(fd as usize) {
+            Some(e) => match e.kind {
+                FdKind::File(node) => match whence {
+                    0 => off,
+                    1 => e.offset.wrapping_add(off),
+                    2 => crate::fs::node_size(node).wrapping_add(off),
+                    _ => return u64::MAX,
+                },
+                _ => return u64::MAX,
+            },
+            None => return u64::MAX,
+        }
+    };
+    s.tasks[id as usize].fds[fd as usize].offset = base;
+    base
+}
+
+pub fn pipe_pair() -> Option<(u64, u64)> {
+    let h = pipe_create();
+    if h == 0 {
+        return None;
+    }
+    let mut s = SCHED.lock();
+    let id = s.current?;
+    let rd = s.tasks[id as usize].alloc_fd();
+    let wr = s.tasks[id as usize].alloc_fd();
+    s.tasks[id as usize].fds[rd as usize] =
+        FdEntry { kind: FdKind::Pipe(h), rights: FD_READ, offset: 0 };
+    s.tasks[id as usize].fds[wr as usize] =
+        FdEntry { kind: FdKind::Pipe(h), rights: FD_WRITE, offset: 0 };
+    PIPES.lock()[(h - 1) as usize].writers += 1;
+    Some((rd, wr))
+}
+
+pub fn mutex_create() -> u64 {
+    let mut ms = MUTEXES.lock();
+    ms.push(Kmutex { owner: 0, count: 0 });
+    ms.len() as u64
+}
+
+fn mutex_valid(h: u64) -> bool {
+    h > 0 && (h as usize) <= MUTEXES.lock().len()
+}
+
+pub fn mutex_lock(h: u64) -> u64 {
+    if !mutex_valid(h) {
+        return u64::MAX;
+    }
+    let pid = current_id();
+    if pid == u64::MAX {
+        return u64::MAX;
+    }
+    {
+        let mut ms = MUTEXES.lock();
+        let m = &mut ms[h as usize - 1];
+        if m.owner == pid {
+            m.count = m.count.saturating_add(1);
+            return 0;
+        }
+        if m.owner == 0 {
+            m.owner = pid;
+            m.count = 1;
+            return 0;
+        }
+    }
+    let mut s = SCHED.lock();
+    let id = s.current.expect("mutex_lock outside task");
+    s.tasks[id as usize].state = State::BlockedMutex(h);
+    drop(s);
+    loop {
+        schedule_switch();
+    }
+}
+
+pub fn mutex_trylock(h: u64) -> u64 {
+    if !mutex_valid(h) {
+        return u64::MAX;
+    }
+    let pid = current_id();
+    let mut ms = MUTEXES.lock();
+    let m = &mut ms[h as usize - 1];
+    if m.owner == pid {
+        m.count = m.count.saturating_add(1);
+        return 0;
+    }
+    if m.owner == 0 {
+        m.owner = pid;
+        m.count = 1;
+        return 0;
+    }
+    u64::MAX
+}
+
+pub fn mutex_unlock(h: u64) -> u64 {
+    if !mutex_valid(h) {
+        return u64::MAX;
+    }
+    let pid = current_id();
+    let mut s = SCHED.lock();
+    let mut ms = MUTEXES.lock();
+    let m = &mut ms[h as usize - 1];
+    if m.owner != pid {
+        return u64::MAX;
+    }
+    if m.count > 1 {
+        m.count -= 1;
+        return 0;
+    }
+    m.owner = 0;
+    m.count = 0;
+    if let Some(idx) = (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedMutex(h)) {
+        m.owner = s.tasks[idx].id;
+        m.count = 1;
+        let rsp = s.tasks[idx].saved_rsp;
+        set_rax(rsp, 0);
+        s.tasks[idx].state = State::Ready;
+        s.ready.push_back(idx as u64);
+    }
+    0
+}
+
+pub fn taskstat() -> u64 {
+    let s = SCHED.lock();
+    let live = s
+        .tasks
+        .iter()
+        .filter(|t| !matches!(t.state, State::Done(_)))
+        .count() as u64;
+    (live << 32) | (s.next_id & 0xFFFF_FFFF)
+}
+
 pub fn sem_create(init: u64) -> u64 {    let mut sems = SEMS.lock();
     sems.push(Sem { count: init as i64 });
     sems.len() as u64
@@ -787,8 +1047,7 @@ pub fn sem_post(h: u64) -> u64 {
         let rsp = s.tasks[idx].saved_rsp;
         set_rax(rsp, 0);
         s.tasks[idx].state = State::Ready;
-        let id = s.tasks[idx].id;
-        s.ready.push_back(id);
+        s.ready.push_back(idx as u64);
         drop(s);
         return 0;
     }
@@ -838,8 +1097,7 @@ pub fn cv_signal(hcv: u64) -> u64 {
         let rsp = s.tasks[idx].saved_rsp;
         set_rax(rsp, 0);
         s.tasks[idx].state = State::Ready;
-        let id = s.tasks[idx].id;
-        s.ready.push_back(id);
+        s.ready.push_back(idx as u64);
     }
     0
 }
@@ -855,8 +1113,7 @@ pub fn cv_broadcast(hcv: u64) -> u64 {
             let rsp = s.tasks[i].saved_rsp;
             set_rax(rsp, 0);
             s.tasks[i].state = State::Ready;
-            let id = s.tasks[i].id;
-            s.ready.push_back(id);
+            s.ready.push_back(i as u64);
             woken += 1;
         }
     }
@@ -972,15 +1229,13 @@ fn complete_writer(h: u64) {
     if wrote == u64::MAX {
         set_rax(rsp, u64::MAX);
         s.tasks[idx].state = State::Ready;
-        let id = s.tasks[idx].id;
-        s.ready.push_back(id);
+        s.ready.push_back(idx as u64);
     } else if wrote > 0 {
         let total = done + wrote;
         if wrote >= cap {
             set_rax(rsp, total);
             s.tasks[idx].state = State::Ready;
-            let id = s.tasks[idx].id;
-            s.ready.push_back(id);
+            s.ready.push_back(idx as u64);
         } else {
             let t = &mut s.tasks[idx];
             t.io_ptr += wrote;
@@ -1011,8 +1266,7 @@ fn deliver_reader(h: u64) {
         .unwrap_or(u64::MAX);
     set_rax(rsp, res);
     s.tasks[idx].state = State::Ready;
-    let id = s.tasks[idx].id;
-    s.ready.push_back(id);
+    s.ready.push_back(idx as u64);
 }
 
 pub fn yield_now() {
@@ -1027,8 +1281,9 @@ pub fn yield_now() {
 pub fn exit_current(code: u64) -> ! {
     let file_nodes = {
         let mut s = SCHED.lock();
-        let id = s.current.expect("no current task");
-        let file_nodes: Vec<usize> = s.tasks[id as usize]
+        let cur = s.current.expect("no current task");
+        let pid = s.tasks[cur as usize].id;
+        let file_nodes: Vec<usize> = s.tasks[cur as usize]
             .fds
             .iter()
             .filter_map(|e| match e.kind {
@@ -1036,13 +1291,13 @@ pub fn exit_current(code: u64) -> ! {
                 _ => None,
             })
             .collect();
-        for fd in 0..s.tasks[id as usize].fds.len() {
-            if matches!(s.tasks[id as usize].fds[fd].kind, FdKind::File(_)) {
-                s.tasks[id as usize].fds[fd] = FdEntry::closed();
+        for fd in 0..s.tasks[cur as usize].fds.len() {
+            if matches!(s.tasks[cur as usize].fds[fd].kind, FdKind::File(_)) {
+                s.tasks[cur as usize].fds[fd] = FdEntry::closed();
             }
         }
-        s.tasks[id as usize].state = State::Done(code);
-        let write_ends: Vec<u64> = s.tasks[id as usize]
+        s.tasks[cur as usize].state = State::Done(code);
+        let write_ends: Vec<u64> = s.tasks[cur as usize]
             .fds
             .iter()
             .filter(|e| matches!(e.kind, FdKind::Pipe(_)) && e.rights & FD_WRITE != 0)
@@ -1054,15 +1309,20 @@ pub fn exit_current(code: u64) -> ! {
         for h in write_ends {
             pipe_writer_gone_locked(&mut s, h);
         }
+        let mut woken = 0u64;
         for i in 0..s.tasks.len() {
-            let blocked = matches!(s.tasks[i].state, State::BlockedOn(x) if x == id);
+            let blocked = matches!(s.tasks[i].state, State::BlockedOn(x) if x == pid);
             if blocked {
                 let t = &mut s.tasks[i];
                 set_rax(t.saved_rsp, code);
                 t.state = State::Ready;
-                let tid = t.id;
-                s.ready.push_back(tid);
+                s.ready.push_back(i as u64);
+                woken += 1;
             }
+        }
+        if woken > 0 && !s.tasks[cur as usize].reaped {
+            s.tasks[cur as usize].reaped = true;
+            s.free_slots.push(cur as usize);
         }
         file_nodes
     };
