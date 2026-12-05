@@ -4,3 +4,6 @@ simplex/embed
 *.img
 qemu.log
 user/cworld/*.o
+user/cward/stdio.o
+user/cstdio/*.o
+user/csig/*.o

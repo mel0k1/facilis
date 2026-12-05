@@ -13,7 +13,7 @@ const KIND_DIR: u8 = 1;
 const KIND_DEAD: u8 = 2;
 const TOMBSTONE: u8 = 0xFF;
 const EOC: u32 = 0xFFFF_FFFF;
-const FAT_ENTRIES: usize = 4096;
+const FAT_ENTRIES: usize = 8192;
 const ENTRIES_PER_SECTOR: usize = 128;
 const DIR_ENTRIES_PER_CLUSTER: usize = 17;
 const MAX_DEPTH: usize = 8;
@@ -218,7 +218,7 @@ fn fat_write_back(entry: usize) {
 fn alloc_cluster() -> Option<u32> {
     let mut fat = FAT.lock();
     let mut free = None;
-    for i in 0..FAT_ENTRIES.min(fat.len()) {
+    for i in 0..fat.len() {
         if fat[i] == 0 {
             free = Some(i);
             break;

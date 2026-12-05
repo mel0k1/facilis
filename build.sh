@@ -12,8 +12,16 @@ for prog in init fetch hello clock shell gen sum fdump probe ls cat mkfile count
 done
 # cworld: first C program, gcc freestanding against the cward staticlib
 CW=$ROOT/user/target/x86_64-facilis/release/libcward.a
-gcc -O2 -ffreestanding -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -fno-pie -fcf-protection=none -mgeneral-regs-only -c user/cworld/cworld.c -o user/cworld/cworld.o
+CF="-O2 -ffreestanding -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -fno-pie -fcf-protection=none -mgeneral-regs-only"
+gcc $CF -c user/cworld/cworld.c -o user/cworld/cworld.o
+gcc $CF -c user/cward/stdio.c -o user/cward/stdio.o
+ar rcs $CW user/cward/stdio.o
 gcc -nostdlib -static -no-pie -Wl,-T,user/link.ld -Wl,--build-id=none -o simplex/embed/cworld user/cworld/cworld.o $CW
+# cstdio/csig: buffered stdio and signals through cward
+gcc $CF -c user/cstdio/cstdio.c -o user/cstdio/cstdio.o
+gcc -nostdlib -static -no-pie -Wl,-T,user/link.ld -Wl,--build-id=none -o simplex/embed/cstdio user/cstdio/cstdio.o $CW
+gcc $CF -c user/csig/csig.c -o user/csig/csig.o
+gcc -nostdlib -static -no-pie -Wl,-T,user/link.ld -Wl,--build-id=none -o simplex/embed/csig user/csig/csig.o $CW
 
 (cd simplex && RUSTFLAGS="-Z unstable-options" cargo build)
 mkdir -p build

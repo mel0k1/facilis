@@ -9,25 +9,30 @@
 │  gen · sum · fdump · probe · ls · cat ·      │
 │  mkfile · counter · race · zap · cv ·        │
 │  pw · lnk · mux · slots · noop ·             │
-│  crash · crashgp · adv                       │
+│  crash · crashgp · adv · heap · smash · err  │
+│  C-программы на cward: cworld · cstdio · csig│
 ├──────────────────────────────────────────────┤
 │  syscall ABI: int 0x80, 6 аргументов         │
-│  Linux-номера: read · write · open · close · │
-│  lseek · pread64 · pwrite64 · pipe · dup ·   │
-│  nanosleep · getpid · exit · rename ·        │
-│  mkdir · rmdir · link · unlink               │
+│  Linux-номера: read · write · open/openat ·  │
+│  close · lseek · brk · pread64/pwrite64 ·    │
+│  pipe · dup · nanosleep · getpid · exit ·    │
+│  exit_group · rename · mkdir · rmdir ·       │
+│  link · unlink · writev/readv · gettid ·     │
+│  sched_yield · clock_gettime                 │
 │  свой блок 4096+: spawn · spawnex ·          │
 │  spawn_in · spawn_adv · wait · info ·        │
 │  clock · sleep · yield · fdinfo · list ·     │
 │  readfile · cachestat · sem_* · cv_* ·       │
-│  rmtree · mutex_* · taskstat · framestat     │
+│  rmtree · mutex_* · taskstat · framestat ·   │
+│  sigaction · kill · sigreturn                │
 ├──────────────────────────────────────────────┤
 │  safe kernel services (simplex)              │
 │  планировщик · процессы со слотами и         │
 │  teardown'ом · ELF-загрузчик · ФС с кэшем ·  │
 │  пайпы с правами · семафоры · мьютексы ·     │
 │  fd-таблицы · куча · bitmap-аллокатор        │
-│  кадров · консоль на framebuffer (шрифт      │
+│  кадров · сигналы с доставкой на выходе из   │
+│  syscall · консоль на framebuffer (шрифт     │
 │  8x16, вывод ядра и shell) · syscall'ы       │
 ├──────────────────────────────────────────────┤
 │  frame - минимальный unsafe TCB              │
@@ -59,7 +64,17 @@
 
 Свой номер достаётся тому, что тянет за собой наши структуры или допуски: spawn-семейство с argv/envp, перенаправлением концов пайпа и их унификацией в `spawn_adv`, `wait` по pid без родственных связей, `info`/`clock`/`sleep`-в-миллисекундах, `fdinfo`, `list`/`readfile` с парой «указатель-длина» вместо NUL-строк, `cachestat`, семафоры, condition variables, мьютексы, `rmtree`, `taskstat`, `framestat`. Эти вызовы живут в блоке с базой 4096 и свободно эволюционируют: поле аргументов упаковано битами-сдвигами, и пока число невелико, его можно менять без оглядки на совместимость.
 
-Зачем это: пока ядро молодое, дешёвые операции выгодно держать на номерах Linux, чтобы подключать [c-ward](https://github.com/sunfishcode/c-ward)-стайл libc поверх готовых syscall-интерфейсов. Первый заход сделан (0.12.0): ядро отвечает на `openat` (257, `AT_FDCWD`=-100, пока без per-dirfd), `exit_group` (231), `writev`/`readv` (20/19, linux-овиекты по 16 байт), `clock_gettime` (228, realtime/monotonic = uptime), `sched_yield` (24) и `gettid` (186) - это «прямой путь», где пути NUL-строки, а флаги `open` - Linux: `O_RDONLY`/`O_WRONLY`/`O_RDWR`/`O_CREAT=0x40` (наши 17/18 - это pread64/pwrite64). Поверх этого собран крейт `cward` (staticlib): тонкий слой обвязки, который даёт C-ABI (`write`, `read`, `openat`, `close`, `malloc`/`free`/`calloc`/`realloc` над brk-кучей, `__errno_location`, `strerror`, `clock_gettime`, `getpid`) - простые вызовы идут по Linux-номерам напрямую, сложные переводятся на блок 4096+; errno-конвенция та же: ядро возвращает отрицательные posix-коды, C видит `-1` + `errno`. Первая C-программа `cworld` собирается gcc'ом freestanding (`-nostdlib`, без векторных регистров: `-mgeneral-regs-only` + `-fcf-protection=none` - SSE-состояние в ring 3 пока не решено, векторный код из C-объекта на runner-е ловил double fault в ядре) против `libcward.a` и линкуется тем же `link.ld`. Так у системы остаётся «своё лицо» там, где оно даёт что-то, и Linux-совместимость там, где она бесплатна. Система целиком 64-битная: x86_64-таргеты у ядра и юзерленда, `u64` в ABI, `sys_info` печатает `arch x86_64`.
+Зачем это: пока ядро молодое, дешёвые операции выгодно держать на номерах Linux, чтобы подключать [c-ward](https://github.com/sunfishcode/c-ward)-стайл libc поверх готовых syscall-интерфейсов. Прямой путь на сегодня: `openat` (257, `AT_FDCWD`=-100, пока без per-dirfd), `exit_group` (231), `writev`/`readv` (20/19, linux-овиекты по 16 байт), `clock_gettime` (228, realtime и monotonic - оба uptime), `sched_yield` (24) и `gettid` (186). Пути - NUL-строки, флаги `open` - Linux (`O_CREAT=0x40`). Система целиком 64-битная: x86_64-таргеты у ядра и юзерленда, `u64` в ABI, `sys_info` печатает `arch x86_64`.
+
+## c-ward: libc поверх syscalls
+
+Обещанная libc живёт в крейте `cward` (staticlib поверх `simplex-api`). Конвенция errno общая для всей системы: ядро возвращает отрицательные posix-коды, C видит `-1` и `errno` через `__errno_location`. Простые вызовы (`write`, `read`, `openat`, `close`, `lseek`, `pread64`/`pwrite64`, `dup`, `pipe`, `mkdir`, `rmdir`, `unlink`, `clock_gettime`, `getpid`, `gettid`, `sched_yield`) идут по Linux-номерам напрямую, `malloc`/`free`/`calloc`/`realloc` - first-fit аллокатор над brk-кучей, а то, что требует наших семантик (`sbrk`, `sleep`/`usleep`, `strerror`, сигналы), переводится на блок с базой 4096.
+
+С 0.13.0 есть stdio. stdout буферизуется построчно: сброс на `\n`, на переполнении буфера и перед любым чтением из stdin, stderr пишется сразу, stdin держит 256-байтовый буфер, который наполняется `read`. Форматтер поддерживает флаги `-` и `0`, ширину, точность и длины `l`/`ll`/`h`/`hh`/`z`. Функции: `printf`, `fprintf`, `vprintf`, `vfprintf`, `sprintf`, `snprintf`, `puts`, `putchar`, `fputs`, `fwrite`, `fgets`, `getchar`, `fread`, `fflush` - весь слой это обычный C (`user/cward/stdio.c`) поверх `write`/`read`, ядро ничего не знает о буферах.
+
+Сигналы - три syscall'а в блоке с базой 4096: `sigaction` (4123) регистрирует обработчик и адрес тримплина, `kill` (4124) ставит бит pending в задаче, `sigreturn` (4125) возвращает контекст. Доставка происходит на выходе из любого syscall'а: ядро снимает 160-байтовый слепок контекста `int 0x80`, кладёт его на user-стек вместе с указателем на себя и адресом тримплина, а сохранённый контекст переписывает так, что `iretq` попадает в обработчик с номером сигнала в `rdi`. Обработчик возвращается обычным `ret`, тримплин из cward дёргает `sigreturn` со слепком, и прерванный код продолжается со своим регистровым состоянием. Сигнал без обработчика завершает процесс с кодом 128 плюс номер сигнала: тест `csig` ставит обработчик на `SIGUSR1`, делает `raise`, печатает из обработчика и возвращается, а дефолтный `SIGUSR2` даёт `[shell] exit 140`.
+
+Первая C-программа `cworld`, тест stdio `cstdio` (форматтер, `snprintf`, `fgets` со stdin) и тест сигналов `csig` собираются gcc'ом freestanding (`-nostdlib` -ffreestanding, без векторных регистров: `-mgeneral-regs-only` и `-fcf-protection=none` - SSE-состояние в ring 3 пока не решено, векторный код из C-объекта на runner-е ловил double fault в ядре) против `libcward.a` и линкуются тем же `link.ld`. Так у системы остаётся своё лицо там, где оно даёт что-то, и Linux-совместимость там, где она бесплатна.
 
 ## Процессы и слоты
 
@@ -128,7 +143,7 @@ Condition variables поверх семафоров - четыре syscall'а: `
 qemu-system-x86_64 -drive format=raw,file=build/facilis.img -display none -serial stdio -m 256
 ```
 
-`build.sh` собирает юзерленд (`init`, `fetch`, `hello`, `clock`, `shell`, `gen`, `sum`, `fdump`, `probe`, `ls`, `cat`, `mkfile`, `counter`, `race`, `zap`, `zapkill`, `cv`, `cvwaiter`, `noop`, `pw`, `lnk`, `mux`, `muxchild`, `slots`, `crash`, `crashgp`, `adv`, `advchild`), вшивает в ядро только `init`, а остальные ELF раскладывает в FAT-файловую систему образа (`bin/`, `etc/motd`) и создаёт загрузочный `build/facilis.img` на 8 МБ. Для работы нужен nightly с `rust-src` и `llvm-tools-preview` (см. `rust-toolchain.toml`).
+`build.sh` собирает юзерленд (`init`, `fetch`, `hello`, `clock`, `shell`, `gen`, `sum`, `fdump`, `probe`, `ls`, `cat`, `mkfile`, `counter`, `race`, `zap`, `zapkill`, `cv`, `cvwaiter`, `noop`, `pw`, `lnk`, `mux`, `muxchild`, `slots`, `crash`, `crashgp`, `adv`, `advchild`, `heap`, `smash`, `err`) крейтами cargo, а C-программы `cworld`, `cstdio` и `csig` - gcc'ом против `libcward.a` (в архив дополнительно собирается `user/cward/stdio.c`); вшивает в ядро только `init`, а остальные ELF раскладывает в FAT-файловую систему образа (`bin/`, `etc/motd`) и создаёт загрузочный `build/facilis.img` на 8 МБ. Для работы нужен nightly с `rust-src` и `llvm-tools-preview` (см. `rust-toolchain.toml`).
 
 Ядро грузится через BIOS-загрузчик из состава `bootloader 0.11`, настраивает paging, GDT/IDT/TSS, включает таймер, клавиатуру и ATA, читает дерево файловой системы с диска и передаёт управление `init` в ring 3. `init` запускает `fetch`, `hello` и `clock`, затем поднимает `shell`. Shell читает строку с клавиатуры, спавнит программу по имени и ждёт её. В QEMU клавиши можно вводить через монитор: `-monitor unix:/tmp/qemu-mon.sock,server,nowait` и `sendkey`, так делает CI (скрипт `tools/keys.py`).
 
@@ -145,9 +160,13 @@ Linux-блок (номера совпадают с x86_64 Linux):
 | 2 | open | path, flags, mode (игнорируется) | fd или u64::MAX |
 | 3 | close | fd | 0 или u64::MAX |
 | 8 | lseek | fd, offset, whence (0/1/2) | новая позиция |
+| 12 | brk | новый break | break, 0 - запрос текущего |
 | 17 | pread64 | fd, buf, count, offset | прочитано байт, позиция fd не трогается |
 | 18 | pwrite64 | fd, buf, count, offset | записано байт, позиция fd не трогается |
+| 19 | readv | fd, iovec, count | прочитано байт, iovec по 16 байт |
+| 20 | writev | fd, iovec, count | записано байт |
 | 22 | pipe | buf (16 байт) | 0, buf получает fd чтения и записи |
+| 24 | sched_yield | - | 0 |
 | 32 | dup | fd | новый fd или u64::MAX |
 | 35 | nanosleep | timespec (sec, nsec) | не возвращает до срока |
 | 39 | getpid | - | pid |
@@ -157,6 +176,10 @@ Linux-блок (номера совпадают с x86_64 Linux):
 | 84 | rmdir | path | 0 или u64::MAX |
 | 86 | link | old, new | 0 или u64::MAX |
 | 87 | unlink | path | 0 или u64::MAX |
+| 186 | gettid | - | tid |
+| 228 | clock_gettime | clk (0/1), timespec | 0, timespec получает sec/nsec |
+| 231 | exit_group | code | не возвращает |
+| 257 | openat | dirfd (пока только AT_FDCWD=-100), path, flags | fd или ошибка errno |
 
 Блок facilis (база 4096):
 
@@ -189,6 +212,9 @@ Linux-блок (номера совпадают с x86_64 Linux):
 | 4120 | taskstat | - | живые<<32&#124;всего рождений |
 | 4121 | spawn_adv | name ptr, name len, blob&#124;len<<48, handle&#124;mode<<32 | pid или 0 |
 | 4122 | framestat | - | всего кадров<<32&#124;свободно |
+| 4123 | sigaction | sig, handler, trampoline | старый handler или ошибка errno |
+| 4124 | kill | pid, sig | 0 или ошибка errno |
+| 4125 | sigreturn | uctx ptr | восстанавливает контекст |
 
 ## Структура репозитория
 
@@ -198,6 +224,10 @@ simplex/        ядро (crate simplex, target x86_64-simplex)
   src/          safe-слой ядра (fs - файловая система)
 user/           юзерленд (target x86_64-facilis)
   api/          simplex-api: обвязка syscall, парсер list(), args(), bump-аллокатор
+  cward/        c-ward: Rust-обвязка C-ABI + stdio.c (printf/fgets с буферизацией)
+  cworld/       первая C-программа: malloc, openat, errno, clock_gettime
+  cstdio/       тест stdio: форматтер, snprintf, fgets со stdin
+  csig/         тест сигналов: обработчик SIGUSR1 и дефолтный SIGUSR2
   init/         первый процесс, вшит в ядро
   fetch/        псевдо-neofetch с маскотом
   hello/        проверка getpid
@@ -226,6 +256,9 @@ user/           юзерленд (target x86_64-facilis)
   crashgp/      int 0x21 из ring 3: #GP, задачу убивает ядро
   adv/          spawn_adv одним вызовом: argv и write-конец пайпа
   advchild/     ребёнок adv: печатает числа 1..N в перенаправленный fd 1
+  heap/         malloc/calloc/realloc поверх brk-кучи
+  smash/        переполнение стека: срабатывание guard-страницы
+  err/          errno-конвенция: EBADF/EACCES через отрицательные коды
 tools/img/      сборщик образа: bootloader + суперблок, FAT, каталоги и файлы
 tools/keys.py   ввод клавиш через QEMU-монитор для CI
 build.sh        сборка всего и образа

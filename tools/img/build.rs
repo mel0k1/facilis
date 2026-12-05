@@ -5,12 +5,12 @@ use std::path::PathBuf;
 const IMG_SIZE: u64 = 8 * 1024 * 1024;
 const SB_LBA: u64 = 8192;
 const FAT_LBA: u64 = 8193;
-const FAT_SECTORS: u64 = 32;
+const FAT_SECTORS: u64 = 64;
 const FAT_ENTRIES: u64 = FAT_SECTORS * 128;
 const DATA_START: u64 = FAT_LBA + FAT_SECTORS;
 const SECTOR: u64 = 512;
 const EOC: u32 = 0xFFFF_FFFF;
-const MOTD: &[u8] = b"welcome to facilis 0.12.0\n";
+const MOTD: &[u8] = b"welcome to facilis 0.13.0\n";
 
 struct FileNode {
     name: [u8; 16],

@@ -391,5 +391,67 @@ unsafe fn cstr(s: *const u8) -> Option<&'static [u8]> {
     Some(core::slice::from_raw_parts(s, len))
 }
 
+// ---------- signals ----------
+
+pub const SIG_DFL: usize = 0;
+pub const SIG_ERR: isize = -1;
+pub const SIGINT: i32 = 2;
+pub const SIGKILL: i32 = 9;
+pub const SIGUSR1: i32 = 10;
+pub const SIGSEGV: i32 = 11;
+pub const SIGUSR2: i32 = 12;
+pub const SIGTERM: i32 = 15;
+
+const FABI: u64 = 4096;
+const F_SIGACTION: u64 = FABI + 27;
+const F_KILL: u64 = FABI + 28;
+const F_SIGRETURN: u64 = FABI + 29;
+
+// kernel jumps here after a handler returns: rdi <- uctx pointer, sigreturn
+core::arch::global_asm!(
+    ".text",
+    ".global __cward_sigtramp",
+    "__cward_sigtramp:",
+    "mov rdi, [rsp]",
+    "mov eax, {num}",
+    "int 0x80",
+    num = const F_SIGRETURN,
+);
+
+unsafe extern "C" {
+    fn __cward_sigtramp();
+}
+
+/// register handler; kernel rewrites the syscall-return context so the
+/// handler runs with rdi = signal number, returns the previous handler
+#[no_mangle]
+pub unsafe extern "C" fn signal(sig: i32, handler: usize) -> isize {
+    let r = api::raw6(
+        F_SIGACTION,
+        sig as u64,
+        handler as u64,
+        __cward_sigtramp as usize as u64,
+        0,
+        0,
+        0,
+    );
+    if r >= 0x8000_0000_0000_0000 {
+        set_errno(EINVAL);
+        SIG_ERR
+    } else {
+        r as isize
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn kill(pid: i32, sig: i32) -> i32 {
+    c6(F_KILL, pid as u64, sig as u64, 0, 0, 0, 0) as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn raise(sig: i32) -> i32 {
+    kill(getpid(), sig)
+}
+
 // the api crate's allocator/panic land here through simplex-api; rustc links
 // compiler-builtins (memcpy/memset) into this staticlib for gcc objects

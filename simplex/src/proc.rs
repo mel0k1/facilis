@@ -131,6 +131,9 @@ pub struct Task {
     fds: Vec<FdEntry>,
     no_preempt: bool,
     heap_top: u64,
+    pending: u64,
+    handlers: [u64; 32],
+    sigtramp: u64,
 }
 
 impl Task {
@@ -377,6 +380,9 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         io_done: 0,
         fds: alloc::vec![FdEntry::keyboard(), FdEntry::console(), FdEntry::console()],
         heap_top: USER_HEAP_BASE,
+        pending: 0,
+        handlers: [0; 32],
+        sigtramp: 0,
     }
 }
 
@@ -1462,9 +1468,119 @@ pub fn exit_current(code: u64) -> ! {
     }
 }
 
+pub const SIGINT: u64 = 2;
+pub const SIGKILL: u64 = 9;
+pub const SIGUSR1: u64 = 10;
+pub const SIGUSR2: u64 = 12;
+pub const SIGTERM: u64 = 15;
+const NSIG: usize = 32;
+const CTX_RDI: u64 = 72;
+const CTX_RIP: u64 = 120;
+const CTX_RSP: u64 = 144;
+
+pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64) -> u64 {
+    if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL {
+        return err(EINVAL);
+    }
+    if handler != 0 && tramp == 0 {
+        return err(EINVAL);
+    }
+    let mut s = SCHED.lock();
+    let id = match s.current {
+        Some(i) => i,
+        None => return err(ESRCH),
+    };
+    let old = s.tasks[id as usize].handlers[sig as usize];
+    s.tasks[id as usize].handlers[sig as usize] = handler;
+    if handler != 0 {
+        s.tasks[id as usize].sigtramp = tramp;
+    }
+    old
+}
+
+pub fn sig_send(pid: u64, sig: u64) -> u64 {
+    if sig == 0 || (sig as usize) >= NSIG {
+        return err(EINVAL);
+    }
+    let mut s = SCHED.lock();
+    let slot = match s.tasks.iter().position(|t| t.id == pid) {
+        Some(i) => i,
+        None => return err(ESRCH),
+    };
+    if matches!(s.tasks[slot].state, State::Done(_)) {
+        return err(ESRCH);
+    }
+    s.tasks[slot].pending |= 1u64 << sig;
+    0
+}
+
+/// delivery point: every syscall passes here on its way back to userland;
+/// the uctx snapshot plus a trampoline return slot go onto the user stack,
+/// the saved int 0x80 context is rewritten so iretq lands in the handler
+pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
+    let (sig, handler, tramp) = {
+        let mut s = SCHED.lock();
+        let id = match s.current {
+            Some(i) => i,
+            None => return ret,
+        };
+        let t = &mut s.tasks[id as usize];
+        if t.pending == 0 {
+            return ret;
+        }
+        let sig = t.pending.trailing_zeros() as u64;
+        let handler = t.handlers[sig as usize];
+        let tramp = t.sigtramp;
+        t.pending &= !(1u64 << sig);
+        (sig, handler, tramp)
+    };
+    set_rax(rsp, ret);
+    if handler == 0 {
+        exit_current(128 + sig);
+    }
+    unsafe {
+        let mut snap = [0u64; 20];
+        for (i, v) in snap.iter_mut().enumerate() {
+            *v = ((rsp + i as u64 * 8) as *const u64).read();
+        }
+        let base = ((snap[18].wrapping_sub(184)) & !15u64) + 8;
+        let mut blob = [0u8; 176];
+        blob[0..8].copy_from_slice(&tramp.to_le_bytes());
+        blob[8..16].copy_from_slice(&(base + 16).to_le_bytes());
+        for (i, v) in snap.iter().enumerate() {
+            blob[16 + i * 8..24 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        if crate::mem::user_write(VirtAddr::new(base), &blob).is_none() {
+            exit_current(139);
+        }
+        ((rsp + CTX_RDI) as *mut u64).write(sig);
+        ((rsp + CTX_RIP) as *mut u64).write(handler);
+        ((rsp + CTX_RSP) as *mut u64).write(base);
+    }
+    0
+}
+
+pub fn sig_return(uctx: u64) -> u64 {
+    let data = match crate::mem::user_read(VirtAddr::new(uctx), 160) {
+        Some(d) => d,
+        None => return err(EFAULT),
+    };
+    let mut s = SCHED.lock();
+    let id = match s.current {
+        Some(i) => i,
+        None => return err(ESRCH),
+    };
+    let rsp = s.tasks[id as usize].saved_rsp;
+    for i in 0..20u64 {
+        let mut v = [0u8; 8];
+        v.copy_from_slice(&data[(i * 8) as usize..(i * 8 + 8) as usize]);
+        unsafe { ((rsp + i * 8) as *mut u64).write(u64::from_le_bytes(v)) };
+    }
+    u64::from_le_bytes(data[112..120].try_into().unwrap_or([0; 8]))
+}
+
 #[no_mangle]
-extern "sysv64" fn timer_dispatch(saved_rsp: u64) {
-    frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+extern "sysv64" fn timer_dispatch(saved_rsp: u64) {    frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     frame::legacy::eoi_timer();
     wake_sleepers(frame::legacy::uptime_ms());
     record_saved(saved_rsp);

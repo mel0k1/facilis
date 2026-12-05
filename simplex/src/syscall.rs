@@ -63,14 +63,17 @@ const F_MUTEX_TRYLOCK: u64 = FABI + 23;
 const F_TASKSTAT: u64 = FABI + 24;
 const F_SPAWNADV: u64 = FABI + 25;
 const F_FRAMESTAT: u64 = FABI + 26;
+const F_SIGACTION: u64 = FABI + 27;
+const F_KILL: u64 = FABI + 28;
+const F_SIGRETURN: u64 = FABI + 29;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.12.0";
+pub const VERSION: &str = "0.13.0";
 pub const LINUX_SYSCALLS: u64 = 26;
-pub const FACILIS_SYSCALLS: u64 = 28;
+pub const FACILIS_SYSCALLS: u64 = 31;
 
 struct NoPreempt;
 
@@ -100,7 +103,7 @@ extern "sysv64" fn syscall_dispatch(
 ) -> u64 {
     proc::record_saved(saved_rsp);
     let _guard = NoPreempt::new();
-    match num {
+    let r = match num {
         SYS_READ => sys_read(a1, a2, a3),
         SYS_WRITE => sys_write(a1, a2, a3),
         SYS_OPEN => sys_open(a1, a2),
@@ -166,8 +169,12 @@ extern "sysv64" fn syscall_dispatch(
             let (total, free) = crate::mem::frame_stats();
             (total << 32) | (free & 0xFFFF_FFFF)
         }
+        F_SIGACTION => proc::sig_set_handler(a1, a2, a3),
+        F_KILL => proc::sig_send(a1, a2),
+        F_SIGRETURN => proc::sig_return(a1),
         _ => ERR,
-    }
+    };
+    proc::signal_tail(saved_rsp, r)
 }
 
 fn user_path(ptr: u64) -> Option<Vec<u8>> {
