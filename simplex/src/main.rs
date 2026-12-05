@@ -7,6 +7,7 @@ extern crate alloc;
 mod elf;
 mod frame;
 mod fs;
+mod lk;
 mod mem;
 mod proc;
 mod syscall;

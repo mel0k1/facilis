@@ -1,11 +1,11 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::lk;
 use x86_64::instructions::port::Port;
 
-static BUF: Mutex<VecDeque<u8>> = Mutex::new(VecDeque::new());
-static SHIFT: Mutex<bool> = Mutex::new(false);
-static EXT: Mutex<bool> = Mutex::new(false);
+static BUF: lk::Lk<VecDeque<u8>> = lk::Lk::new(VecDeque::new(), "kbd-buf");
+static SHIFT: lk::Lk<bool> = lk::Lk::new(false, "kbd-shift");
+static EXT: lk::Lk<bool> = lk::Lk::new(false, "kbd-ext");
 
 static mut DATA_PORT: Port<u8> = Port::new(0x60);
 

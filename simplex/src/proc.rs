@@ -9,8 +9,10 @@ use x86_64::VirtAddr;
 
 use crate::elf;
 use crate::frame::{self, stubs};
+use crate::lk;
 use crate::log;
 use crate::mem::{alloc_frame, AddressSpace};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const USER_STACK_TOP: u64 = 0x7000_0000_0000;
 pub const USER_STACK_PAGES: u64 = 16;
@@ -156,13 +158,72 @@ pub struct Scheduler {
     next_id: u64,
 }
 
-static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
-    tasks: Vec::new(),
-    ready: VecDeque::new(),
-    free_slots: Vec::new(),
-    current: None,
-    next_id: 0,
-});
+static SCHED: lk::Lk<Scheduler> = lk::Lk::new(
+    Scheduler {
+        tasks: Vec::new(),
+        ready: VecDeque::new(),
+        free_slots: Vec::new(),
+        current: None,
+        next_id: 0,
+    },
+    "SCHED",
+);
+
+static CURRENT_ID: AtomicU64 = AtomicU64::new(0);
+
+pub fn current_id_raw() -> u64 {
+    CURRENT_ID.load(Ordering::Relaxed)
+}
+
+fn state_name(s: &State) -> &'static str {
+    match s {
+        State::Ready => "ready",
+        State::BlockedOn(_) => "blocked-on",
+        State::BlockedKey => "blocked-key",
+        State::BlockedPipeR(_) => "blocked-pipe-r",
+        State::BlockedPipeW(_) => "blocked-pipe-w",
+        State::BlockedSem(_) => "blocked-sem",
+        State::BlockedMutex(_) => "blocked-mutex",
+        State::BlockedCv(_) => "blocked-cv",
+        State::Sleeping(_) => "sleeping",
+        State::Done(_) => "done",
+    }
+}
+
+fn state_payload(s: &State) -> u64 {
+    match s {
+        State::Ready | State::BlockedKey => 0,
+        State::BlockedOn(x) | State::BlockedPipeR(x) | State::BlockedPipeW(x)
+        | State::BlockedSem(x) | State::BlockedMutex(x) | State::BlockedCv(x)
+        | State::Sleeping(x) | State::Done(x) => *x,
+    }
+}
+
+pub fn task_dump_raw(holder: u64) {
+    let s = unsafe { SCHED.raw() };
+    let cur = match s.current {
+        Some(c) => c as u64,
+        None => u64::MAX,
+    };
+    log!(
+        "sched: tasks={} ready={} current_slot={} holder_task={}",
+        s.tasks.len(),
+        s.ready.len(),
+        cur,
+        holder
+    );
+    for (i, t) in s.tasks.iter().enumerate() {
+        log!(
+            "slot {} task {} {} {} {} rsp={:#x}",
+            i,
+            t.id,
+            state_name(&t.state),
+            state_payload(&t.state),
+            if t.id == holder { "HOLDER" } else { "" },
+            t.saved_rsp
+        );
+    }
+}
 
 #[repr(align(16))]
 struct IdleStack([u8; IDLE_STACK_SIZE]);
@@ -229,6 +290,7 @@ pub fn schedule_switch() {
                     let next_fpu = s.tasks[idx].fpu.as_ptr() as *mut u8;
                     let same_task = s.current == Some(idx as u64);
                     s.current = Some(idx as u64);
+                    CURRENT_ID.store(s.tasks[idx].id, Ordering::Relaxed);
                     let t = &mut s.tasks[idx];
                     frame::set_kernel_stack(VirtAddr::new(t.kstack_top));
                     unsafe { Cr3::write(t.cr3, Cr3Flags::empty()) };
@@ -262,6 +324,7 @@ pub fn schedule_switch() {
                     return;
                 }
                 s.current = None;
+                CURRENT_ID.store(u64::MAX, Ordering::Relaxed);
                 let rsp = write_idle_frame();
                 drop(s);
                 crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
@@ -517,11 +580,15 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
             }
         }
     }
-    let mut s = SCHED.lock();
-    let id = s.next_id;
-    s.next_id += 1;
+    let id = {
+        let mut s = SCHED.lock();
+        let id = s.next_id;
+        s.next_id += 1;
+        id
+    };
     let mut t = create_task(&blob_data, &argv, &env);
     t.id = id;
+    let mut s = SCHED.lock();
     match mode {
         1 => t.fds[0] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_READ, offset: 0 },
         2 => {
