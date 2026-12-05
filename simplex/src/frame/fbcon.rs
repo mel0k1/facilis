@@ -59,33 +59,40 @@ fn clear(fb: &mut Fb) {
     }
 }
 
-fn draw_glyph(fb: &mut Fb, g: &[u8; 16], cx: usize, cy: usize) {
-    for gy in 0..16 {
-        let bits = g[gy];
-        for gx in 0..8 {
-            let on = bits & (0x80u8 >> gx) != 0;
-            let px = cx * 8 + gx;
-            let py = cy * 16 + gy;
+const CW: usize = crate::frame::fbfont::CELL_W;
+const CH: usize = crate::frame::fbfont::CELL_H;
+
+fn draw_glyph(fb: &mut Fb, g: &[u8], cx: usize, cy: usize) {
+    for gy in 0..CH {
+        let hi = g[gy * 2] as u16;
+        let lo = g[gy * 2 + 1] as u16;
+        let bits = (hi << 8) | lo;
+        for gx in 0..CW {
+            let on = bits & (0x8000u16 >> gx) != 0;
+            let px = cx * CW + gx;
+            let py = cy * CH + gy;
             draw_px(fb, px, py, if on { FG } else { BG });
         }
     }
 }
 
-fn glyph_for(b: u8) -> [u8; 16] {
-    let base = crate::frame::fbfont::FONT;
+const BLANK: [u8; crate::frame::fbfont::GLYPH_SIZE] = [0; crate::frame::fbfont::GLYPH_SIZE];
+
+fn glyph_for(b: u8) -> [u8; crate::frame::fbfont::GLYPH_SIZE] {
+    let base = &crate::frame::fbfont::FONT;
     let idx = (b as usize).wrapping_sub(32);
     if idx >= crate::frame::fbfont::GLYPH_COUNT {
-        return [0; 16];
+        return BLANK;
     }
-    let mut g = [0u8; 16];
-    for i in 0..16 {
-        g[i] = base[idx * 16 + i];
+    let mut g = BLANK;
+    for i in 0..crate::frame::fbfont::GLYPH_SIZE {
+        g[i] = base[idx * crate::frame::fbfont::GLYPH_SIZE + i];
     }
     g
 }
 
 fn scroll(fb: &mut Fb) {
-    let rh = 16;
+    let rh = CH;
     let rows = fb.h / rh;
     let body = rows - 1;
     unsafe {
@@ -101,9 +108,9 @@ fn scroll(fb: &mut Fb) {
 fn newline(fb: &mut Fb) {
     fb.col = 0;
     fb.row += 1;
-    if fb.row >= fb.h / 16 {
+    if fb.row >= fb.h / CH {
         scroll(fb);
-        fb.row = (fb.h / 16) - 1;
+        fb.row = (fb.h / CH) - 1;
     }
 }
 
@@ -114,11 +121,11 @@ fn put_byte(fb: &mut Fb, b: u8) {
         0x08 => {
             if fb.col > 0 {
                 fb.col -= 1;
-                draw_glyph(fb, &[0; 16], fb.col, fb.row);
+                draw_glyph(fb, &BLANK, fb.col, fb.row);
             }
         }
         32..=126 => {
-            if fb.col >= fb.w / 8 {
+            if fb.col >= fb.w / CW {
                 newline(fb);
             }
             let g = glyph_for(b);
@@ -126,10 +133,10 @@ fn put_byte(fb: &mut Fb, b: u8) {
             fb.col += 1;
         }
         _ => {
-            if fb.col >= fb.w / 8 {
+            if fb.col >= fb.w / CW {
                 newline(fb);
             }
-            draw_glyph(fb, &[0; 16], fb.col, fb.row);
+            draw_glyph(fb, &BLANK, fb.col, fb.row);
             fb.col += 1;
         }
     }

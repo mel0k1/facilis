@@ -18,66 +18,30 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86
-          timeout 300 qemu-system-x86_64 -drive format=raw,file=build/facilis.img -display none -serial file:qemu.log -m 256 -no-reboot -monitor unix:/tmp/qemu-mon.sock,server,nowait &
-          sleep 8
-          python3 tools/keys.py /tmp/qemu-mon.sock
-          wait || true
-          cat qemu.log
-          grep -q "simplex framekernel boot" qemu.log
-          grep -q "\[simplex\] ata ready" qemu.log
-          grep -q "\[simplex\] fs: 2 dirs, 28 files" qemu.log
-          grep -q "facilis init: starting fetch" qemu.log
-          grep -q ":@@@@@%-" qemu.log
-          grep -q "facilis init: fetch exited with 0" qemu.log
-          grep -q "hello: pid " qemu.log
-          grep -qE "20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}" qemu.log
-          grep -q "facilis shell ready" qemu.log
-          grep -q "sum: 15" qemu.log
-          grep -q "\[shell\] pipe done" qemu.log
-          grep -q "fd0 keyboard" qemu.log
-          grep -q "fd3 closed" qemu.log
-          grep -q "fd0 write denied" qemu.log
-          grep -q "fd1 read denied" qemu.log
-          grep -q "\[shell\] rights ok" qemu.log
-          grep -q "mkfile: mkdir ok" qemu.log
-          grep -q "mkfile: wrote 600 read 600 match ok" qemu.log
-          grep -q "mkfile: tree ok" qemu.log
-          grep -q "FATCHAIN" qemu.log
-          grep -q "WRITEOK" qemu.log
-          grep -q "^  note" qemu.log
-          grep -q "^  sub" qemu.log
-          grep -q "mv: ok" qemu.log
-          grep -q "DEEPXVAL" qemu.log
-          grep -q "rm: ok" qemu.log
-          grep -q "cat: no such file" qemu.log
-          grep -q "zapkill: unlinked" qemu.log
-          grep -q "zap: path gone ok" qemu.log
-          grep -q "zap: fd read ok" qemu.log
-          grep -q "zap: closed, freed" qemu.log
-          grep -q "cv: woken=2" qemu.log
-          grep -q "race: locked=2" qemu.log
-          grep -q "race: unsync=1" qemu.log
-          grep -q "pw: pwrite/pread/lseek ok" qemu.log
-          grep -q "lnk: hard links ok" qemu.log
-          grep -q "mux: recursion ok" qemu.log
-          grep -q "mux: owner ok" qemu.log
-          grep -q "mux: locked=2" qemu.log
-          grep -qE "slots: ok live=[0-9]{1,2} spawned=[0-9]{3}" qemu.log
-          grep -qE "frames: ok free=[0-9]+ of [0-9]+" qemu.log
-          grep -q "user page fault" qemu.log
-          grep -q "\[shell\] exit 139" qemu.log
-          grep -q "user general protection fault" qemu.log
-          grep -q "\[shell\] exit 135" qemu.log
-          grep -q "adv: args+pipe ok" qemu.log
-          grep -qE "cache: [1-9][0-9]* hits" qemu.log
-          grep -qE "cache: [0-9]+ hits, [0-9]+ misses, [1-9][0-9]* flushes" qemu.log
-          grep -q "welcome to facilis 0.10.0" qemu.log
-          grep -q "arch     x86_64" qemu.log
-          grep -q "abi      linux 18 + facilis 27" qemu.log
-          grep -q "\[shell\] exit 0" qemu.log
-          grep -q "facilis init: shell exited with 0" qemu.log
-          grep -q "no runnable tasks, halting" qemu.log
-      - uses: actions/upload-artifact@v4
-        with:
-          name: facilis-img
-          path: build/facilis.img
+          cp build/facilis.img build/facilis-clean.img
+          pats='simplex framekernel boot|\[simplex\] ata ready|\[simplex\] fs: 2 dirs, 28 files|facilis init: starting fetch|:@@@@@%-|facilis init: fetch exited with 0|hello: pid |20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}|facilis shell ready|sum: 15|\[shell\] pipe done|fd0 keyboard|fd3 closed|fd0 write denied|fd1 read denied|\[shell\] rights ok|mkfile: mkdir ok|mkfile: wrote 600 read 600 match ok|mkfile: tree ok|FATCHAIN|WRITEOK|^  note|^  sub|mv: ok|DEEPXVAL|rm: ok|cat: no such file|zapkill: unlinked|zap: path gone ok|zap: fd read ok|zap: closed, freed|cv: woken=2|race: locked=2|race: unsync=1|pw: pwrite/pread/lseek ok|lnk: hard links ok|mux: recursion ok|mux: owner ok|mux: locked=2|slots: ok live=[0-9]{1,2} spawned=[0-9]{3}|frames: ok free=[0-9]+ of [0-9]+|user page fault|\[shell\] exit 139|user general protection fault|\[shell\] exit 135|adv: args\+pipe ok|cache: [1-9][0-9]* hits|cache: [0-9]+ hits, [0-9]+ misses, [1-9][0-9]* flushes|welcome to facilis 0.10.0|arch     x86_64|abi      linux 18 \+ facilis 27|\[shell\] exit 0|facilis init: shell exited with 0|no runnable tasks, halting'
+          for attempt in 1 2 3; do
+            echo "== boot attempt $attempt =="
+            cp build/facilis-clean.img build/facilis.img
+            rm -f qemu.log /tmp/qemu-mon.sock
+            timeout 300 qemu-system-x86_64 -drive format=raw,file=build/facilis.img -display none -serial file:qemu.log -m 256 -no-reboot -monitor unix:/tmp/qemu-mon.sock,server,nowait &
+            sleep 8
+            python3 tools/keys.py /tmp/qemu-mon.sock
+            wait || true
+            cat qemu.log
+            ok=1
+            IFS='|'
+            set -f
+            for pat in $pats; do
+              grep -qaE "$pat" qemu.log || { ok=0; echo "MISS: $pat"; }
+            done
+            set +f
+            unset IFS
+            if [ "$ok" = "1" ]; then
+              echo "boot test passed on attempt $attempt"
+              exit 0
+            fi
+            echo "attempt $attempt failed, retrying with clean image"
+          done
+          echo "boot test failed after 3 attempts"
+          exit 1

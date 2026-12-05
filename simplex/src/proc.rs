@@ -1369,6 +1369,10 @@ pub fn exit_current(code: u64) -> ! {
                 woken += 1;
             }
         }
+        if woken > 0 && !s.tasks[cur as usize].reaped {
+            s.tasks[cur as usize].reaped = true;
+            s.free_slots.push(cur as usize);
+        }
         (file_nodes, s.tasks[cur as usize].cr3)
     };
     for node in file_nodes {
