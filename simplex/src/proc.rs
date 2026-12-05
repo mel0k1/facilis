@@ -105,6 +105,7 @@ pub struct Task {
     io_cap: u64,
     io_done: u64,
     fds: Vec<FdEntry>,
+    no_preempt: bool,
 }
 
 impl Task {
@@ -340,6 +341,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         id: 0,
         state: State::Ready,
         reaped: false,
+        no_preempt: false,
         saved_rsp,
         cr3: space.p4,
         _kstack: kbox,
@@ -533,8 +535,26 @@ pub fn wait(target: u64, current: u64) -> Result<u64, ()> {
     }
 }
 
-pub fn wake_sleepers(now: u64) {
+pub fn can_preempt() -> bool {
+    let s = SCHED.lock();
+    match s.current {
+        Some(i) => !s.tasks[i as usize].no_preempt,
+        None => true,
+    }
+}
+
+pub fn set_no_preempt(on: bool) {
     let mut s = SCHED.lock();
+    if let Some(i) = s.current {
+        s.tasks[i as usize].no_preempt = on;
+    }
+}
+
+pub fn wake_sleepers(now: u64) {
+    let mut s = match SCHED.try_lock() {
+        Some(g) => g,
+        None => return,
+    };
     for i in 0..s.tasks.len() {
         if let State::Sleeping(deadline) = s.tasks[i].state {
             if now >= deadline {
@@ -574,7 +594,10 @@ pub fn block_for_key(ptr: u64, cap: u64) -> ! {
 }
 
 pub fn key_wake() {
-    let mut s = SCHED.lock();
+    let mut s = match SCHED.try_lock() {
+        Some(g) => g,
+        None => return,
+    };
     let idx = match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedKey) {
         Some(i) => i,
         None => return,
@@ -1368,7 +1391,9 @@ extern "sysv64" fn timer_dispatch(saved_rsp: u64) {
     frame::legacy::eoi_timer();
     wake_sleepers(frame::legacy::uptime_ms());
     record_saved(saved_rsp);
-    schedule_switch();
+    if can_preempt() {
+        schedule_switch();
+    }
 }
 
 #[no_mangle]
@@ -1379,5 +1404,7 @@ extern "sysv64" fn keyboard_dispatch(saved_rsp: u64) {
         key_wake();
     }
     record_saved(saved_rsp);
-    schedule_switch();
+    if can_preempt() {
+        schedule_switch();
+    }
 }

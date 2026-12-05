@@ -79,7 +79,7 @@ fn wait_drq_irq() -> bool {
             return wait_drq_poll();
         }
         if x86_64::instructions::interrupts::are_enabled() {
-            unsafe { hlt() };
+            hlt();
         }
     }
 }
@@ -104,7 +104,7 @@ fn wait_bsy_irq() -> bool {
             return false;
         }
         if x86_64::instructions::interrupts::are_enabled() {
-            unsafe { hlt() };
+            hlt();
         }
     }
 }

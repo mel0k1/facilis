@@ -59,9 +59,24 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.9.0";
+pub const VERSION: &str = "0.9.1";
 pub const LINUX_SYSCALLS: u64 = 18;
 pub const FACILIS_SYSCALLS: u64 = 27;
+
+struct NoPreempt;
+
+impl NoPreempt {
+    fn new() -> Self {
+        proc::set_no_preempt(true);
+        NoPreempt
+    }
+}
+
+impl Drop for NoPreempt {
+    fn drop(&mut self) {
+        proc::set_no_preempt(false);
+    }
+}
 
 #[no_mangle]
 extern "sysv64" fn syscall_dispatch(
@@ -75,6 +90,7 @@ extern "sysv64" fn syscall_dispatch(
     saved_rsp: u64,
 ) -> u64 {
     proc::record_saved(saved_rsp);
+    let _guard = NoPreempt::new();
     match num {
         SYS_READ => sys_read(a1, a2, a3),
         SYS_WRITE => sys_write(a1, a2, a3),
