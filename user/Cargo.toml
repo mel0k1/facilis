@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["api", "init", "fetch", "hello", "clock", "shell", "gen", "sum", "fdump", "probe", "ls", "cat", "mkfile", "counter", "race", "zap", "zapkill", "cvdemo", "cvwaiter", "noop", "pw", "lnk", "mux", "muxchild", "slots"]
+members = ["api", "init", "fetch", "hello", "clock", "shell", "gen", "sum", "fdump", "probe", "ls", "cat", "mkfile", "counter", "race", "zap", "zapkill", "cvdemo", "cvwaiter", "noop", "pw", "lnk", "mux", "muxchild", "slots", "crash", "crashgp", "advdemo", "advchild"]
 
 [profile.release]
 panic = "abort"

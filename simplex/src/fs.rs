@@ -664,10 +664,10 @@ pub fn on_last_close(node: usize) {
 }
 
 fn rmtree_node(node: usize) -> bool {
-    let (kind, start, children) = {
+    let (kind, children) = {
         let tree = TREE.lock();
         let n = &tree[node];
-        (n.kind, n.start, n.children.clone())
+        (n.kind, n.children.clone())
     };
     if kind == KIND_DEAD {
         return false;

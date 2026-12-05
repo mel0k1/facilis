@@ -73,6 +73,8 @@ pub const F_MUTEX_LOCK: u64 = FABI + 21;
 pub const F_MUTEX_UNLOCK: u64 = FABI + 22;
 pub const F_MUTEX_TRYLOCK: u64 = FABI + 23;
 pub const F_TASKSTAT: u64 = FABI + 24;
+pub const F_SPAWNADV: u64 = FABI + 25;
+pub const F_FRAMESTAT: u64 = FABI + 26;
 
 pub const FD_CLOSED: u64 = 0;
 pub const FD_KEYBOARD: u64 = 1;
@@ -407,6 +409,29 @@ pub fn mutex_trylock(h: u64) -> u64 {
 
 pub fn taskstat() -> (u64, u64) {
     let v = sys3(F_TASKSTAT, 0, 0, 0);
+    (v >> 32, v & 0xFFFF_FFFF)
+}
+
+pub fn spawn_adv(name: &[u8], args: &[&[u8]], handle: u64, mode: u64) -> u64 {
+    let mut blob: Vec<u8> = Vec::new();
+    for a in args {
+        blob.extend_from_slice(a);
+        blob.push(0);
+    }
+    blob.push(0);
+    sys6(
+        F_SPAWNADV,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        blob.as_ptr() as u64 | ((blob.len() as u64) << 48),
+        handle | (mode << 32),
+        0,
+        0,
+    )
+}
+
+pub fn framestat() -> (u64, u64) {
+    let v = sys3(F_FRAMESTAT, 0, 0, 0);
     (v >> 32, v & 0xFFFF_FFFF)
 }
 

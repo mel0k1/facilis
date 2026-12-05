@@ -64,6 +64,21 @@ pub fn boot_info_p4_index() -> u64 {
     crate::BOOT_INFO_P4_INDEX.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+static USER_FAULT_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_user_fault_hook(f: fn(u64, u64, u64) -> !) {
+    USER_FAULT_HOOK.store(f as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn user_fault(kind: u64, cr2: u64, rip: u64) -> ! {
+    let f = USER_FAULT_HOOK.load(core::sync::atomic::Ordering::Relaxed);
+    if f == 0 {
+        halt("user fault without hook");
+    }
+    let g: fn(u64, u64, u64) -> ! = unsafe { core::mem::transmute(f) };
+    g(kind, cr2, rip)
+}
+
 pub fn switch_to_boot_stack(continuation: usize, arg: usize) -> ! {
     let top = unsafe { VirtAddr::from_ptr(&*core::ptr::addr_of!(BOOT_STACK)) + 65536 };
     unsafe {
@@ -161,6 +176,15 @@ extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, err: PageFaultErrorCode) {
     let cr2 = Cr2::read().expect("cr2 read");
+    if frame.code_segment.0 == user_cs() {
+        log!(
+            "user page fault at {:#x} cr2 {:#x} {:?}",
+            frame.instruction_pointer.as_u64(),
+            cr2.as_u64(),
+            err
+        );
+        user_fault(0, cr2.as_u64(), frame.instruction_pointer.as_u64());
+    }
     let (p4, _) = x86_64::registers::control::Cr3::read();
     log!(
         "page fault at {:#x} cr2 {:#x} cr3 {:#x}",
@@ -174,6 +198,14 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, err: Pa
 }
 
 extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, err: u64) {
+    if frame.code_segment.0 == user_cs() {
+        log!(
+            "user general protection fault at {:#x} err {}",
+            frame.instruction_pointer.as_u64(),
+            err
+        );
+        user_fault(1, 0, frame.instruction_pointer.as_u64());
+    }
     log!(
         "general protection fault at {:#x} err {}",
         frame.instruction_pointer.as_u64(),

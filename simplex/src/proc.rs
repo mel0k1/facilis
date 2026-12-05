@@ -380,62 +380,15 @@ fn place_task(t: Task, s: &mut Scheduler) -> usize {
     }
 }
 
-fn push_task_with(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> u64 {
+fn push_task(blob: &[u8]) -> u64 {
     let mut s = SCHED.lock();
     let id = s.next_id;
     s.next_id += 1;
-    let mut t = create_task(blob, argv, env);
+    let mut t = create_task(blob, &[], &[]);
     t.id = id;
     let slot = place_task(t, &mut s);
     s.ready.push_back(slot as u64);
     id
-}
-
-fn push_task(blob: &[u8]) -> u64 {
-    push_task_with(blob, &[], &[])
-}
-
-pub fn boot() -> ! {
-    unsafe { stubs::init_fp() };
-    let blob = load_blob(b"init").expect("init program missing");
-    log!("starting init");
-    push_task(&blob);
-    loop {
-        schedule_switch();
-    }
-}
-
-pub fn spawn(name: &[u8]) -> u64 {
-    match load_blob(name) {
-        Some(blob) => push_task(&blob),
-        None => 0,
-    }
-}
-
-pub fn spawnex(name: &[u8], blob: &[u8]) -> u64 {
-    let blob_data = match load_blob(name) {
-        Some(b) => b,
-        None => return 0,
-    };
-    let mut argv: Vec<Vec<u8>> = Vec::new();
-    argv.push(name.to_vec());
-    let mut env: Vec<Vec<u8>> = Vec::new();
-    let mut in_env = false;
-    for part in blob.split(|&b| b == 0) {
-        if part.is_empty() {
-            if in_env {
-                break;
-            }
-            in_env = true;
-            continue;
-        }
-        if in_env {
-            env.push(part.to_vec());
-        } else {
-            argv.push(part.to_vec());
-        }
-    }
-    push_task_with(&blob_data, &argv, &env)
 }
 
 pub fn pipe_create() -> u64 {
@@ -448,26 +401,96 @@ pub fn pipe_create() -> u64 {
     ps.len() as u64
 }
 
-pub fn spawn_in(name: &[u8], handle: u64, mode: u64) -> u64 {
-    let ok = {
-        let ps = PIPES.lock();
-        handle > 0 && (handle as usize) <= ps.len()
+pub fn boot() -> ! {
+    unsafe { stubs::init_fp() };
+    frame::set_user_fault_hook(fault_kill);
+    let blob = load_blob(b"init").expect("init program missing");
+    log!("starting init");
+    push_task(&blob);
+    loop {
+        schedule_switch();
+    }
+}
+
+pub fn fault_kill(kind: u64, cr2: u64, rip: u64) -> ! {
+    let pid = current_id();
+    let (code, what) = if kind == 0 {
+        (139u64, "page fault")
+    } else {
+        (135u64, "general protection fault")
     };
-    if !ok {
+    crate::log!(
+        "pid {} killed by {} cr2 {:#x} rip {:#x}",
+        pid,
+        what,
+        cr2,
+        rip
+    );
+    exit_current(code)
+}
+
+pub fn spawn(name: &[u8]) -> u64 {
+    spawn_adv(name, &[], 0, 0)
+}
+
+pub fn spawnex(name: &[u8], blob: &[u8]) -> u64 {
+    spawn_adv(name, blob, 0, 0)
+}
+
+pub fn spawn_in(name: &[u8], handle: u64, mode: u64) -> u64 {
+    let adv_mode = match mode {
+        0 => 1u64,
+        1 => 2u64,
+        _ => return 0,
+    };
+    spawn_adv(name, &[], handle, adv_mode)
+}
+
+pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
+    if mode > 2 {
         return 0;
     }
-    let blob = match load_blob(name) {
+    if mode != 0 {
+        let ok = {
+            let ps = PIPES.lock();
+            handle > 0 && (handle as usize) <= ps.len()
+        };
+        if !ok {
+            return 0;
+        }
+    }
+    let blob_data = match load_blob(name) {
         Some(b) => b,
         None => return 0,
     };
+    let mut argv: Vec<Vec<u8>> = Vec::new();
+    argv.push(name.to_vec());
+    let mut env: Vec<Vec<u8>> = Vec::new();
+    if !blob.is_empty() {
+        let mut in_env = false;
+        for part in blob.split(|&b| b == 0) {
+            if part.is_empty() {
+                if in_env {
+                    break;
+                }
+                in_env = true;
+                continue;
+            }
+            if in_env {
+                env.push(part.to_vec());
+            } else {
+                argv.push(part.to_vec());
+            }
+        }
+    }
     let mut s = SCHED.lock();
     let id = s.next_id;
     s.next_id += 1;
-    let mut t = create_task(&blob, &[], &[]);
+    let mut t = create_task(&blob_data, &argv, &env);
     t.id = id;
     match mode {
-        0 => t.fds[0] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_READ, offset: 0 },
-        1 => {
+        1 => t.fds[0] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_READ, offset: 0 },
+        2 => {
             t.fds[1] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_WRITE, offset: 0 };
             PIPES.lock()[(handle - 1) as usize].writers += 1;
         }
@@ -902,9 +925,9 @@ pub fn pipe_pair() -> Option<(u64, u64)> {
     let mut s = SCHED.lock();
     let id = s.current?;
     let rd = s.tasks[id as usize].alloc_fd();
-    let wr = s.tasks[id as usize].alloc_fd();
     s.tasks[id as usize].fds[rd as usize] =
         FdEntry { kind: FdKind::Pipe(h), rights: FD_READ, offset: 0 };
+    let wr = s.tasks[id as usize].alloc_fd();
     s.tasks[id as usize].fds[wr as usize] =
         FdEntry { kind: FdKind::Pipe(h), rights: FD_WRITE, offset: 0 };
     PIPES.lock()[(h - 1) as usize].writers += 1;
@@ -1279,7 +1302,7 @@ pub fn yield_now() {
 }
 
 pub fn exit_current(code: u64) -> ! {
-    let file_nodes = {
+    let (file_nodes, dead_cr3) = {
         let mut s = SCHED.lock();
         let cur = s.current.expect("no current task");
         let pid = s.tasks[cur as usize].id;
@@ -1324,14 +1347,16 @@ pub fn exit_current(code: u64) -> ! {
             s.tasks[cur as usize].reaped = true;
             s.free_slots.push(cur as usize);
         }
-        file_nodes
+        (file_nodes, s.tasks[cur as usize].cr3)
     };
-    // zombie files: this task held the last fd of an unlinked file
     for node in file_nodes {
         if fd_count_on(node) == 0 {
             crate::fs::on_last_close(node);
         }
     }
+    x86_64::instructions::interrupts::disable();
+    crate::mem::destroy_space(dead_cr3);
+    x86_64::instructions::interrupts::enable();
     loop {
         schedule_switch();
     }

@@ -52,14 +52,16 @@ const F_MUTEX_LOCK: u64 = FABI + 21;
 const F_MUTEX_UNLOCK: u64 = FABI + 22;
 const F_MUTEX_TRYLOCK: u64 = FABI + 23;
 const F_TASKSTAT: u64 = FABI + 24;
+const F_SPAWNADV: u64 = FABI + 25;
+const F_FRAMESTAT: u64 = FABI + 26;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.8.0";
+pub const VERSION: &str = "0.9.0";
 pub const LINUX_SYSCALLS: u64 = 18;
-pub const FACILIS_SYSCALLS: u64 = 25;
+pub const FACILIS_SYSCALLS: u64 = 27;
 
 #[no_mangle]
 extern "sysv64" fn syscall_dispatch(
@@ -68,8 +70,8 @@ extern "sysv64" fn syscall_dispatch(
     a2: u64,
     a3: u64,
     a4: u64,
-    a5: u64,
-    a6: u64,
+    _a5: u64,
+    _a6: u64,
     saved_rsp: u64,
 ) -> u64 {
     proc::record_saved(saved_rsp);
@@ -123,6 +125,11 @@ extern "sysv64" fn syscall_dispatch(
         F_MUTEX_UNLOCK => proc::mutex_unlock(a1),
         F_MUTEX_TRYLOCK => proc::mutex_trylock(a1),
         F_TASKSTAT => proc::taskstat(),
+        F_SPAWNADV => sys_spawnadv(a1, a2, a3, a4),
+        F_FRAMESTAT => {
+            let (total, free) = crate::mem::frame_stats();
+            (total << 32) | (free & 0xFFFF_FFFF)
+        }
         _ => ERR,
     }
 }
@@ -432,6 +439,27 @@ fn sys_link(old_ptr: u64, new_ptr: u64) -> u64 {
     } else {
         ERR
     }
+}
+
+fn sys_spawnadv(ptr: u64, len: u64, a3: u64, a4: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return 0;
+    }
+    let (blob, cap) = unpack_buf(a3);
+    if blob == 0 || cap > 1024 {
+        return 0;
+    }
+    let name = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+        Some(n) => n,
+        None => return 0,
+    };
+    let args = match mem::user_read(VirtAddr::new(blob), cap as usize) {
+        Some(b) => b,
+        None => return 0,
+    };
+    let handle = a4 & 0xFFFF_FFFF;
+    let mode = a4 >> 32;
+    proc::spawn_adv(&name, &args, handle, mode)
 }
 
 fn sys_cachestat(ptr: u64) -> u64 {

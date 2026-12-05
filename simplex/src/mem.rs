@@ -2,7 +2,8 @@ use alloc::vec::Vec;
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
 use linked_list_allocator::LockedHeap;
 use spin::Mutex;
-use x86_64::registers::control::Cr3;
+use x86_64::registers::control::{Cr3, Cr3Flags};
+use x86_64::structures::paging::page_table::PageTableEntry;
 use x86_64::structures::paging::{
     FrameAllocator, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
 };
@@ -15,63 +16,190 @@ static HEAP: LockedHeap = LockedHeap::empty();
 
 pub static FRAMES: Mutex<Frames> = Mutex::new(Frames::empty());
 
+static mut BUMP_LOG: [u64; 4096] = [0; 4096];
+static BUMP_N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 const HEAP_BASE: u64 = 0xFFFF_9000_0000_0000;
 const HEAP_PAGES: u64 = 1024;
 
+#[derive(Clone, Copy, PartialEq)]
+enum AllocMode {
+    Bump,
+    Bitmap,
+}
+
 pub struct Frames {
     regions: &'static [MemoryRegion],
-    idx: usize,
-    next: u64,
-    end: u64,
+    mode: AllocMode,
+    bitmap: Vec<u64>,
+    total_frames: u64,
+    used_frames: u64,
+    free_frames: u64,
+    hint: usize,
+    bump_next: u64,
+    bump_end: u64,
+    bump_idx: usize,
 }
 
 impl Frames {
     pub const fn empty() -> Self {
         Frames {
             regions: &[],
-            idx: 0,
-            next: 0,
-            end: 0,
+            mode: AllocMode::Bump,
+            bitmap: Vec::new(),
+            total_frames: 0,
+            used_frames: 0,
+            free_frames: 0,
+            hint: 0,
+            bump_next: 0,
+            bump_end: 0,
+            bump_idx: 0,
         }
     }
 
     pub fn fill(&mut self, regions: &'static [MemoryRegion]) {
         self.regions = regions;
-        self.idx = 0;
-        self.next = 0;
-        self.end = 0;
+        self.bump_idx = 0;
+        self.bump_next = 0;
+        self.bump_end = 0;
         self.refill();
     }
 
     fn refill(&mut self) {
-        while self.idx < self.regions.len() {
-            let r = &self.regions[self.idx];
-            self.idx += 1;
+        while self.bump_idx < self.regions.len() {
+            let r = &self.regions[self.bump_idx];
+            self.bump_idx += 1;
             if r.kind != MemoryRegionKind::Usable {
                 continue;
             }
             let (start, end) = (r.start, r.end);
             let aligned = (start + 0xFFF) & !0xFFF;
             if aligned < end {
-                self.next = aligned;
-                self.end = end & !0xFFF;
+                self.bump_next = aligned;
+                self.bump_end = end & !0xFFF;
                 return;
             }
         }
-        self.next = 0;
-        self.end = 0;
+        self.bump_next = 0;
+        self.bump_end = 0;
+    }
+
+    fn bump_alloc(&mut self) -> Option<PhysFrame<Size4KiB>> {
+        if self.bump_next >= self.bump_end {
+            self.refill();
+        }
+        if self.bump_next >= self.bump_end {
+            return None;
+        }
+        let addr = self.bump_next;
+        self.bump_next += 4096;
+        let n = BUMP_N.load(core::sync::atomic::Ordering::Relaxed);
+        if n < 4096 {
+            unsafe {
+                (core::ptr::addr_of_mut!(BUMP_LOG) as *mut u64)
+                    .add(n as usize)
+                    .write(addr);
+            }
+            BUMP_N.store(n + 1, core::sync::atomic::Ordering::Relaxed);
+        }
+        Some(PhysFrame::containing_address(PhysAddr::new(addr)))
+    }
+
+    fn scan(&mut self) -> Option<u64> {
+        let words = self.bitmap.len();
+        if words == 0 {
+            return None;
+        }
+        let mut w = self.hint % words;
+        for _ in 0..words {
+            let word = self.bitmap[w];
+            if word != u64::MAX {
+                let bit = word.trailing_ones() as usize;
+                self.bitmap[w] |= 1u64 << bit;
+                self.hint = w;
+                let idx = (w * 64 + bit) as u64;
+                self.used_frames += 1;
+                self.free_frames -= 1;
+                return Some(idx);
+            }
+            w = (w + 1) % words;
+            self.hint = w;
+        }
+        None
     }
 
     pub fn alloc(&mut self) -> Option<PhysFrame<Size4KiB>> {
-        if self.next >= self.end {
-            self.refill();
+        match self.mode {
+            AllocMode::Bump => self.bump_alloc(),
+            AllocMode::Bitmap => {
+                let idx = self.scan()?;
+                Some(PhysFrame::containing_address(PhysAddr::new(idx * 4096)))
+            }
         }
-        if self.next >= self.end {
-            return None;
+    }
+
+    pub fn release(&mut self, frame: PhysFrame<Size4KiB>) {
+        if self.mode != AllocMode::Bitmap {
+            return;
         }
-        let f = PhysFrame::containing_address(PhysAddr::new(self.next));
-        self.next += 4096;
-        Some(f)
+        let idx = (frame.start_address().as_u64() / 4096) as usize;
+        let w = idx / 64;
+        let bit = idx % 64;
+        let mask = 1u64 << bit;
+        if self.bitmap[w] & mask == 0 {
+            crate::frame::halt("double frame free");
+        }
+        self.bitmap[w] &= !mask;
+        if w < self.hint {
+            self.hint = w;
+        }
+        self.used_frames -= 1;
+        self.free_frames += 1;
+    }
+
+    pub fn init_bitmap(&mut self) {
+        if self.mode == AllocMode::Bitmap {
+            return;
+        }
+        let mut max_end = 0u64;
+        for r in self.regions {
+            if r.kind == MemoryRegionKind::Usable && r.end > max_end {
+                max_end = r.end;
+            }
+        }
+        let total = (max_end & !0xFFF) / 4096;
+        let words = ((total as usize) + 63) / 64;
+        let mut bitmap = alloc::vec![u64::MAX; words];
+        let mut free = 0u64;
+        for r in self.regions {
+            if r.kind != MemoryRegionKind::Usable {
+                continue;
+            }
+            let first = (((r.start + 0xFFF) & !0xFFF) / 4096) as usize;
+            let last = ((r.end & !0xFFF) / 4096) as usize;
+            for idx in first..last {
+                bitmap[idx / 64] &= !(1u64 << (idx % 64));
+                free += 1;
+            }
+        }
+        let n = BUMP_N.load(core::sync::atomic::Ordering::Relaxed);
+        for i in 0..n {
+            let addr =
+                unsafe { (core::ptr::addr_of!(BUMP_LOG) as *const u64).add(i as usize).read() };
+            let idx = (addr / 4096) as usize;
+            if bitmap[idx / 64] & (1u64 << (idx % 64)) != 0 {
+                crate::log!("bump frame {:#x} idx {} n {}", addr, idx, n);
+                crate::frame::halt("bump frame outside usable regions");
+            }
+            bitmap[idx / 64] |= 1u64 << (idx % 64);
+            free -= 1;
+        }
+        self.bitmap = bitmap;
+        self.total_frames = total;
+        self.free_frames = free;
+        self.used_frames = total - free;
+        self.hint = 0;
+        self.mode = AllocMode::Bitmap;
     }
 }
 
@@ -85,8 +213,21 @@ pub fn frames_init(regions: &'static [MemoryRegion]) {
     FRAMES.lock().fill(regions);
 }
 
+pub fn frames_bitmap_init() {
+    FRAMES.lock().init_bitmap();
+}
+
 pub fn alloc_frame() -> Option<PhysFrame<Size4KiB>> {
     FRAMES.lock().alloc()
+}
+
+pub fn free_frame(frame: PhysFrame<Size4KiB>) {
+    FRAMES.lock().release(frame)
+}
+
+pub fn frame_stats() -> (u64, u64) {
+    let f = FRAMES.lock();
+    (f.total_frames, f.free_frames)
 }
 
 pub fn heap_init() {
@@ -177,6 +318,73 @@ impl AddressSpace {
         let mut fa = FRAMES.lock();
         tables::map_at(self.p4, page, frame, true, flags, &mut *fa);
     }
+}
+
+pub fn base_cr3() -> Option<PhysFrame<Size4KiB>> {
+    *ROOT.lock()
+}
+
+/// frees every private frame of a task address space: user data pages and
+/// p1/p2/p3/p4 tables. shared kernel entries (offset map, boot info, higher
+/// half, the kernel image p2 slot) are left alone. switches cr3 to the base
+/// root first so the caller never walks a freed table.
+pub fn destroy_space(p4: PhysFrame<Size4KiB>) {
+    let base = match base_cr3() {
+        Some(b) => b,
+        None => return,
+    };
+    if base != p4 {
+        unsafe { Cr3::write(base, Cr3Flags::empty()) };
+    }
+    let shared = |i: usize| {
+        i == tables::offset_index()
+            || i as u64 == crate::frame::boot_info_p4_index()
+            || i >= 256
+    };
+    let img = ((crate::kernel_run as usize as u64) >> 21) as usize & 0x1FF;
+    let mut fr = FRAMES.lock();
+    let t4 = tables::ptable(p4.start_address());
+    for i in 0..512 {
+        if shared(i) || !present(&t4[i]) {
+            continue;
+        }
+        let p3f = entry_frame(&t4[i]);
+        let t3 = tables::ptable(p3f.start_address());
+        for j in 0..512 {
+            if !present(&t3[j]) {
+                continue;
+            }
+            let p2f = entry_frame(&t3[j]);
+            let t2 = tables::ptable(p2f.start_address());
+            for k in 0..512 {
+                if !present(&t2[k]) {
+                    continue;
+                }
+                if i == 0 && j == 0 && k == img {
+                    continue;
+                }
+                let p1f = entry_frame(&t2[k]);
+                let t1 = tables::ptable(p1f.start_address());
+                for m in 0..512 {
+                    if present(&t1[m]) {
+                        fr.release(entry_frame(&t1[m]));
+                    }
+                }
+                fr.release(p1f);
+            }
+            fr.release(p2f);
+        }
+        fr.release(p3f);
+    }
+    fr.release(p4);
+}
+
+fn present(entry: &PageTableEntry) -> bool {
+    entry.flags().contains(PageTableFlags::PRESENT)
+}
+
+fn entry_frame(entry: &PageTableEntry) -> PhysFrame<Size4KiB> {
+    PhysFrame::containing_address(entry.addr())
 }
 
 pub fn user_read(virt: VirtAddr, len: usize) -> Option<Vec<u8>> {

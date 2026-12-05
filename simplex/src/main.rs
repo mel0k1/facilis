@@ -56,6 +56,7 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     } else {
         log!("ata: no drive, only embedded programs");
     }
+    mem::frames_bitmap_init();
     let cr4 = x86_64::registers::control::Cr4::read();
     unsafe {
         x86_64::registers::control::Cr4::write(
