@@ -16,6 +16,7 @@ fn report() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     // nonexistent path -> ENOENT
+    puts("err: open /nope ");
     let fd = open(b"/nope", 0);
     report();
 
