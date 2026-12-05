@@ -182,7 +182,7 @@ fn user_path(ptr: u64) -> Option<Vec<u8>> {
     }
     let mut out = Vec::new();
     for _ in 0..MAX_PATH {
-        let byte = mem::user_read(VirtAddr::new(ptr + out.len() as u64), 1)?;
+        let byte = mem::user_read(ptr.wrapping_add(out.len() as u64), 1)?;
         if byte[0] == 0 {
             return Some(out);
         }
@@ -230,7 +230,7 @@ fn sys_pipe(buf: u64) -> u64 {
     let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&rd.to_le_bytes());
     out[8..16].copy_from_slice(&wr.to_le_bytes());
-    match mem::user_write(VirtAddr::new(buf), &out) {
+    match mem::user_write(buf, &out) {
         Some(_) => 0,
         None => ERR,
     }
@@ -240,7 +240,7 @@ fn sys_nanosleep(ts: u64) -> u64 {
     if ts == 0 {
         return ERR;
     }
-    let raw = match mem::user_read(VirtAddr::new(ts), 16) {
+    let raw = match mem::user_read(ts, 16) {
         Some(b) => b,
         None => return ERR,
     };
@@ -258,7 +258,7 @@ fn sys_clock(ptr: u64, cap: u64) -> u64 {
     let mut out = String::new();
     let _ = write!(out, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}\n", y, mo, d, h, mi, s);
     let n = (cap as usize).min(out.len());
-    match mem::user_write(VirtAddr::new(ptr), &out.as_bytes()[..n]) {
+    match mem::user_write(ptr, &out.as_bytes()[..n]) {
         Some(k) => k as u64,
         None => ERR,
     }
@@ -268,7 +268,7 @@ fn sys_spawn(ptr: u64, len: u64) -> u64 {
     if ptr == 0 || len == 0 || len > 64 {
         return 0;
     }
-    match mem::user_read(VirtAddr::new(ptr), len as usize) {
+    match mem::user_read(ptr, len as usize) {
         Some(name) => proc::spawn(&name),
         None => 0,
     }
@@ -278,7 +278,7 @@ fn sys_spawnin(ptr: u64, len: u64, handle: u64, mode: u64) -> u64 {
     if ptr == 0 || len == 0 || len > 64 || handle == 0 || mode > 1 {
         return 0;
     }
-    match mem::user_read(VirtAddr::new(ptr), len as usize) {
+    match mem::user_read(ptr, len as usize) {
         Some(name) => proc::spawn_in(&name, handle, mode),
         None => 0,
     }
@@ -307,7 +307,7 @@ fn sys_list(ptr: u64, len: u64, a3: u64) -> u64 {
     if buf == 0 || cap == 0 || cap > 65536 {
         return ERR;
     }
-    let path = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+    let path = match mem::user_read(ptr, len as usize) {
         Some(p) => p,
         None => return ERR,
     };
@@ -325,7 +325,7 @@ fn sys_list(ptr: u64, len: u64, a3: u64) -> u64 {
     if out.len() as u64 > cap {
         return ERR;
     }
-    match mem::user_write(VirtAddr::new(buf), &out) {
+    match mem::user_write(buf, &out) {
         Some(_) => entries.len() as u64,
         None => ERR,
     }
@@ -339,7 +339,7 @@ fn sys_readfile(ptr: u64, len: u64, a3: u64) -> u64 {
     if buf == 0 || cap == 0 || cap > MAX_IO {
         return ERR;
     }
-    let path = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+    let path = match mem::user_read(ptr, len as usize) {
         Some(p) => p,
         None => return ERR,
     };
@@ -350,7 +350,7 @@ fn sys_readfile(ptr: u64, len: u64, a3: u64) -> u64 {
     if data.len() as u64 > cap {
         return ERR;
     }
-    match mem::user_write(VirtAddr::new(buf), &data) {
+    match mem::user_write(buf, &data) {
         Some(n) => n as u64,
         None => ERR,
     }
@@ -370,7 +370,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, _mode: u64) -> u64 {
 
 /// linux iovec: two u64 fields, 16 bytes
 fn read_iovec(iov: u64, i: u64) -> Option<(u64, u64)> {
-    let raw = mem::user_read(VirtAddr::new(iov + i * 16), 16)?;
+    let raw = mem::user_read(iov.wrapping_add(i * 16), 16)?;
     let base = u64::from_le_bytes(raw[0..8].try_into().ok()?);
     let len = u64::from_le_bytes(raw[8..16].try_into().ok()?);
     if len > MAX_IO {
@@ -456,7 +456,7 @@ fn sys_clock_gettime(clk: u64, tp: u64) -> u64 {
         ((ms % 1000) * 1_000_000).to_le_bytes(),
     ]
     .concat();
-    match mem::user_write(VirtAddr::new(tp), &buf) {
+    match mem::user_write(tp, &buf) {
         Some(_) => 0,
         None => proc::err(proc::EFAULT),
     }
@@ -502,11 +502,11 @@ fn sys_spawnex(ptr: u64, len: u64, a3: u64) -> u64 {
     if blob == 0 || cap > 1024 {
         return 0;
     }
-    let name = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+    let name = match mem::user_read(ptr, len as usize) {
         Some(n) => n,
         None => return 0,
     };
-    let args = match mem::user_read(VirtAddr::new(blob), cap as usize) {
+    let args = match mem::user_read(blob, cap as usize) {
         Some(b) => b,
         None => return 0,
     };
@@ -546,7 +546,7 @@ fn sys_rmtree(ptr: u64, len: u64) -> u64 {
     if ptr == 0 || len == 0 || len > 64 {
         return ERR;
     }
-    let path = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+    let path = match mem::user_read(ptr, len as usize) {
         Some(p) => p,
         None => return ERR,
     };
@@ -597,11 +597,11 @@ fn sys_spawnadv(ptr: u64, len: u64, a3: u64, a4: u64) -> u64 {
     if blob == 0 || cap > 1024 {
         return 0;
     }
-    let name = match mem::user_read(VirtAddr::new(ptr), len as usize) {
+    let name = match mem::user_read(ptr, len as usize) {
         Some(n) => n,
         None => return 0,
     };
-    let args = match mem::user_read(VirtAddr::new(blob), cap as usize) {
+    let args = match mem::user_read(blob, cap as usize) {
         Some(b) => b,
         None => return 0,
     };
@@ -619,7 +619,7 @@ fn sys_cachestat(ptr: u64) -> u64 {
     buf[0..8].copy_from_slice(&h.to_le_bytes());
     buf[8..16].copy_from_slice(&m.to_le_bytes());
     buf[16..24].copy_from_slice(&f.to_le_bytes());
-    match mem::user_write(VirtAddr::new(ptr), &buf) {
+    match mem::user_write(ptr, &buf) {
         Some(_) => 0,
         None => ERR,
     }
@@ -641,7 +641,7 @@ fn sys_info(ptr: u64, cap: u64) -> u64 {
         frame::legacy::uptime_ms()
     );
     let n = (cap as usize).min(s.len());
-    match mem::user_write(VirtAddr::new(ptr), &s.as_bytes()[..n]) {
+    match mem::user_write(ptr, &s.as_bytes()[..n]) {
         Some(k) => k as u64,
         None => ERR,
     }

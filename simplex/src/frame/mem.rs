@@ -437,51 +437,54 @@ fn entry_frame(entry: &PageTableEntry) -> PhysFrame<Size4KiB> {
     PhysFrame::containing_address(entry.addr())
 }
 
-pub fn user_read(virt: VirtAddr, len: usize) -> Option<Vec<u8>> {
+pub fn user_read(virt: u64, len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(len);
-    let mut addr = virt.as_u64();
+    let mut addr = virt;
     let mut left = len as u64;
     while left > 0 {
         let page_off = addr & 0xFFF;
         let n = (4096 - page_off).min(left);
-        let (phys, flags) = tables::translate(VirtAddr::new(addr))?;
+        let v = VirtAddr::try_new(addr).ok()?;
+        let (phys, flags) = tables::translate(v)?;
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
             return None;
         }
         let p = tables::phys_to_virt(phys).as_u64() as *const u8;
         out.extend_from_slice(unsafe { core::slice::from_raw_parts(p, n as usize) });
-        addr += n;
+        addr = addr.wrapping_add(n);
         left -= n;
     }
     Some(out)
 }
 
-pub fn user_read_in(p4: PhysFrame<Size4KiB>, virt: VirtAddr, len: usize) -> Option<Vec<u8>> {
+pub fn user_read_in(p4: PhysFrame<Size4KiB>, virt: u64, len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(len);
-    let mut addr = virt.as_u64();
+    let mut addr = virt;
     let mut left = len as u64;
     while left > 0 {
         let page_off = addr & 0xFFF;
         let n = (4096 - page_off).min(left);
-        let (phys, flags) = tables::translate_at(p4, VirtAddr::new(addr))?;
+        let v = VirtAddr::try_new(addr).ok()?;
+        let (phys, flags) = tables::translate_at(p4, v)?;
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
             return None;
         }
         let p = tables::phys_to_virt(phys).as_u64() as *const u8;
         out.extend_from_slice(unsafe { core::slice::from_raw_parts(p, n as usize) });
-        addr += n;
+        addr = addr.wrapping_add(n);
         left -= n;
     }
     Some(out)
 }
 
-pub fn user_write(virt: VirtAddr, bytes: &[u8]) -> Option<usize> {
-    let mut addr = virt.as_u64();
+pub fn user_write(virt: u64, bytes: &[u8]) -> Option<usize> {
+    let mut addr = virt;
     let mut done = 0usize;
     while done < bytes.len() {
         let page_off = addr & 0xFFF;
         let n = (4096 - page_off).min((bytes.len() - done) as u64);
-        let (phys, flags) = tables::translate(VirtAddr::new(addr))?;
+        let v = VirtAddr::try_new(addr).ok()?;
+        let (phys, flags) = tables::translate(v)?;
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
             return None;
         }
@@ -489,7 +492,7 @@ pub fn user_write(virt: VirtAddr, bytes: &[u8]) -> Option<usize> {
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr().add(done), p, n as usize);
         }
-        addr += n;
+        addr = addr.wrapping_add(n);
         done += n as usize;
     }
     Some(done)
@@ -497,15 +500,16 @@ pub fn user_write(virt: VirtAddr, bytes: &[u8]) -> Option<usize> {
 
 pub fn user_write_in(
     p4: PhysFrame<Size4KiB>,
-    virt: VirtAddr,
+    virt: u64,
     bytes: &[u8],
 ) -> Option<usize> {
-    let mut addr = virt.as_u64();
+    let mut addr = virt;
     let mut done = 0usize;
     while done < bytes.len() {
         let page_off = addr & 0xFFF;
         let n = (4096 - page_off).min((bytes.len() - done) as u64);
-        let (phys, flags) = tables::translate_at(p4, VirtAddr::new(addr))?;
+        let v = VirtAddr::try_new(addr).ok()?;
+        let (phys, flags) = tables::translate_at(p4, v)?;
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
             return None;
         }
@@ -513,7 +517,7 @@ pub fn user_write_in(
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr().add(done), p, n as usize);
         }
-        addr += n;
+        addr = addr.wrapping_add(n);
         done += n as usize;
     }
     Some(done)

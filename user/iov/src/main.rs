@@ -71,7 +71,7 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8, _envp: *const *con
     let mut wild_iov = [WILD, 8u64];
     let e = raw6(SYS_WRITEV, 1, wild_iov.as_mut_ptr() as u64, 1, 0, 0, 0);
     if e != (-EFAULT) as u64 {
-        puts("iov: eault ret ");
+        puts("iov: efault ret ");
         putnum(e);
         puts("\n");
         exit(1)

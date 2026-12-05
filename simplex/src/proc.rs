@@ -350,7 +350,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         let mut bytes = Vec::with_capacity(s.len() + 1);
         bytes.extend_from_slice(s);
         bytes.push(0);
-        let _ = crate::frame::mem::user_write_in(cr3, VirtAddr::new(*sp), &bytes);
+        let _ = crate::frame::mem::user_write_in(cr3, *sp, &bytes);
         *sp
     };
     for s in env {
@@ -369,7 +369,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
             arr.extend_from_slice(&p.to_le_bytes());
         }
         arr.extend_from_slice(&0u64.to_le_bytes());
-        let _ = crate::frame::mem::user_write_in(cr3, VirtAddr::new(envp), &arr);
+        let _ = crate::frame::mem::user_write_in(cr3, envp, &arr);
     }
     let argvp = envp - 8 * (argv.len() + 1) as u64;
     {
@@ -378,13 +378,13 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
             arr.extend_from_slice(&p.to_le_bytes());
         }
         arr.extend_from_slice(&0u64.to_le_bytes());
-        let _ = crate::frame::mem::user_write_in(cr3, VirtAddr::new(argvp), &arr);
+        let _ = crate::frame::mem::user_write_in(cr3, argvp, &arr);
     }
     sp = argvp - 8;
     if sp % 16 == 0 {
         sp -= 8;
     }
-    let _ = crate::frame::mem::user_write_in(cr3, VirtAddr::new(sp), &(argv.len() as u64).to_le_bytes());
+    let _ = crate::frame::mem::user_write_in(cr3, sp, &(argv.len() as u64).to_le_bytes());
     let kbox = ftask::aligned_box(KSTACK_SIZE, 16);
     let mut fpu = ftask::aligned_box(FPU_AREA, 16);
     let snap = frame::fpu_snapshot();
@@ -721,7 +721,7 @@ pub fn key_wake() {
         (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
     };
     let res = match frame::keyboard::take(cap as usize) {
-        Some(data) => crate::frame::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
+        Some(data) => crate::frame::mem::user_write_in(cr3, ptr, &data)
             .map(|n| n as u64)
             .unwrap_or(u64::MAX),
         None => u64::MAX,
@@ -746,7 +746,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
     match entry.kind {
         FdKind::Keyboard if entry.rights & FD_READ != 0 => {
             match frame::keyboard::take(cap as usize) {
-                Some(data) => crate::frame::mem::user_write(VirtAddr::new(ptr), &data)
+                Some(data) => crate::frame::mem::user_write(ptr, &data)
                     .map(|n| n as u64)
                     .unwrap_or(err(EFAULT)),
                 None => block_for_key(ptr, cap),
@@ -759,7 +759,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
             if n == u64::MAX {
                 return err(EIO);
             }
-            let res = crate::frame::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize])
+            let res = crate::frame::mem::user_write(ptr, &tmp[..n as usize])
                 .map(|k| k as u64)
                 .unwrap_or(u64::MAX);
             if res != u64::MAX {
@@ -791,7 +791,7 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
     };
     match entry.kind {
         FdKind::Console if entry.rights & FD_WRITE != 0 => {
-            match crate::frame::mem::user_read(VirtAddr::new(ptr), len as usize) {
+            match crate::frame::mem::user_read(ptr, len as usize) {
                 Some(data) => {
                     frame::serial::write_bytes(&data);
                     data.len() as u64
@@ -801,7 +801,7 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
         }
         FdKind::Pipe(h) if entry.rights & FD_WRITE != 0 => pipe_write(h, ptr, len),
         FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
-            let data = match crate::frame::mem::user_read(VirtAddr::new(ptr), len as usize) {
+            let data = match crate::frame::mem::user_read(ptr, len as usize) {
                 Some(d) => d,
                 None => return err(EFAULT),
             };
@@ -875,7 +875,7 @@ fn wake_pipe_readers_locked(s: &mut Scheduler, h: u64) {
         let n = p.buf.len().min(cap as usize);
         p.buf.drain(..n).collect::<Vec<u8>>()
     };
-    let res = crate::frame::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
+    let res = crate::frame::mem::user_write_in(cr3, ptr, &data)
         .map(|n| n as u64)
         .unwrap_or(u64::MAX);
     set_rax(rsp, res);
@@ -1040,7 +1040,7 @@ pub fn pread_fd(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
             if n == u64::MAX {
                 return err(EIO);
             }
-            match crate::frame::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize]) {
+            match crate::frame::mem::user_write(ptr, &tmp[..n as usize]) {
                 Some(k) => k as u64,
                 None => err(EFAULT),
             }
@@ -1064,7 +1064,7 @@ pub fn pwrite_fd(fd: u64, ptr: u64, len: u64, offset: u64) -> u64 {
     };
     match entry.kind {
         FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
-            let data = match crate::frame::mem::user_read(VirtAddr::new(ptr), len as usize) {
+            let data = match crate::frame::mem::user_read(ptr, len as usize) {
                 Some(d) => d,
                 None => return err(EFAULT),
             };
@@ -1346,7 +1346,7 @@ pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
             let n = p.buf.len().min(cap as usize);
             let data: Vec<u8> = p.buf.drain(..n).collect();
             drop(ps);
-            let res = crate::frame::mem::user_write(VirtAddr::new(ptr), &data)
+            let res = crate::frame::mem::user_write(ptr, &data)
                 .map(|k| k as u64)
                 .unwrap_or(u64::MAX);
             if res != u64::MAX {
@@ -1382,7 +1382,7 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
         if n == 0 {
             0
         } else {
-            match crate::frame::mem::user_read(VirtAddr::new(ptr), n as usize) {
+            match crate::frame::mem::user_read(ptr, n as usize) {
                 Some(data) => {
                     let l = data.len() as u64;
                     p.buf.extend(data);
@@ -1432,7 +1432,7 @@ fn complete_writer(h: u64) {
         if m == 0 {
             0
         } else {
-            match crate::frame::mem::user_read_in(cr3, VirtAddr::new(ptr), m as usize) {
+            match crate::frame::mem::user_read_in(cr3, ptr, m as usize) {
                 Some(data) => {
                     let l = data.len() as u64;
                     p.buf.extend(data);
@@ -1477,7 +1477,7 @@ fn deliver_reader(h: u64) {
         let n = p.buf.len().min(cap as usize);
         p.buf.drain(..n).collect::<Vec<u8>>()
     };
-    let res = crate::frame::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
+    let res = crate::frame::mem::user_write_in(cr3, ptr, &data)
         .map(|n| n as u64)
         .unwrap_or(u64::MAX);
     set_rax(rsp, res);
@@ -1610,7 +1610,7 @@ fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64) -> bool {
     for (i, v) in snap.iter().enumerate() {
         blob[16 + i * 8..24 + i * 8].copy_from_slice(&v.to_le_bytes());
     }
-    if crate::frame::mem::user_write(VirtAddr::new(base), &blob).is_none() {
+    if crate::frame::mem::user_write(base, &blob).is_none() {
         exit_current(139);
     }
     frame::ctx_set(rsp, frame::CTX_RDI, sig);
@@ -1645,7 +1645,7 @@ pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
 }
 
 pub fn sig_return(uctx: u64) -> u64 {
-    let data = match crate::frame::mem::user_read(VirtAddr::new(uctx), 160) {
+    let data = match crate::frame::mem::user_read(uctx, 160) {
         Some(d) => d,
         None => return err(EFAULT),
     };
