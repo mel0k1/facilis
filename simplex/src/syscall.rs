@@ -27,6 +27,14 @@ const SYS_RMDIR: u64 = 84;
 const SYS_LINK: u64 = 86;
 const SYS_UNLINK: u64 = 87;
 const SYS_BRK: u64 = 12;
+const SYS_READV: u64 = 19;
+const SYS_WRITEV: u64 = 20;
+const SYS_SCHED_YIELD: u64 = 24;
+const SYS_GETTID: u64 = 186;
+const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_EXIT_GROUP: u64 = 231;
+const SYS_OPENAT: u64 = 257;
+const AT_FDCWD: u64 = (-100i64) as u64;
 
 const F_SPAWN: u64 = FABI;
 const F_SPAWNE: u64 = FABI + 1;
@@ -60,8 +68,8 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.11.0";
-pub const LINUX_SYSCALLS: u64 = 19;
+pub const VERSION: &str = "0.12.0";
+pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 28;
 
 struct NoPreempt;
@@ -111,6 +119,16 @@ extern "sysv64" fn syscall_dispatch(
         SYS_LINK => sys_link(a1, a2),
         SYS_UNLINK => sys_unlink(a1),
         SYS_BRK => proc::sys_brk(a1),
+        SYS_READV => sys_readv(a1, a2, a3),
+        SYS_WRITEV => sys_writev(a1, a2, a3),
+        SYS_SCHED_YIELD => {
+            proc::yield_now();
+            0
+        }
+        SYS_GETTID => proc::current_id(),
+        SYS_CLOCK_GETTIME => sys_clock_gettime(a1, a2),
+        SYS_EXIT_GROUP => proc::exit_current(a1),
+        SYS_OPENAT => sys_openat(a1, a2, a3, a4),
         F_SPAWN => sys_spawn(a1, a2),
         F_SPAWNE => sys_spawnex(a1, a2, a3),
         F_SPAWNIN => {
@@ -329,6 +347,108 @@ fn sys_readfile(ptr: u64, len: u64, a3: u64) -> u64 {
     match mem::user_write(VirtAddr::new(buf), &data) {
         Some(n) => n as u64,
         None => ERR,
+    }
+}
+
+fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, _mode: u64) -> u64 {
+    // c-ward direct path: AT_FDCWD only, we have no per-dirfd yet
+    if dirfd != AT_FDCWD {
+        return proc::err(proc::EBADF);
+    }
+    let path = match user_path(path_ptr) {
+        Some(p) => p,
+        None => return proc::err(proc::EFAULT),
+    };
+    proc::fd_open(&path, flags)
+}
+
+/// linux iovec: two u64 fields, 16 bytes
+fn read_iovec(iov: u64, i: u64) -> Option<(u64, u64)> {
+    let raw = mem::user_read(VirtAddr::new(iov + i * 16), 16)?;
+    let base = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+    let len = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+    if len > MAX_IO {
+        return None;
+    }
+    Some((base, len))
+}
+
+fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> u64 {
+    if iovcnt == 0 || iovcnt > 1024 {
+        return proc::err(proc::EINVAL);
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    for i in 0..iovcnt {
+        let (base, len) = match read_iovec(iov, i) {
+            Some(v) => v,
+            None => return proc::err(proc::EFAULT),
+        };
+        if len > 0 {
+            let chunk = match mem::user_read(VirtAddr::new(base), len as usize) {
+                Some(c) => c,
+                None => return proc::err(proc::EFAULT),
+            };
+            buf.extend_from_slice(&chunk);
+        }
+    }
+    if buf.len() as u64 > MAX_IO {
+        return proc::err(proc::EINVAL);
+    }
+    sys_write(fd, buf.as_ptr() as u64, buf.len() as u64)
+}
+
+fn sys_readv(fd: u64, iov: u64, iovcnt: u64) -> u64 {
+    if iovcnt == 0 || iovcnt > 1024 {
+        return proc::err(proc::EINVAL);
+    }
+    let mut cap = 0u64;
+    for i in 0..iovcnt {
+        match read_iovec(iov, i) {
+            Some((_, len)) => cap += len,
+            None => return proc::err(proc::EFAULT),
+        }
+    }
+    if cap > MAX_IO {
+        return proc::err(proc::EINVAL);
+    }
+    let mut tmp = alloc::vec![0u8; cap as usize];
+    let n = sys_read(fd, tmp.as_mut_ptr() as u64, cap);
+    if (n as i64) < 0 {
+        return n;
+    }
+    let mut done = 0u64;
+    for i in 0..iovcnt {
+        let (base, len) = match read_iovec(iov, i) {
+            Some(v) => v,
+            None => return proc::err(proc::EFAULT),
+        };
+        let take = len.min(n - done);
+        if take == 0 {
+            break;
+        }
+        let chunk = tmp[done as usize..(done + take) as usize].to_vec();
+        match mem::user_write(VirtAddr::new(base), &chunk) {
+            Some(_) => done += take,
+            None => return proc::err(proc::EFAULT),
+        }
+    }
+    done
+}
+
+/// CLOCK_REALTIME(0) / CLOCK_MONOTONIC(1): both are uptime for now
+fn sys_clock_gettime(clk: u64, tp: u64) -> u64 {
+    if clk > 1 {
+        return proc::err(proc::EINVAL);
+    }
+    let ms = crate::frame::legacy::uptime_ms();
+    let buf = [
+        (ms / 1000).to_le_bytes(),
+        ((ms % 1000) * 1_000_000).to_le_bytes(),
+    ]
+    .concat();
+    match mem::user_write(VirtAddr::new(tp), &buf) {
+        Some(_) => 0,
+        None => proc::err(proc::EFAULT),
     }
 }
 

@@ -139,6 +139,27 @@ impl<'a> Iterator for Iter<'a> {
     }
 }
 
+/// raw syscall with no errno translation, for the cward libc layer
+pub fn raw6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
+    let ret;
+    unsafe {
+        asm!(
+            "int 0x80",
+            inlateout("rax") num => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
+            in("r9") a6,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
 fn sys6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
     let ret;
     unsafe {

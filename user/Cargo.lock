@@ -66,6 +66,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-cward"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-err"
 version = "0.1.0"
 dependencies = [

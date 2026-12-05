@@ -3,3 +3,4 @@ build
 simplex/embed
 *.img
 qemu.log
+user/cworld/*.o
