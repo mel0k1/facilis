@@ -309,7 +309,7 @@ core::arch::global_asm!(
 #[repr(align(16))]
 pub struct FpuArea(pub [u8; 512]);
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static mut FPU_SCRATCH: FpuArea = FpuArea([0; 512]);
 
 pub fn scratch_ptr() -> *mut u8 {

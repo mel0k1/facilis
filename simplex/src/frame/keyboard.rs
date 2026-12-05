@@ -1,6 +1,6 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use crate::lk;
+use super::lk;
 use x86_64::instructions::port::Port;
 
 static BUF: lk::Lk<VecDeque<u8>> = lk::Lk::new(VecDeque::new(), "kbd-buf");

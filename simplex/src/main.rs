@@ -4,12 +4,14 @@
 
 extern crate alloc;
 
+#[forbid(unsafe_code)]
 mod elf;
 mod frame;
+#[forbid(unsafe_code)]
 mod fs;
-mod lk;
-mod mem;
+#[forbid(unsafe_code)]
 mod proc;
+#[forbid(unsafe_code)]
 mod syscall;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
@@ -44,18 +46,14 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
         Optional::None => frame::halt("bootloader did not map physical memory"),
     };
     frame::tables::set_offset(offset);
-    mem::frames_init(&boot_info.memory_regions);
+    frame::mem::frames_init(&boot_info.memory_regions);
     log!("frames ready");
     frame::init_protection();
     log!("protection ready");
     match &boot_info.framebuffer {
         Optional::Some(fb) => {
             let buf = fb.buffer();
-            let fbp = fb as *const _ as *const u64;
-            let fields = unsafe { core::slice::from_raw_parts(fbp.add(1), 6) };
-            let width = fields[1] as usize;
-            let height = fields[2] as usize;
-            let bpp = fields[4] as usize;
+            let (width, height, bpp) = frame::fbcon::probe_dims(fb);
             let vaddr = x86_64::VirtAddr::new(buf.as_ptr() as u64);
             FB_P4_INDEX.store((vaddr.as_u64() >> 39) & 0x1FF, Ordering::Relaxed);
             if crate::frame::tables::make_writable(vaddr, buf.len()) {
@@ -70,7 +68,7 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
         }
         Optional::None => {}
     }
-    mem::heap_init();
+    frame::mem::heap_init();
     log!("heap ready");
     frame::legacy::init();
     log!("timers ready");
@@ -80,14 +78,8 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     } else {
         log!("ata: no drive, only embedded programs");
     }
-    mem::frames_bitmap_init();
-    let cr4 = x86_64::registers::control::Cr4::read();
-    unsafe {
-        x86_64::registers::control::Cr4::write(
-            cr4 - x86_64::registers::control::Cr4Flags::PAGE_GLOBAL,
-        );
-        x86_64::registers::control::Cr4::write(cr4);
-    }
+    frame::mem::frames_bitmap_init();
+    frame::flush_global_tlb();
     proc::boot();
 }
 

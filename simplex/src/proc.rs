@@ -1,17 +1,16 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use alloc::alloc::{alloc as raw_alloc, Layout};
 use spin::Mutex;
-use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::{Page, PhysFrame, Size4KiB};
 use x86_64::VirtAddr;
 
 use crate::elf;
-use crate::frame::{self, stubs};
-use crate::lk;
+use crate::frame::lk;
+use crate::frame::mem::{alloc_frame, AddressSpace};
+use crate::frame::task::{self as ftask, FPU_AREA, IMAGE_SIZE};
+use crate::frame;
 use crate::log;
-use crate::mem::{alloc_frame, AddressSpace};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const USER_STACK_TOP: u64 = 0x7000_0000_0000;
@@ -22,9 +21,6 @@ pub const USER_HEAP_BASE: u64 = 0x5000_0000;
 pub const USER_HEAP_MAX: u64 = USER_HEAP_BASE + 2 * 1024 * 1024;
 const USER_ENTRY_RSP: u64 = USER_STACK_TOP - 8;
 const KSTACK_SIZE: usize = 65536;
-const IDLE_STACK_SIZE: usize = 65536;
-const IMAGE_SIZE: u64 = 20 * 8;
-const RAX_OFFSET: u64 = 14 * 8;
 const PIPE_CAP: usize = 4096;
 const FD_READ: u8 = 1;
 const FD_WRITE: u8 = 2;
@@ -201,56 +197,34 @@ fn state_payload(s: &State) -> u64 {
 }
 
 pub fn task_dump_raw(holder: u64) {
-    let s = unsafe { SCHED.raw() };
-    let cur = match s.current {
-        Some(c) => c as u64,
-        None => u64::MAX,
-    };
-    log!(
-        "sched: tasks={} ready={} current_slot={} holder_task={}",
-        s.tasks.len(),
-        s.ready.len(),
-        cur,
-        holder
-    );
-    for (i, t) in s.tasks.iter().enumerate() {
+    SCHED.peek(|s| {
+        let cur = match s.current {
+            Some(c) => c as u64,
+            None => u64::MAX,
+        };
         log!(
-            "slot {} task {} {} {} {} rsp={:#x}",
-            i,
-            t.id,
-            state_name(&t.state),
-            state_payload(&t.state),
-            if t.id == holder { "HOLDER" } else { "" },
-            t.saved_rsp
+            "sched: tasks={} ready={} current_slot={} holder_task={}",
+            s.tasks.len(),
+            s.ready.len(),
+            cur,
+            holder
         );
-    }
+        for (i, t) in s.tasks.iter().enumerate() {
+            log!(
+                "slot {} task {} {} {} {} rsp={:#x}",
+                i,
+                t.id,
+                state_name(&t.state),
+                state_payload(&t.state),
+                if t.id == holder { "HOLDER" } else { "" },
+                t.saved_rsp
+            );
+        }
+    });
 }
-
-#[repr(align(16))]
-struct IdleStack([u8; IDLE_STACK_SIZE]);
-
-static mut IDLE_STACK: IdleStack = IdleStack([0; IDLE_STACK_SIZE]);
 
 fn set_rax(rsp: u64, val: u64) {
-    unsafe { ((rsp + RAX_OFFSET) as *mut u64).write(val) };
-}
-
-fn write_idle_frame() -> u64 {
-    let top = core::ptr::addr_of_mut!(IDLE_STACK) as *mut u8 as u64 + IDLE_STACK_SIZE as u64;
-    let vals: [u64; 20] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        stubs::idle_loop as usize as u64,
-        frame::kernel_cs() as u64,
-        0x202,
-        top - 16,
-        frame::kernel_ss() as u64,
-    ];
-    let frame_base = top - IMAGE_SIZE;
-    let dst = frame_base as *mut u64;
-    for (i, v) in vals.iter().enumerate() {
-        unsafe { dst.add(i).write(*v) };
-    }
-    frame_base
+    frame::ctx_set(rsp, frame::CTX_RAX, val);
 }
 
 pub fn record_saved(rsp: u64) {
@@ -294,23 +268,23 @@ pub fn schedule_switch() {
                     CURRENT_ID.store(s.tasks[idx].id, Ordering::Relaxed);
                     let t = &mut s.tasks[idx];
                     frame::set_kernel_stack(VirtAddr::new(t.kstack_top));
-                    unsafe { Cr3::write(t.cr3, Cr3Flags::empty()) };
+                    frame::mem::switch_cr3(t.cr3);
                     Some((prev_fpu, next_fpu, same_task, t.saved_rsp))
                 }
             }
         };
         match chosen {
             Some((prev_fpu, next_fpu, same_task, rsp)) => {
-                let scratch = stubs::scratch_ptr();
-                if let Some(p) = prev_fpu {
-                    unsafe { core::ptr::copy_nonoverlapping(scratch, p, 512) };
-                    if !same_task {
-                        unsafe { core::ptr::copy_nonoverlapping(next_fpu, scratch, 512) };
+                match prev_fpu {
+                    Some(p) => {
+                        frame::fpu_save(p);
+                        if !same_task {
+                            frame::fpu_load(next_fpu);
+                        }
                     }
-                } else {
-                    unsafe { core::ptr::copy_nonoverlapping(next_fpu, scratch, 512) };
+                    None => frame::fpu_load(next_fpu),
                 }
-                unsafe { stubs::restore_task(rsp) };
+                ftask::activate(rsp);
             }
             None => {
                 let mut s = SCHED.lock();
@@ -324,12 +298,19 @@ pub fn schedule_switch() {
                     crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
                     return;
                 }
+                let prev_fpu = match s.current {
+                    Some(c) => s.tasks[c as usize].fpu.as_ptr() as *mut u8,
+                    None => core::ptr::null_mut(),
+                };
                 s.current = None;
                 CURRENT_ID.store(u64::MAX, Ordering::Relaxed);
-                let rsp = write_idle_frame();
+                let rsp = ftask::idle_rsp();
                 drop(s);
                 crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
-                unsafe { stubs::restore_task(rsp) };
+                if !prev_fpu.is_null() {
+                    frame::fpu_save(prev_fpu);
+                }
+                ftask::activate(rsp);
             }
         }
     }
@@ -369,7 +350,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         let mut bytes = Vec::with_capacity(s.len() + 1);
         bytes.extend_from_slice(s);
         bytes.push(0);
-        let _ = crate::mem::user_write_in(cr3, VirtAddr::new(*sp), &bytes);
+        let _ = crate::frame::mem::user_write_in(cr3, VirtAddr::new(*sp), &bytes);
         *sp
     };
     for s in env {
@@ -388,7 +369,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
             arr.extend_from_slice(&p.to_le_bytes());
         }
         arr.extend_from_slice(&0u64.to_le_bytes());
-        let _ = crate::mem::user_write_in(cr3, VirtAddr::new(envp), &arr);
+        let _ = crate::frame::mem::user_write_in(cr3, VirtAddr::new(envp), &arr);
     }
     let argvp = envp - 8 * (argv.len() + 1) as u64;
     {
@@ -397,24 +378,18 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
             arr.extend_from_slice(&p.to_le_bytes());
         }
         arr.extend_from_slice(&0u64.to_le_bytes());
-        let _ = crate::mem::user_write_in(cr3, VirtAddr::new(argvp), &arr);
+        let _ = crate::frame::mem::user_write_in(cr3, VirtAddr::new(argvp), &arr);
     }
     sp = argvp - 8;
     if sp % 16 == 0 {
         sp -= 8;
     }
-    let _ = crate::mem::user_write_in(cr3, VirtAddr::new(sp), &(argv.len() as u64).to_le_bytes());
-    let layout = Layout::from_size_align(KSTACK_SIZE, 16).unwrap();
-    let ptr = unsafe { raw_alloc(layout) };
-    let kslice = unsafe { core::slice::from_raw_parts_mut(ptr, KSTACK_SIZE) };
-    let kbox = unsafe { Box::from_raw(kslice as *mut [u8]) };
-    let fpu_layout = Layout::from_size_align(512, 16).unwrap();
-    let fptr = unsafe { raw_alloc(fpu_layout) };
-    unsafe { core::ptr::copy_nonoverlapping(stubs::scratch_ptr(), fptr, 512) };
-    let fpu = unsafe {
-        Box::from_raw(core::slice::from_raw_parts_mut(fptr, 512) as *mut [u8])
-    };
-    let kstack_top = ptr as u64 + KSTACK_SIZE as u64;
+    let _ = crate::frame::mem::user_write_in(cr3, VirtAddr::new(sp), &(argv.len() as u64).to_le_bytes());
+    let kbox = ftask::aligned_box(KSTACK_SIZE, 16);
+    let mut fpu = ftask::aligned_box(FPU_AREA, 16);
+    let snap = frame::fpu_snapshot();
+    fpu.copy_from_slice(&snap);
+    let kstack_top = kbox.as_ptr() as u64 + KSTACK_SIZE as u64;
     let saved_rsp = kstack_top - IMAGE_SIZE;
     let mut vals: [u64; 20] = [0; 20];
     vals[9] = argv.len() as u64;
@@ -425,10 +400,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
     vals[17] = 0x202;
     vals[18] = sp;
     vals[19] = frame::user_ss() as u64;
-    let base = saved_rsp as *mut u64;
-    for (i, v) in vals.iter().enumerate() {
-        unsafe { base.add(i).write(*v) };
-    }
+    frame::ctx_load(saved_rsp, &vals);
     Task {
         id: 0,
         state: State::Ready,
@@ -500,7 +472,7 @@ pub fn pipe_create() -> u64 {
 }
 
 pub fn boot() -> ! {
-    unsafe { stubs::init_fp() };
+    frame::fpu_init();
     frame::set_user_fault_hook(fault_dispatch);
     let blob = load_blob(b"init").expect("init program missing");
     log!("starting init");
@@ -749,7 +721,7 @@ pub fn key_wake() {
         (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
     };
     let res = match frame::keyboard::take(cap as usize) {
-        Some(data) => crate::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
+        Some(data) => crate::frame::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
             .map(|n| n as u64)
             .unwrap_or(u64::MAX),
         None => u64::MAX,
@@ -774,7 +746,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
     match entry.kind {
         FdKind::Keyboard if entry.rights & FD_READ != 0 => {
             match frame::keyboard::take(cap as usize) {
-                Some(data) => crate::mem::user_write(VirtAddr::new(ptr), &data)
+                Some(data) => crate::frame::mem::user_write(VirtAddr::new(ptr), &data)
                     .map(|n| n as u64)
                     .unwrap_or(err(EFAULT)),
                 None => block_for_key(ptr, cap),
@@ -787,7 +759,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
             if n == u64::MAX {
                 return err(EIO);
             }
-            let res = crate::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize])
+            let res = crate::frame::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize])
                 .map(|k| k as u64)
                 .unwrap_or(u64::MAX);
             if res != u64::MAX {
@@ -819,7 +791,7 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
     };
     match entry.kind {
         FdKind::Console if entry.rights & FD_WRITE != 0 => {
-            match crate::mem::user_read(VirtAddr::new(ptr), len as usize) {
+            match crate::frame::mem::user_read(VirtAddr::new(ptr), len as usize) {
                 Some(data) => {
                     frame::serial::write_bytes(&data);
                     data.len() as u64
@@ -829,7 +801,7 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
         }
         FdKind::Pipe(h) if entry.rights & FD_WRITE != 0 => pipe_write(h, ptr, len),
         FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
-            let data = match crate::mem::user_read(VirtAddr::new(ptr), len as usize) {
+            let data = match crate::frame::mem::user_read(VirtAddr::new(ptr), len as usize) {
                 Some(d) => d,
                 None => return err(EFAULT),
             };
@@ -903,7 +875,7 @@ fn wake_pipe_readers_locked(s: &mut Scheduler, h: u64) {
         let n = p.buf.len().min(cap as usize);
         p.buf.drain(..n).collect::<Vec<u8>>()
     };
-    let res = crate::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
+    let res = crate::frame::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
         .map(|n| n as u64)
         .unwrap_or(u64::MAX);
     set_rax(rsp, res);
@@ -932,21 +904,19 @@ pub fn sys_brk(new: u64) -> u64 {
         let n = (new_end - old_end) / 4096;
         for i in 0..n {
             let page = Page::containing_address(VirtAddr::new(old_end + i * 4096));
-            let frame = match crate::mem::alloc_frame() {
+            let frame = match crate::frame::mem::alloc_frame() {
                 Some(f) => f,
                 None => return old,
             };
-            crate::mem::map_user_page(s.tasks[id as usize].cr3, page, frame);
-            unsafe {
-                core::ptr::write_bytes(page.start_address().as_mut_ptr::<u8>(), 0, 4096)
-            };
+            crate::frame::mem::map_user_page(s.tasks[id as usize].cr3, page, frame);
+            frame::mem::zero_frame(frame);
         }
     } else if new_end < old_end {
         let n = (old_end - new_end) / 4096;
         for i in 0..n {
             let page = Page::containing_address(VirtAddr::new(new_end + i * 4096));
-            if let Some(frame) = crate::mem::unmap_user_page(s.tasks[id as usize].cr3, page) {
-                crate::mem::release_frame(frame);
+            if let Some(frame) = crate::frame::mem::unmap_user_page(s.tasks[id as usize].cr3, page) {
+                crate::frame::mem::release_frame(frame);
             }
         }
     }
@@ -1070,7 +1040,7 @@ pub fn pread_fd(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
             if n == u64::MAX {
                 return err(EIO);
             }
-            match crate::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize]) {
+            match crate::frame::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize]) {
                 Some(k) => k as u64,
                 None => err(EFAULT),
             }
@@ -1094,7 +1064,7 @@ pub fn pwrite_fd(fd: u64, ptr: u64, len: u64, offset: u64) -> u64 {
     };
     match entry.kind {
         FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
-            let data = match crate::mem::user_read(VirtAddr::new(ptr), len as usize) {
+            let data = match crate::frame::mem::user_read(VirtAddr::new(ptr), len as usize) {
                 Some(d) => d,
                 None => return err(EFAULT),
             };
@@ -1314,14 +1284,19 @@ pub fn cv_wait(hcv: u64, hsem: u64) -> u64 {
     if !cv_valid(hcv) || !sem_valid(hsem) {
         return err(EINVAL);
     }
-    {
-        // release the mutex: plain increment, no wake scan - sem waiters
-        // and cv waiters are separate wait queues
-        let mut sems = SEMS.lock();
-        sems[hsem as usize - 1].count += 1;
-    }
     let mut s = SCHED.lock();
     let id = s.current.expect("cv_wait outside task");
+    match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedSem(hsem)) {
+        Some(idx) => {
+            set_rax(s.tasks[idx].saved_rsp, 0);
+            s.tasks[idx].state = State::Ready;
+            s.ready.push_back(idx as u64);
+        }
+        None => {
+            let mut sems = SEMS.lock();
+            sems[hsem as usize - 1].count += 1;
+        }
+    }
     s.tasks[id as usize].state = State::BlockedCv(hcv);
     drop(s);
     loop {
@@ -1371,7 +1346,7 @@ pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
             let n = p.buf.len().min(cap as usize);
             let data: Vec<u8> = p.buf.drain(..n).collect();
             drop(ps);
-            let res = crate::mem::user_write(VirtAddr::new(ptr), &data)
+            let res = crate::frame::mem::user_write(VirtAddr::new(ptr), &data)
                 .map(|k| k as u64)
                 .unwrap_or(u64::MAX);
             if res != u64::MAX {
@@ -1407,7 +1382,7 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
         if n == 0 {
             0
         } else {
-            match crate::mem::user_read(VirtAddr::new(ptr), n as usize) {
+            match crate::frame::mem::user_read(VirtAddr::new(ptr), n as usize) {
                 Some(data) => {
                     let l = data.len() as u64;
                     p.buf.extend(data);
@@ -1457,7 +1432,7 @@ fn complete_writer(h: u64) {
         if m == 0 {
             0
         } else {
-            match crate::mem::user_read_in(cr3, VirtAddr::new(ptr), m as usize) {
+            match crate::frame::mem::user_read_in(cr3, VirtAddr::new(ptr), m as usize) {
                 Some(data) => {
                     let l = data.len() as u64;
                     p.buf.extend(data);
@@ -1502,7 +1477,7 @@ fn deliver_reader(h: u64) {
         let n = p.buf.len().min(cap as usize);
         p.buf.drain(..n).collect::<Vec<u8>>()
     };
-    let res = crate::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
+    let res = crate::frame::mem::user_write_in(cr3, VirtAddr::new(ptr), &data)
         .map(|n| n as u64)
         .unwrap_or(u64::MAX);
     set_rax(rsp, res);
@@ -1573,7 +1548,7 @@ pub fn exit_current(code: u64) -> ! {
         }
     }
     x86_64::instructions::interrupts::disable();
-    crate::mem::destroy_space(dead_cr3);
+    crate::frame::mem::destroy_space(dead_cr3);
     x86_64::instructions::interrupts::enable();
     loop {
         schedule_switch();
@@ -1586,9 +1561,6 @@ pub const SIGUSR1: u64 = 10;
 pub const SIGUSR2: u64 = 12;
 pub const SIGTERM: u64 = 15;
 const NSIG: usize = 32;
-const CTX_RDI: u64 = 72;
-const CTX_RIP: u64 = 120;
-const CTX_RSP: u64 = 144;
 
 pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64) -> u64 {
     if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL {
@@ -1630,25 +1602,20 @@ pub fn sig_send(pid: u64, sig: u64) -> u64 {
 /// the uctx snapshot plus a trampoline return slot go onto the user stack,
 /// the saved int 0x80 context is rewritten so iretq lands in the handler
 fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64) -> bool {
-    unsafe {
-        let mut snap = [0u64; 20];
-        for (i, v) in snap.iter_mut().enumerate() {
-            *v = ((rsp + i as u64 * 8) as *const u64).read();
-        }
-        let base = ((snap[18].wrapping_sub(184)) & !15u64) + 8;
-        let mut blob = [0u8; 176];
-        blob[0..8].copy_from_slice(&tramp.to_le_bytes());
-        blob[8..16].copy_from_slice(&(base + 16).to_le_bytes());
-        for (i, v) in snap.iter().enumerate() {
-            blob[16 + i * 8..24 + i * 8].copy_from_slice(&v.to_le_bytes());
-        }
-        if crate::mem::user_write(VirtAddr::new(base), &blob).is_none() {
-            exit_current(139);
-        }
-        ((rsp + CTX_RDI) as *mut u64).write(sig);
-        ((rsp + CTX_RIP) as *mut u64).write(handler);
-        ((rsp + CTX_RSP) as *mut u64).write(base);
+    let snap = frame::ctx_snapshot(rsp);
+    let base = ((snap[18].wrapping_sub(184)) & !15u64) + 8;
+    let mut blob = [0u8; 176];
+    blob[0..8].copy_from_slice(&tramp.to_le_bytes());
+    blob[8..16].copy_from_slice(&(base + 16).to_le_bytes());
+    for (i, v) in snap.iter().enumerate() {
+        blob[16 + i * 8..24 + i * 8].copy_from_slice(&v.to_le_bytes());
     }
+    if crate::frame::mem::user_write(VirtAddr::new(base), &blob).is_none() {
+        exit_current(139);
+    }
+    frame::ctx_set(rsp, frame::CTX_RDI, sig);
+    frame::ctx_set(rsp, frame::CTX_RIP, handler);
+    frame::ctx_set(rsp, frame::CTX_RSP, base);
     true
 }
 
@@ -1678,7 +1645,7 @@ pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
 }
 
 pub fn sig_return(uctx: u64) -> u64 {
-    let data = match crate::mem::user_read(VirtAddr::new(uctx), 160) {
+    let data = match crate::frame::mem::user_read(VirtAddr::new(uctx), 160) {
         Some(d) => d,
         None => return err(EFAULT),
     };
@@ -1688,16 +1655,17 @@ pub fn sig_return(uctx: u64) -> u64 {
         None => return err(ESRCH),
     };
     let rsp = s.tasks[id as usize].saved_rsp;
-    for i in 0..20u64 {
+    let mut vals = [0u64; frame::CTX_LEN];
+    for i in 0..20 {
         let mut v = [0u8; 8];
         v.copy_from_slice(&data[(i * 8) as usize..(i * 8 + 8) as usize]);
-        unsafe { ((rsp + i * 8) as *mut u64).write(u64::from_le_bytes(v)) };
+        vals[i] = u64::from_le_bytes(v);
     }
+    frame::ctx_load(rsp, &vals);
     u64::from_le_bytes(data[112..120].try_into().unwrap_or([0; 8]))
 }
 
-#[no_mangle]
-extern "sysv64" fn timer_dispatch(saved_rsp: u64) {    frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+pub extern "sysv64" fn timer_tick(saved_rsp: u64) {    frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     frame::legacy::eoi_timer();
     wake_sleepers(frame::legacy::uptime_ms());
     record_saved(saved_rsp);
@@ -1706,8 +1674,7 @@ extern "sysv64" fn timer_dispatch(saved_rsp: u64) {    frame::legacy::TICKS.fetc
     }
 }
 
-#[no_mangle]
-extern "sysv64" fn keyboard_dispatch(saved_rsp: u64) {
+pub extern "sysv64" fn keyboard_irq(saved_rsp: u64) {
     let ev = frame::keyboard::irq();
     frame::legacy::eoi_keyboard();
     match ev {

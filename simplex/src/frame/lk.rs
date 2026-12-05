@@ -68,8 +68,9 @@ impl<T> Lk<T> {
         Some(Lg { l: self, if_was })
     }
 
-    pub(crate) unsafe fn raw(&self) -> &T {
-        unsafe { &*self.c.get() }
+    pub fn peek<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let t = unsafe { &*self.c.get() };
+        f(t)
     }
 
     fn dump(&self, spins: u64) {

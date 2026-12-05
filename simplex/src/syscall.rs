@@ -4,7 +4,7 @@ use core::fmt::Write;
 use x86_64::VirtAddr;
 
 use crate::frame;
-use crate::mem;
+use crate::frame::mem;
 use crate::proc;
 
 const FABI: u64 = 4096;
@@ -71,7 +71,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.15.1";
+pub const VERSION: &str = "0.16.0";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 31;
 
@@ -90,8 +90,7 @@ impl Drop for NoPreempt {
     }
 }
 
-#[no_mangle]
-extern "sysv64" fn syscall_dispatch(
+pub extern "sysv64" fn syscall_dispatch(
     num: u64,
     a1: u64,
     a2: u64,
@@ -166,7 +165,7 @@ extern "sysv64" fn syscall_dispatch(
         F_TASKSTAT => proc::taskstat(),
         F_SPAWNADV => sys_spawnadv(a1, a2, a3, a4),
         F_FRAMESTAT => {
-            let (total, free) = crate::mem::frame_stats();
+            let (total, free) = mem::frame_stats();
             (total << 32) | (free & 0xFFFF_FFFF)
         }
         F_SIGACTION => proc::sig_set_handler(a1, a2, a3),

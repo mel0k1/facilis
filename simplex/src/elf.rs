@@ -1,8 +1,7 @@
 use x86_64::structures::paging::Page;
 use x86_64::VirtAddr;
 
-use crate::frame::tables::phys_to_virt;
-use crate::mem::{alloc_frame, AddressSpace};
+use crate::frame::mem::{alloc_frame, AddressSpace, write_frame, zero_frame};
 
 const USER_BASE: u64 = 0x400000;
 const USER_TOP: u64 = 0x2000_0000_0000;
@@ -90,16 +89,12 @@ fn map_segment(
         let page = Page::containing_address(VirtAddr::new(page_v));
         let frame = alloc_frame().ok_or(())?;
         space.map_page(page, frame, exec);
-        let vptr = phys_to_virt(frame.start_address()).as_u64() as *mut u8;
-        unsafe { core::ptr::write_bytes(vptr, 0, 4096) };
+        zero_frame(frame);
         let lo = page_v.max(vaddr);
         let hi = (page_v + 4096).min(vaddr + filesz);
         if lo < hi {
             let src = &blob[(foff + (lo - vaddr)) as usize..(foff + (hi - vaddr)) as usize];
-            let dst = unsafe {
-                core::slice::from_raw_parts_mut(vptr.add((lo - page_v) as usize), src.len())
-            };
-            dst.copy_from_slice(src);
+            write_frame(frame, (lo - page_v) as usize, src);
         }
         page_v += 4096;
     }

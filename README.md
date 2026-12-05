@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust, x86_64, BIOS. Ядро simplex - framekernel: unsafe-код собран в модуле `frame` (TCB), всё остальное - safe Rust под проверкой компилятора. По мотивам [Asterinas](https://asterinas.github.io/book/).
+ОС на Rust, x86_64, BIOS. Ядро simplex - framekernel: unsafe-код собран в модуле `frame` (TCB: lk, mem, task, stubs, tables, ata, fbcon, keyboard, serial, rtc, legacy), сервисы (fs, proc, elf, syscall) собраны с `#[forbid(unsafe_code)]`. По мотивам [Asterinas](https://asterinas.github.io/book/).
 
 48 syscall: 26 Linux-номеров и 22 своих с базой 4096. Образ 8 МБ, FAT на 8192 кластерах, write-back кэш, вытесняющий планировщик с тиком 10 мс.
 
@@ -10,7 +10,7 @@
 │  init · fetch · hello · clock · shell ·      │
 │  gen · sum · fdump · probe · ls · cat ·      │
 │  mkfile · counter · race · zap · cv ·        │
-│  pw · lnk · mux · slots · noop ·             │
+│  pw · lnk · mux · slots · noop · iov · fuzz  │
 │  crash · crashgp · adv · heap · smash · err  │
 │  C-программы на cward: cworld · cstdio · csig│
 ├──────────────────────────────────────────────┤
@@ -56,8 +56,10 @@
 | frame/tables | offset-map физической памяти от загрузчика, правка таблиц страниц |
 | frame/stubs | входы прерываний и syscall, сохранение контекста, FXSAVE, кадр idle |
 | frame/legacy | PIC (IRQ14 размаскирован), PIT, EOI, тики |
-| lk | TAS-локи для всего, что берут и IRQ: cli на удержании, восстановление IF на выходе; per-lock tracking, дамп слотов в serial при stuck |
-| mem, fs, proc, elf, syscall | safe-слой: кадры, куча, адресные пространства, планировщик, ELF64, FAT, пайпы, fd, syscall |
+| frame/lk | TAS-локи для всего, что берут и IRQ: cli на удержании, восстановление IF на выходе; per-lock tracking, дамп слотов в serial при stuck |
+| frame/mem | кадры (bump + bitmap), куча, адресные пространства, user_read/user_write, switch_cr3, zero_frame/write_frame |
+| frame/task | кадры задач (read/write/snapshot), activate, idle, fpu-снимки, aligned_box |
+| fs, proc, elf, syscall | safe-слой с forbid(unsafe_code): планировщик, ELF64, FAT, пайпы, fd, syscall |
 
 ## ABI
 
@@ -247,9 +249,10 @@ qemu-system-x86_64 -drive format=raw,file=build/facilis.img -display none -seria
 
 ```
 simplex/        ядро (crate simplex, target x86_64-simplex)
-  src/frame/    unsafe TCB: serial, keyboard, rtc, ata, tables, stubs, legacy
-  src/lk.rs     TAS-локи с cli, per-lock tracking
-  src/          safe-слой ядра (fs - файловая система)
+  src/frame/    unsafe TCB: lk, mem, task, serial, keyboard, rtc, ata,
+                tables, stubs, legacy, fbcon; экспортируемые символы
+                syscall_dispatch/timer_dispatch/keyboard_dispatch - шимы
+  src/          safe-слой ядра (fs, proc, elf, syscall) под forbid(unsafe_code)
 user/           юзерленд (target x86_64-facilis)
   api/          simplex-api: обвязка syscall, парсер list(), args(), bump-аллокатор
   cward/        c-ward: Rust-обвязка C-ABI + stdio.c (printf/fgets с буферизацией)

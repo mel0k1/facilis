@@ -3,10 +3,38 @@ pub mod fbcon;
 pub mod fbfont;
 pub mod keyboard;
 pub mod legacy;
+pub mod lk;
+pub mod mem;
 pub mod rtc;
 pub mod serial;
 pub mod stubs;
 pub mod tables;
+pub mod task;
+pub use task::{fpu_init, fpu_load, fpu_save, fpu_snapshot};
+#[unsafe(no_mangle)]
+extern "sysv64" fn syscall_dispatch(
+    num: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    saved_rsp: u64,
+) -> u64 {
+    crate::syscall::syscall_dispatch(num, a1, a2, a3, a4, a5, a6, saved_rsp)
+}
+
+#[unsafe(no_mangle)]
+extern "sysv64" fn timer_dispatch(saved_rsp: u64) {
+    crate::proc::timer_tick(saved_rsp)
+}
+
+#[unsafe(no_mangle)]
+extern "sysv64" fn keyboard_dispatch(saved_rsp: u64) {
+    crate::proc::keyboard_irq(saved_rsp)
+}
+
 
 use crate::log;
 use core::sync::atomic::{AtomicU16, Ordering};
@@ -188,6 +216,42 @@ unsafe fn ctx_write(rsp: u64, idx: u64, val: u64) {
     unsafe { ((rsp + idx * 8) as *mut u64).write(val) }
 }
 
+pub const CTX_RAX: u64 = 14;
+pub const CTX_RDI: u64 = 9;
+pub const CTX_RIP: u64 = 15;
+pub const CTX_RSP: u64 = 18;
+pub const CTX_LEN: usize = 20;
+
+pub fn ctx_get(rsp: u64, idx: u64) -> u64 {
+    unsafe { ctx_read(rsp, idx) }
+}
+
+pub fn ctx_set(rsp: u64, idx: u64, val: u64) {
+    unsafe { ctx_write(rsp, idx, val) }
+}
+
+pub fn ctx_snapshot(rsp: u64) -> [u64; CTX_LEN] {
+    let mut snap = [0u64; CTX_LEN];
+    for (i, v) in snap.iter_mut().enumerate() {
+        *v = unsafe { ctx_read(rsp, i as u64) };
+    }
+    snap
+}
+
+pub fn ctx_load(rsp: u64, vals: &[u64; CTX_LEN]) {
+    for (i, v) in vals.iter().enumerate() {
+        unsafe { ctx_write(rsp, i as u64, *v) };
+    }
+}
+
+pub fn flush_global_tlb() {
+    let cr4 = Cr4::read();
+    unsafe {
+        Cr4::write(cr4 - Cr4Flags::PAGE_GLOBAL);
+        Cr4::write(cr4);
+    }
+}
+
 unsafe fn shift_err_frame(rsp: u64) {
     for i in 0..5u64 {
         let v = ctx_read(rsp, 16 + i);
@@ -195,7 +259,7 @@ unsafe fn shift_err_frame(rsp: u64) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
     let err = unsafe { ctx_read(saved_rsp, 15) };
     unsafe { shift_err_frame(saved_rsp) };
@@ -231,7 +295,7 @@ pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
     halt("page fault");
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "sysv64" fn gp_dispatch(saved_rsp: u64) {
     unsafe { shift_err_frame(saved_rsp) };
     let cs = unsafe { ctx_read(saved_rsp, 16) } as u16;
@@ -247,7 +311,7 @@ pub extern "sysv64" fn gp_dispatch(saved_rsp: u64) {
     halt("general protection fault");
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "sysv64" fn ud_dispatch(saved_rsp: u64) {
     let cs = unsafe { ctx_read(saved_rsp, 16) } as u16;
     let rip = unsafe { ctx_read(saved_rsp, 15) };

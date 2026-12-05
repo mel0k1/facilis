@@ -9,7 +9,7 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
-use crate::frame::tables;
+use super::tables;
 
 #[global_allocator]
 static HEAP: LockedHeap = LockedHeap::empty();
@@ -147,7 +147,7 @@ impl Frames {
         let bit = idx % 64;
         let mask = 1u64 << bit;
         if self.bitmap[w] & mask == 0 {
-            crate::frame::halt("double frame free");
+            super::halt("double frame free");
         }
         self.bitmap[w] &= !mask;
         if w < self.hint {
@@ -189,7 +189,7 @@ impl Frames {
             let idx = (addr / 4096) as usize;
             if bitmap[idx / 64] & (1u64 << (idx % 64)) != 0 {
                 crate::log!("bump frame {:#x} idx {} n {}", addr, idx, n);
-                crate::frame::halt("bump frame outside usable regions");
+                super::halt("bump frame outside usable regions");
             }
             bitmap[idx / 64] |= 1u64 << (idx % 64);
             free -= 1;
@@ -270,7 +270,7 @@ impl AddressSpace {
         drop(root);
         let base_t = tables::ptable(base.start_address());
         for i in 0..512 {
-            let bi = crate::frame::boot_info_p4_index();
+            let bi = super::boot_info_p4_index();
             if i == KERNEL_P4_INDEX
                 || i == tables::offset_index()
                 || i as u64 == bi
@@ -387,7 +387,7 @@ pub fn destroy_space(p4: PhysFrame<Size4KiB>) {
     }
     let shared = |i: usize| {
         i == tables::offset_index()
-            || i as u64 == crate::frame::boot_info_p4_index()
+            || i as u64 == super::boot_info_p4_index()
             || i as u64 == crate::FB_P4_INDEX.load(core::sync::atomic::Ordering::Relaxed)
             || i >= 256
     };
@@ -522,4 +522,18 @@ pub fn user_write_in(
 pub fn tables_dump(virt: VirtAddr) {
     let (p4, _) = Cr3::read();
     tables::walk_dump(p4, virt);
+}
+
+pub fn switch_cr3(f: PhysFrame<Size4KiB>) {
+    unsafe { Cr3::write(f, Cr3Flags::empty()) };
+}
+
+pub fn zero_frame(f: PhysFrame<Size4KiB>) {
+    let p = tables::phys_to_virt(f.start_address()).as_u64() as *mut u8;
+    unsafe { core::ptr::write_bytes(p, 0, 4096) };
+}
+
+pub fn write_frame(f: PhysFrame<Size4KiB>, off: usize, bytes: &[u8]) {
+    let p = tables::phys_to_virt(f.start_address()).as_u64() as *mut u8;
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(off), bytes.len()) };
 }

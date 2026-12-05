@@ -1,5 +1,12 @@
+use bootloader_api::info::FrameBuffer;
 use core::fmt;
 use spin::Mutex;
+
+pub fn probe_dims(fb: &FrameBuffer) -> (usize, usize, usize) {
+    let fbp = fb as *const _ as *const u64;
+    let fields = unsafe { core::slice::from_raw_parts(fbp.add(1), 6) };
+    (fields[1] as usize, fields[2] as usize, fields[4] as usize)
+}
 
 struct Fb {
     ptr: *mut u8,
