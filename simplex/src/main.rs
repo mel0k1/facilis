@@ -46,8 +46,6 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     frame::tables::set_offset(offset);
     mem::frames_init(&boot_info.memory_regions);
     log!("frames ready");
-    mem::frames_init(&boot_info.memory_regions);
-    log!("frames ready");
     frame::init_protection();
     log!("protection ready");
     match &boot_info.framebuffer {

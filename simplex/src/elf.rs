@@ -5,6 +5,7 @@ use crate::frame::tables::phys_to_virt;
 use crate::mem::{alloc_frame, AddressSpace};
 
 const USER_BASE: u64 = 0x400000;
+const USER_TOP: u64 = 0x2000_0000_0000;
 
 fn u16le(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -38,6 +39,12 @@ pub fn load(blob: &[u8], space: &AddressSpace) -> Result<u64, ()> {
     let phoff = u64le(blob, 32) as usize;
     let phentsize = u16le(blob, 54) as usize;
     let phnum = u16le(blob, 56) as usize;
+    let phend = phoff
+        .checked_add(phnum.checked_mul(phentsize).ok_or(())?)
+        .ok_or(())?;
+    if phend > blob.len() {
+        return Err(());
+    }
     let base = if etype == 3 { USER_BASE } else { 0 };
     for i in 0..phnum {
         let off = phoff + i * phentsize;
@@ -49,9 +56,13 @@ pub fn load(blob: &[u8], space: &AddressSpace) -> Result<u64, ()> {
         }
         let pflags = u32le(blob, off + 4);
         let foff = u64le(blob, off + 8);
-        let vaddr = u64le(blob, off + 16) + base;
+        let vaddr = u64le(blob, off + 16).checked_add(base).ok_or(())?;
         let filesz = u64le(blob, off + 32);
         let memsz = u64le(blob, off + 40);
+        let end = vaddr.checked_add(memsz).ok_or(())?;
+        if vaddr < USER_BASE || end > USER_TOP {
+            return Err(());
+        }
         map_segment(blob, foff, vaddr, filesz, memsz, pflags & 1 != 0, space)?;
     }
     Ok(entry + base)
@@ -69,7 +80,8 @@ fn map_segment(
     if memsz == 0 {
         return Ok(());
     }
-    if foff + filesz > blob.len() as u64 {
+    let fend = foff.checked_add(filesz).ok_or(())?;
+    if fend > blob.len() as u64 {
         return Err(());
     }
     let mut page_v = vaddr & !0xFFF;

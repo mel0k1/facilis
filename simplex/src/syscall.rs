@@ -71,7 +71,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.15.0";
+pub const VERSION: &str = "0.15.1";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 31;
 
@@ -384,62 +384,66 @@ fn sys_writev(fd: u64, iov: u64, iovcnt: u64) -> u64 {
     if iovcnt == 0 || iovcnt > 1024 {
         return proc::err(proc::EINVAL);
     }
-    let mut buf: Vec<u8> = Vec::new();
+    let mut total = 0u64;
     for i in 0..iovcnt {
         let (base, len) = match read_iovec(iov, i) {
             Some(v) => v,
-            None => return proc::err(proc::EFAULT),
+            None => {
+                if total == 0 {
+                    return proc::err(proc::EFAULT);
+                }
+                return total;
+            }
         };
-        if len > 0 {
-            let chunk = match mem::user_read(VirtAddr::new(base), len as usize) {
-                Some(c) => c,
-                None => return proc::err(proc::EFAULT),
-            };
-            buf.extend_from_slice(&chunk);
+        if len == 0 {
+            continue;
+        }
+        let r = proc::write_fd(fd, base, len);
+        if (r as i64) < 0 {
+            if total == 0 {
+                return r;
+            }
+            return total;
+        }
+        total += r;
+        if r < len {
+            break;
         }
     }
-    if buf.len() as u64 > MAX_IO {
-        return proc::err(proc::EINVAL);
-    }
-    sys_write(fd, buf.as_ptr() as u64, buf.len() as u64)
+    total
 }
 
 fn sys_readv(fd: u64, iov: u64, iovcnt: u64) -> u64 {
     if iovcnt == 0 || iovcnt > 1024 {
         return proc::err(proc::EINVAL);
     }
-    let mut cap = 0u64;
-    for i in 0..iovcnt {
-        match read_iovec(iov, i) {
-            Some((_, len)) => cap += len,
-            None => return proc::err(proc::EFAULT),
-        }
-    }
-    if cap > MAX_IO {
-        return proc::err(proc::EINVAL);
-    }
-    let mut tmp = alloc::vec![0u8; cap as usize];
-    let n = sys_read(fd, tmp.as_mut_ptr() as u64, cap);
-    if (n as i64) < 0 {
-        return n;
-    }
-    let mut done = 0u64;
+    let mut total = 0u64;
     for i in 0..iovcnt {
         let (base, len) = match read_iovec(iov, i) {
             Some(v) => v,
-            None => return proc::err(proc::EFAULT),
+            None => {
+                if total == 0 {
+                    return proc::err(proc::EFAULT);
+                }
+                return total;
+            }
         };
-        let take = len.min(n - done);
-        if take == 0 {
+        if len == 0 {
+            continue;
+        }
+        let r = proc::read_fd(fd, base, len);
+        if (r as i64) < 0 {
+            if total == 0 {
+                return r;
+            }
+            return total;
+        }
+        total += r;
+        if r < len {
             break;
         }
-        let chunk = tmp[done as usize..(done + take) as usize].to_vec();
-        match mem::user_write(VirtAddr::new(base), &chunk) {
-            Some(_) => done += take,
-            None => return proc::err(proc::EFAULT),
-        }
     }
-    done
+    total
 }
 
 /// CLOCK_REALTIME(0) / CLOCK_MONOTONIC(1): both are uptime for now

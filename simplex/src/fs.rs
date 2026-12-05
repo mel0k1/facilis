@@ -1135,8 +1135,8 @@ pub fn write_at(node: usize, offset: u64, data: &[u8]) -> u64 {
     if kind != KIND_FILE && !zombie {
         return u64::MAX;
     }
-    let end = (offset + data.len() as u64).max(size);
-    let need = ((end + 511) / 512) as usize;
+    let end = offset.saturating_add(data.len() as u64).max(size);
+    let need = end.div_ceil(512) as usize;
     let mut clusters = match chain_clusters(start) {
         Some(c) => c,
         None => return u64::MAX,

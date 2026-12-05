@@ -1244,8 +1244,13 @@ pub fn taskstat() -> u64 {
     (live << 32) | (s.next_id & 0xFFFF_FFFF)
 }
 
-pub fn sem_create(init: u64) -> u64 {    let mut sems = SEMS.lock();
-    sems.push(Sem { count: init as i64 });
+pub fn sem_create(init: u64) -> u64 {    let v = if init > i64::MAX as u64 {
+        i64::MAX as u64
+    } else {
+        init
+    };
+    let mut sems = SEMS.lock();
+    sems.push(Sem { count: v as i64 });
     sems.len() as u64
 }
 
