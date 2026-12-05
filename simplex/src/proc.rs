@@ -536,7 +536,10 @@ pub fn wait(target: u64, current: u64) -> Result<u64, ()> {
 }
 
 pub fn can_preempt() -> bool {
-    let s = SCHED.lock();
+    let s = match SCHED.try_lock() {
+        Some(g) => g,
+        None => return false,
+    };
     match s.current {
         Some(i) => !s.tasks[i as usize].no_preempt,
         None => true,
@@ -1365,10 +1368,6 @@ pub fn exit_current(code: u64) -> ! {
                 s.ready.push_back(i as u64);
                 woken += 1;
             }
-        }
-        if woken > 0 && !s.tasks[cur as usize].reaped {
-            s.tasks[cur as usize].reaped = true;
-            s.free_slots.push(cur as usize);
         }
         (file_nodes, s.tasks[cur as usize].cr3)
     };

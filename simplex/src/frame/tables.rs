@@ -103,6 +103,48 @@ pub fn translate_at(p4: PhysFrame<Size4KiB>, virt: VirtAddr) -> Option<(PhysAddr
     Some((e1.addr() + (virt.as_u64() & 0xFFF), e1.flags()))
 }
 
+/// makes every page table entry covering [virt, virt+len) writable in the
+/// current address space and flushes the TLB for each page. returns false if
+/// the mapping is not present.
+pub fn make_writable(virt: VirtAddr, len: usize) -> bool {
+    let w = PageTableFlags::WRITABLE;
+    let start = virt.as_u64() & !0xFFF;
+    let end = virt.as_u64() + len as u64;
+    let mut page = start;
+    let mut ok = false;
+    while page < end {
+        let va = VirtAddr::new(page);
+        let p4t = ptable(Cr3::read().0.start_address());
+        let e4 = &mut p4t[va.p4_index()];
+        if !e4.flags().contains(PageTableFlags::PRESENT) {
+            return ok;
+        }
+        e4.set_flags(e4.flags() | w);
+        let p3t = ptable(e4.addr());
+        let e3 = &mut p3t[va.p3_index()];
+        if !e3.flags().contains(PageTableFlags::PRESENT) {
+            return ok;
+        }
+        e3.set_flags(e3.flags() | w);
+        let p2t = ptable(e3.addr());
+        let e2 = &mut p2t[va.p2_index()];
+        if !e2.flags().contains(PageTableFlags::PRESENT) {
+            return ok;
+        }
+        e2.set_flags(e2.flags() | w);
+        let p1t = ptable(e2.addr());
+        let e1 = &mut p1t[va.p1_index()];
+        if !e1.flags().contains(PageTableFlags::PRESENT) {
+            return ok;
+        }
+        e1.set_flags(e1.flags() | w);
+        x86_64::instructions::tlb::flush(va);
+        ok = true;
+        page += 0x1000;
+    }
+    ok
+}
+
 pub fn translate(virt: VirtAddr) -> Option<(PhysAddr, PageTableFlags)> {
     let (p4, _) = Cr3::read();
     translate_at(p4, virt)

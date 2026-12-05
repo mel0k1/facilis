@@ -24,6 +24,7 @@ static BOOTLOADER_CONFIG: BootloaderConfig = {
 };
 
 static BOOT_INFO_P4_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
+static FB_P4_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
 
 bootloader_api::entry_point!(kernel_start, config = &BOOTLOADER_CONFIG);
 
@@ -44,8 +45,32 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     frame::tables::set_offset(offset);
     mem::frames_init(&boot_info.memory_regions);
     log!("frames ready");
+    mem::frames_init(&boot_info.memory_regions);
+    log!("frames ready");
     frame::init_protection();
     log!("protection ready");
+    match &boot_info.framebuffer {
+        Optional::Some(fb) => {
+            let buf = fb.buffer();
+            let fbp = fb as *const _ as *const u64;
+            let fields = unsafe { core::slice::from_raw_parts(fbp.add(1), 6) };
+            let width = fields[1] as usize;
+            let height = fields[2] as usize;
+            let bpp = fields[4] as usize;
+            let vaddr = x86_64::VirtAddr::new(buf.as_ptr() as u64);
+            FB_P4_INDEX.store((vaddr.as_u64() >> 39) & 0x1FF, Ordering::Relaxed);
+            if crate::frame::tables::make_writable(vaddr, buf.len()) {
+                frame::fbcon::set_info(
+                    vaddr.as_u64() as usize,
+                    buf.len(),
+                    width,
+                    height,
+                    width * bpp,
+                );
+            }
+        }
+        Optional::None => {}
+    }
     mem::heap_init();
     log!("heap ready");
     frame::legacy::init();

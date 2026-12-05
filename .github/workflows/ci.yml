@@ -71,7 +71,7 @@ jobs:
           grep -q "adv: args+pipe ok" qemu.log
           grep -qE "cache: [1-9][0-9]* hits" qemu.log
           grep -qE "cache: [0-9]+ hits, [0-9]+ misses, [1-9][0-9]* flushes" qemu.log
-          grep -q "welcome to facilis 0.9.1" qemu.log
+          grep -q "welcome to facilis 0.10.0" qemu.log
           grep -q "arch     x86_64" qemu.log
           grep -q "abi      linux 18 + facilis 27" qemu.log
           grep -q "\[shell\] exit 0" qemu.log

@@ -15,6 +15,8 @@ pub fn log_line(args: fmt::Arguments) {
     if let Some(p) = guard.as_mut() {
         let _ = write!(p, "[simplex] {}\n", args);
     }
+    drop(guard);
+    crate::frame::fbcon::log_fmt(args);
 }
 
 pub fn write_bytes(b: &[u8]) {
@@ -24,6 +26,8 @@ pub fn write_bytes(b: &[u8]) {
             p.send(*byte);
         }
     }
+    drop(guard);
+    crate::frame::fbcon::write_bytes(b);
 }
 
 #[macro_export]

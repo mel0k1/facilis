@@ -274,6 +274,7 @@ impl AddressSpace {
             if i == KERNEL_P4_INDEX
                 || i == tables::offset_index()
                 || i as u64 == bi
+                || i as u64 == crate::FB_P4_INDEX.load(core::sync::atomic::Ordering::Relaxed)
                 || i >= 256
             {
                 t[i].set_addr(
@@ -339,6 +340,7 @@ pub fn destroy_space(p4: PhysFrame<Size4KiB>) {
     let shared = |i: usize| {
         i == tables::offset_index()
             || i as u64 == crate::frame::boot_info_p4_index()
+            || i as u64 == crate::FB_P4_INDEX.load(core::sync::atomic::Ordering::Relaxed)
             || i >= 256
     };
     let img = ((crate::kernel_run as usize as u64) >> 21) as usize & 0x1FF;
