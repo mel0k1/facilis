@@ -297,6 +297,36 @@ pub fn lseek(fd: u64, off: u64, whence: u64) -> u64 {
     sys3(SYS_LSEEK, fd, off, whence)
 }
 
+pub const SYS_READV: u64 = 19;
+pub const SYS_WRITEV: u64 = 20;
+const IOV_MAX: usize = 16;
+
+pub fn writev(fd: u64, iovs: &[&[u8]]) -> u64 {
+    if iovs.len() > IOV_MAX {
+        set_errno(EINVAL);
+        return u64::MAX;
+    }
+    let mut arr = [0u64; IOV_MAX * 2];
+    for (i, b) in iovs.iter().enumerate() {
+        arr[i * 2] = b.as_ptr() as u64;
+        arr[i * 2 + 1] = b.len() as u64;
+    }
+    sys6(SYS_WRITEV, fd, arr.as_ptr() as u64, iovs.len() as u64, 0, 0, 0)
+}
+
+pub fn readv(fd: u64, bufs: &mut [&mut [u8]]) -> u64 {
+    if bufs.len() > IOV_MAX {
+        set_errno(EINVAL);
+        return u64::MAX;
+    }
+    let mut arr = [0u64; IOV_MAX * 2];
+    for (i, b) in bufs.iter_mut().enumerate() {
+        arr[i * 2] = b.as_mut_ptr() as u64;
+        arr[i * 2 + 1] = b.len() as u64;
+    }
+    sys6(SYS_READV, fd, arr.as_ptr() as u64, bufs.len() as u64, 0, 0, 0)
+}
+
 pub fn open(path: &[u8], flags: u64) -> u64 {
     match pathz(path) {
         Some(p) => sys6(SYS_OPEN, p.as_ptr() as u64, flags, 0, 0, 0, 0),

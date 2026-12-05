@@ -1,0 +1,11 @@
+[package]
+name = "facilis-fuzz"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "fuzz"
+path = "src/main.rs"
+
+[dependencies]
+simplex-api = { path = "../api" }
