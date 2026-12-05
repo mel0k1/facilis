@@ -7,7 +7,7 @@ IMAGE=$ROOT/build/facilis.img
 (cd user && RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/link.ld" cargo build --release --target "$PWD/x86_64-facilis.json")
 mkdir -p simplex/embed
 rm -f simplex/embed/*
-for prog in init fetch hello clock shell gen sum fdump probe ls cat mkfile counter race zap zapkill cv cvwaiter noop pw lnk mux muxchild slots crash crashgp adv advchild heap smash err; do
+for prog in init fetch hello clock shell gen sum fdump probe ls cat mkfile counter race zap zapkill cv cvwaiter noop pw lnk mux muxchild slots crash crashgp adv advchild heap smash err spin sigok; do
     cp user/target/x86_64-facilis/release/$prog simplex/embed/$prog
 done
 # cworld: first C program, gcc freestanding against the cward staticlib
@@ -22,6 +22,10 @@ gcc $CF -c user/cstdio/cstdio.c -o user/cstdio/cstdio.o
 gcc -nostdlib -static -no-pie -Wl,-T,user/link.ld -Wl,--build-id=none -o simplex/embed/cstdio user/cstdio/cstdio.o $CW
 gcc $CF -c user/csig/csig.c -o user/csig/csig.o
 gcc -nostdlib -static -no-pie -Wl,-T,user/link.ld -Wl,--build-id=none -o simplex/embed/csig user/csig/csig.o $CW
+gcc $CF -c user/csgv/csgv.c -o user/csgv/csgv.o
+gcc -nostdlib -static -no-pie -Wl,-T,user/link.ld -Wl,--build-id=none -o simplex/embed/csgv user/csgv/csgv.o $CW
+gcc $CF -c user/cill/cill.c -o user/cill/cill.o
+gcc -nostdlib -static -no-pie -Wl,-T,user/link.ld -Wl,--build-id=none -o simplex/embed/cill user/cill/cill.o $CW
 
 (cd simplex && RUSTFLAGS="-Z unstable-options" cargo build)
 mkdir -p build

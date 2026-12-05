@@ -15,7 +15,7 @@ use x86_64::instructions::segmentation::{CS, DS, ES, FS, GS, SS, Segment};
 use x86_64::instructions::tables::load_tss;
 use x86_64::registers::control::{Cr2, Cr4, Cr4Flags, Efer, EferFlags};
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable};
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
 
@@ -68,17 +68,17 @@ pub fn boot_info_p4_index() -> u64 {
 
 static USER_FAULT_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-pub fn set_user_fault_hook(f: fn(u64, u64, u64) -> !) {
+pub fn set_user_fault_hook(f: fn(u64, u64, u64, u64) -> bool) {
     USER_FAULT_HOOK.store(f as usize, core::sync::atomic::Ordering::Relaxed);
 }
 
-fn user_fault(kind: u64, cr2: u64, rip: u64) -> ! {
+fn fault_hook(kind: u64, cr2: u64, rip: u64, saved_rsp: u64) -> bool {
     let f = USER_FAULT_HOOK.load(core::sync::atomic::Ordering::Relaxed);
     if f == 0 {
         halt("user fault without hook");
     }
-    let g: fn(u64, u64, u64) -> ! = unsafe { core::mem::transmute(f) };
-    g(kind, cr2, rip)
+    let g: fn(u64, u64, u64, u64) -> bool = unsafe { core::mem::transmute(f) };
+    g(kind, cr2, rip, saved_rsp)
 }
 
 pub fn switch_to_boot_stack(continuation: usize, arg: usize) -> ! {
@@ -104,6 +104,9 @@ unsafe extern "C" {
     fn syscall_stub();
     fn timer_stub();
     fn keyboard_stub();
+    fn pf_stub();
+    fn gp_stub();
+    fn ud_stub();
 }
 
 pub fn init_protection() {
@@ -152,12 +155,13 @@ pub fn init_protection() {
     KSS_SEL.store(kd.0, Ordering::Relaxed);
     let idt = unsafe { &mut *core::ptr::addr_of_mut!(IDT) };
     idt.breakpoint.set_handler_fn(breakpoint_handler);
-    idt.page_fault.set_handler_fn(page_fault_handler);
-    idt.general_protection_fault.set_handler_fn(gpf_handler);
     unsafe {
         idt.double_fault
             .set_handler_fn(double_fault_handler)
             .set_stack_index(0);
+        idt.page_fault.set_handler_addr(stub_addr(pf_stub));
+        idt.general_protection_fault.set_handler_addr(stub_addr(gp_stub));
+        idt.invalid_opcode.set_handler_addr(stub_addr(ud_stub));
         idt[0x20].set_handler_addr(stub_addr(timer_stub));
         idt[0x21].set_handler_addr(stub_addr(keyboard_stub));
         idt[0x2e].set_handler_fn(ata_irq_handler);
@@ -176,49 +180,86 @@ extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
     log!("breakpoint at {:#x}", frame.instruction_pointer.as_u64());
 }
 
-extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, err: PageFaultErrorCode) {
-    let cr2 = Cr2::read().expect("cr2 read");
-    if frame.code_segment.0 == user_cs() {
+unsafe fn ctx_read(rsp: u64, idx: u64) -> u64 {
+    unsafe { ((rsp + idx * 8) as *const u64).read() }
+}
+
+unsafe fn ctx_write(rsp: u64, idx: u64, val: u64) {
+    unsafe { ((rsp + idx * 8) as *mut u64).write(val) }
+}
+
+unsafe fn shift_err_frame(rsp: u64) {
+    for i in 0..5u64 {
+        let v = ctx_read(rsp, 16 + i);
+        ctx_write(rsp, 15 + i, v);
+    }
+}
+
+#[no_mangle]
+pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
+    let err = unsafe { ctx_read(saved_rsp, 15) };
+    unsafe { shift_err_frame(saved_rsp) };
+    let cs = unsafe { ctx_read(saved_rsp, 16) } as u16;
+    let rip = unsafe { ctx_read(saved_rsp, 15) };
+    let cr2 = Cr2::read().map(|a| a.as_u64()).unwrap_or(0);
+    if cs == user_cs() {
         log!(
-            "user page fault at {:#x} cr2 {:#x} {:?}",
-            frame.instruction_pointer.as_u64(),
-            cr2.as_u64(),
+            "user page fault at {:#x} cr2 {:#x} err {}",
+            rip,
+            cr2,
             err
         );
         let guard_lo = crate::proc::USER_STACK_GUARD;
         let guard_hi = crate::proc::USER_STACK_TOP - crate::proc::USER_STACK_PAGES * 4096;
-        if cr2.as_u64() >= guard_lo && cr2.as_u64() < guard_hi {
-            log!("stack guard hit (stack overflow) cr2 {:#x}", cr2.as_u64());
+        if cr2 >= guard_lo && cr2 < guard_hi {
+            log!("stack guard hit (stack overflow) cr2 {:#x}", cr2);
         }
-        user_fault(0, cr2.as_u64(), frame.instruction_pointer.as_u64());
+        if fault_hook(0, cr2, rip, saved_rsp) {
+            return;
+        }
+        halt("fault hook returned");
     }
     let (p4, _) = x86_64::registers::control::Cr3::read();
     log!(
         "page fault at {:#x} cr2 {:#x} cr3 {:#x}",
-        frame.instruction_pointer.as_u64(),
-        cr2.as_u64(),
+        rip,
+        cr2,
         p4.start_address().as_u64()
     );
-    log!("page fault err {:?}", err);
-    tables::walk_dump(p4, cr2);
+    log!("page fault err {}", err);
+    tables::walk_dump(p4, VirtAddr::new(cr2));
     halt("page fault");
 }
 
-extern "x86-interrupt" fn gpf_handler(frame: InterruptStackFrame, err: u64) {
-    if frame.code_segment.0 == user_cs() {
-        log!(
-            "user general protection fault at {:#x} err {}",
-            frame.instruction_pointer.as_u64(),
-            err
-        );
-        user_fault(1, 0, frame.instruction_pointer.as_u64());
+#[no_mangle]
+pub extern "sysv64" fn gp_dispatch(saved_rsp: u64) {
+    unsafe { shift_err_frame(saved_rsp) };
+    let cs = unsafe { ctx_read(saved_rsp, 16) } as u16;
+    let rip = unsafe { ctx_read(saved_rsp, 15) };
+    if cs == user_cs() {
+        log!("user general protection fault at {:#x}", rip);
+        if fault_hook(1, 0, rip, saved_rsp) {
+            return;
+        }
+        halt("fault hook returned");
     }
-    log!(
-        "general protection fault at {:#x} err {}",
-        frame.instruction_pointer.as_u64(),
-        err
-    );
+    log!("general protection fault at {:#x}", rip);
     halt("general protection fault");
+}
+
+#[no_mangle]
+pub extern "sysv64" fn ud_dispatch(saved_rsp: u64) {
+    let cs = unsafe { ctx_read(saved_rsp, 16) } as u16;
+    let rip = unsafe { ctx_read(saved_rsp, 15) };
+    if cs == user_cs() {
+        log!("user undefined instruction at {:#x}", rip);
+        if fault_hook(2, 0, rip, saved_rsp) {
+            return;
+        }
+        halt("fault hook returned");
+    }
+    log!("undefined instruction at {:#x}", rip);
+    halt("undefined instruction");
 }
 
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _err: u64) -> ! {

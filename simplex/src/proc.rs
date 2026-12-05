@@ -102,6 +102,7 @@ static MUTEXES: Mutex<Vec<Kmutex>> = Mutex::new(Vec::new());
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;
+pub const EINTR: i64 = 4;
 pub const EIO: i64 = 5;
 pub const EBADF: i64 = 9;
 pub const ECHILD: i64 = 10;
@@ -500,7 +501,7 @@ pub fn pipe_create() -> u64 {
 
 pub fn boot() -> ! {
     unsafe { stubs::init_fp() };
-    frame::set_user_fault_hook(fault_kill);
+    frame::set_user_fault_hook(fault_dispatch);
     let blob = load_blob(b"init").expect("init program missing");
     log!("starting init");
     push_task(&blob);
@@ -511,10 +512,10 @@ pub fn boot() -> ! {
 
 pub fn fault_kill(kind: u64, cr2: u64, rip: u64) -> ! {
     let pid = current_id();
-    let (code, what) = if kind == 0 {
-        (139u64, "page fault")
-    } else {
-        (135u64, "general protection fault")
+    let (code, what) = match kind {
+        0 => (139u64, "page fault"),
+        2 => (132u64, "undefined instruction"),
+        _ => (135u64, "general protection fault"),
     };
     crate::log!(
         "pid {} killed by {} cr2 {:#x} rip {:#x}",
@@ -524,6 +525,45 @@ pub fn fault_kill(kind: u64, cr2: u64, rip: u64) -> ! {
         rip
     );
     exit_current(code)
+}
+
+pub const SIGSEGV: u64 = 11;
+pub const SIGILL: u64 = 4;
+
+pub fn fault_dispatch(kind: u64, cr2: u64, rip: u64, saved_rsp: u64) -> bool {
+    let sig = if kind == 0 { SIGSEGV } else { SIGILL };
+    let (handler, tramp) = {
+        let mut s = SCHED.lock();
+        let id = match s.current {
+            Some(i) => i,
+            None => return false,
+        };
+        let t = &s.tasks[id as usize];
+        (t.handlers[sig as usize], t.sigtramp)
+    };
+    if handler != 0 && deliver_ctx(saved_rsp, sig, handler, tramp) {
+        return true;
+    }
+    fault_kill(kind, cr2, rip)
+}
+
+pub fn sigint_all() {
+    let mut s = SCHED.lock();
+    for i in 0..s.tasks.len() {
+        if s.tasks[i].id == 0 || matches!(s.tasks[i].state, State::Done(_)) {
+            continue;
+        }
+        s.tasks[i].pending |= 1u64 << SIGINT;
+        let interrupted = matches!(
+            s.tasks[i].state,
+            State::BlockedKey | State::Sleeping(_)
+        );
+        if interrupted {
+            set_rax(s.tasks[i].saved_rsp, err(EINTR));
+            s.tasks[i].state = State::Ready;
+            s.ready.push_back(i as u64);
+        }
+    }
 }
 
 pub fn spawn(name: &[u8]) -> u64 {
@@ -1584,6 +1624,29 @@ pub fn sig_send(pid: u64, sig: u64) -> u64 {
 /// delivery point: every syscall passes here on its way back to userland;
 /// the uctx snapshot plus a trampoline return slot go onto the user stack,
 /// the saved int 0x80 context is rewritten so iretq lands in the handler
+fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64) -> bool {
+    unsafe {
+        let mut snap = [0u64; 20];
+        for (i, v) in snap.iter_mut().enumerate() {
+            *v = ((rsp + i as u64 * 8) as *const u64).read();
+        }
+        let base = ((snap[18].wrapping_sub(184)) & !15u64) + 8;
+        let mut blob = [0u8; 176];
+        blob[0..8].copy_from_slice(&tramp.to_le_bytes());
+        blob[8..16].copy_from_slice(&(base + 16).to_le_bytes());
+        for (i, v) in snap.iter().enumerate() {
+            blob[16 + i * 8..24 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        if crate::mem::user_write(VirtAddr::new(base), &blob).is_none() {
+            exit_current(139);
+        }
+        ((rsp + CTX_RDI) as *mut u64).write(sig);
+        ((rsp + CTX_RIP) as *mut u64).write(handler);
+        ((rsp + CTX_RSP) as *mut u64).write(base);
+    }
+    true
+}
+
 pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
     let (sig, handler, tramp) = {
         let mut s = SCHED.lock();
@@ -1605,25 +1668,7 @@ pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
     if handler == 0 {
         exit_current(128 + sig);
     }
-    unsafe {
-        let mut snap = [0u64; 20];
-        for (i, v) in snap.iter_mut().enumerate() {
-            *v = ((rsp + i as u64 * 8) as *const u64).read();
-        }
-        let base = ((snap[18].wrapping_sub(184)) & !15u64) + 8;
-        let mut blob = [0u8; 176];
-        blob[0..8].copy_from_slice(&tramp.to_le_bytes());
-        blob[8..16].copy_from_slice(&(base + 16).to_le_bytes());
-        for (i, v) in snap.iter().enumerate() {
-            blob[16 + i * 8..24 + i * 8].copy_from_slice(&v.to_le_bytes());
-        }
-        if crate::mem::user_write(VirtAddr::new(base), &blob).is_none() {
-            exit_current(139);
-        }
-        ((rsp + CTX_RDI) as *mut u64).write(sig);
-        ((rsp + CTX_RIP) as *mut u64).write(handler);
-        ((rsp + CTX_RSP) as *mut u64).write(base);
-    }
+    deliver_ctx(rsp, sig, handler, tramp);
     0
 }
 
@@ -1658,10 +1703,12 @@ extern "sysv64" fn timer_dispatch(saved_rsp: u64) {    frame::legacy::TICKS.fetc
 
 #[no_mangle]
 extern "sysv64" fn keyboard_dispatch(saved_rsp: u64) {
-    let pushed = frame::keyboard::irq();
+    let ev = frame::keyboard::irq();
     frame::legacy::eoi_keyboard();
-    if pushed {
-        key_wake();
+    match ev {
+        1 => key_wake(),
+        2 => sigint_all(),
+        _ => {}
     }
     record_saved(saved_rsp);
     if can_preempt() {

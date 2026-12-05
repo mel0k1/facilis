@@ -192,6 +192,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-sigok"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-slots"
 version = "0.1.0"
 dependencies = [
@@ -200,6 +207,13 @@ dependencies = [
 
 [[package]]
 name = "facilis-smash"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-spin"
 version = "0.1.0"
 dependencies = [
  "simplex-api",

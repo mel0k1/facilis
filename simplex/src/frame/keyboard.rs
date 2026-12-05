@@ -6,6 +6,7 @@ use x86_64::instructions::port::Port;
 static BUF: lk::Lk<VecDeque<u8>> = lk::Lk::new(VecDeque::new(), "kbd-buf");
 static SHIFT: lk::Lk<bool> = lk::Lk::new(false, "kbd-shift");
 static EXT: lk::Lk<bool> = lk::Lk::new(false, "kbd-ext");
+static CTRL: lk::Lk<bool> = lk::Lk::new(false, "kbd-ctrl");
 
 static mut DATA_PORT: Port<u8> = Port::new(0x60);
 
@@ -97,37 +98,44 @@ fn decode(c: u8, shift: bool) -> Option<u8> {
     })
 }
 
-pub fn irq() -> bool {
+pub fn irq() -> u8 {
     let code = unsafe { (*core::ptr::addr_of_mut!(DATA_PORT)).read() };
     let mut ext = EXT.lock();
     if *ext {
         *ext = false;
-        return false;
+        return 0;
     }
     if code == 0xE0 {
         *ext = true;
-        return false;
+        return 0;
     }
     drop(ext);
     let release = code & 0x80 != 0;
     let make = code & 0x7F;
     if make == 0x2A || make == 0x36 {
-        *SHIFT.lock() = release;
-        return false;
+        *SHIFT.lock() = !release;
+        return 0;
+    }
+    if make == 0x1D {
+        *CTRL.lock() = !release;
+        return 0;
     }
     if release {
-        return false;
+        return 0;
+    }
+    if make == 0x2E && *CTRL.lock() {
+        return 2;
     }
     let ch = match decode(make, *SHIFT.lock()) {
         Some(c) => c,
-        None => return false,
+        None => return 0,
     };
     let mut buf = BUF.lock();
     if buf.len() >= CAP {
-        return false;
+        return 0;
     }
     buf.push_back(ch);
-    true
+    1
 }
 
 pub fn take(cap: usize) -> Option<Vec<u8>> {

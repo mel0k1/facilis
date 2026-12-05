@@ -690,3 +690,26 @@ pub fn calloc(n: u64, sz: u64) -> *mut u8 {
 fn panic(_: &PanicInfo) -> ! {
     exit(3)
 }
+
+const F_SIGACTION: u64 = FABI + 27;
+const F_SIGRETURN: u64 = FABI + 29;
+
+core::arch::global_asm!(
+    ".text",
+    ".global __api_sigtramp",
+    "__api_sigtramp:",
+    "mov rdi, [rsp]",
+    "mov eax, {num}",
+    "int 0x80",
+    num = const F_SIGRETURN,
+);
+
+unsafe extern "C" {
+    fn __api_sigtramp();
+}
+
+pub const SIGINT: u64 = 2;
+
+pub fn sigaction(sig: u64, handler: usize) -> u64 {
+    raw6(F_SIGACTION, sig, handler as u64, __api_sigtramp as usize as u64, 0, 0, 0)
+}

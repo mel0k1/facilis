@@ -2,15 +2,18 @@
 #![no_main]
 
 use simplex_api::{
-    close, exit, fdinfo, pipe2, putnum, puts, rmtree, spawn_in, spawnex, unlink, wait, write, read,
-    rename,
+    close, exit, fdinfo, pipe2, putnum, puts, rmtree, sigaction, spawn_in, spawnex, unlink, wait,
+    write, read, rename,
 };
 
 const CMDS: &[&[u8]] = &[
     b"hello", b"fetch", b"clock", b"gen", b"sum", b"ls", b"cat", b"fdump", b"mkfile", b"race",
     b"zap", b"cv", b"pw", b"lnk", b"mux", b"slots", b"noop", b"crash",
     b"crashgp", b"adv", b"heap", b"smash", b"err", b"cworld", b"cstdio", b"csig",
+    b"csgv", b"cill", b"spin", b"sigok",
 ];
+
+unsafe extern "sysv64" fn on_int(_sig: u64) {}
 
 fn read_char() -> u8 {
     let mut b = [0u8; 1];
@@ -24,6 +27,7 @@ fn read_char() -> u8 {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    unsafe { sigaction(simplex_api::SIGINT, on_int as usize) };
     puts("facilis shell ready\n");
     let mut line = [0u8; 64];
     loop {
