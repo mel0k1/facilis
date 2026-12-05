@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{
+use vulgaris::{
     close, exit, mkdir, open, putnum, puts, read_fd, write_res, MODE_RDONLY, MODE_WRONLY, O_CREAT,
 };
 
@@ -49,7 +49,7 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8, _envp: *const *con
     puts("mkfile: wrote 600 read ");
     putnum(n2);
     puts(" match ok\n");
-    // small tree for mv-dir and rm -r demos
+
     let s1 = mkdir(b"tmp/sub");
     let s2 = mkdir(b"tmp/sub/deep");
     if s1 != 0 || s2 != 0 {

@@ -12,7 +12,7 @@
 │  mkfile · counter · race · zap · cv ·        │
 │  pw · lnk · mux · slots · noop · iov · fuzz  │
 │  crash · crashgp · adv · heap · smash · err  │
-│  C-программы на cward: cworld · cstdio · csig│
+│  C-программы на vulgaris: cworld · cstdio ·  │
 ├──────────────────────────────────────────────┤
 │  syscall ABI: int 0x80, 6 аргументов         │
 │  Linux-номера: read · write · open/openat ·  │
@@ -63,7 +63,7 @@
 
 ## ABI
 
-`int 0x80`, номер в `rax`, до шести аргументов в `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` (куча не используется). Простые операции - Linux-номера, поверх них собирается [c-ward](https://github.com/sunfishcode/c-ward)-стайл libc. Вызовы, которые тянут наши структуры (spawn-семейство, семафоры, мьютексы, cv, статистика), - блок с базой 4096, там упаковка аргументов битовыми сдвигами и свобода эволюции.
+`int 0x80`, номер в `rax`, до шести аргументов в `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` (куча не используется). Простые операции - Linux-номера, поверх них в userland собирается библиотека `vulgaris` (обвязка syscall + libc для C по мотивам [c-ward](https://github.com/sunfishcode/c-ward)). Вызовы, которые тянут наши структуры (spawn-семейство, семафоры, мьютексы, cv, статистика), - блок с базой 4096, там упаковка аргументов битовыми сдвигами и свобода эволюции.
 
 Ошибки: отрицательный posix-код (errno-конвенция), старые вызовы отдают `u64::MAX`. Пути в Linux-блоке - NUL-строки до 64 байт, флаги Linux (`O_CREAT=0x40`, `AT_FDCWD=-100` в openat без per-dirfd); в блоке facilis - пара «указатель, длина». Всё 64-битное, `sys_info` печатает `arch x86_64`.
 
@@ -134,9 +134,9 @@ Linux-блок (номера совпадают с x86_64 Linux):
 | 4124 | kill | pid, sig | 0 или ошибка errno |
 | 4125 | sigreturn | uctx ptr | восстанавливает контекст |
 
-## c-ward: libc
+## vulgaris: библиотека userland
 
-Крейт `cward` - staticlib поверх `simplex-api`. Ядро отдаёт отрицательные posix-коды, C видит `-1` и `errno` через `__errno_location`.
+Крейт `vulgaris` - единая библиотека userland: модуль `sys` (обвязка syscall, errno, аллокатор, сигтрамп), модуль `cabi` (C-ABI слой: read/write/openat/malloc/strerror/signal, staticlib `libvulgaris.a`) и модуль `io` (print!/println! через core::fmt для Rust-программ). Ядро отдаёт отрицательные posix-коды, C видит `-1` и `errno` через `__errno_location`.
 
 | слой | что внутри |
 | --- | --- |
@@ -145,11 +145,11 @@ Linux-блок (номера совпадают с x86_64 Linux):
 | malloc, calloc, realloc | first-fit над brk-кучей |
 | stdio | printf, fprintf, vprintf, vfprintf, sprintf, snprintf, puts, putchar, fputs, fwrite, fgets, getchar, fread, fflush |
 
-stdio - обычный C (`user/cward/stdio.c`) поверх write/read, ядро о буферах не знает. stdout line-buffered: сброс на `\n`, на переполнении и перед чтением stdin; stderr сразу; stdin с буфером 256. Форматтер: флаги `-` и `0`, ширина, точность, длины `l`, `ll`, `h`, `hh`, `z`.
+stdio - обычный C (`user/vulgaris/src/stdio.c`) поверх write/read, ядро о буферах не знает. stdout line-buffered: сброс на `\n`, на переполнении и перед чтением stdin; stderr сразу; stdin с буфером 256. Форматтер: флаги `-` и `0`, ширина, точность, длины `l`, `ll`, `h`, `hh`, `z`.
 
 Сигналы: `sigaction` (4123) регистрирует обработчик и тримплин, `kill` (4124) ставит pending-бит, `sigreturn` (4125) возвращает контекст. Доставка на выходе из syscall: на user-стек кладётся 160-байтовый слепок контекста с тримплином, `iretq` переписывается в обработчик с номером сигнала в `rdi`. Без обработчика - exit с кодом 128 плюс номер сигнала. Фолты ring 3 доставляются хендлеру так же, как обычные сигналы: #PF - SIGSEGV, #GP и #UD - SIGILL; без хендлера - kill. ^C в консоли - SIGINT всем задачам, кроме init: спящие и ждущие клавиатуру просыпаются с EINTR, shell держит пустой обработчик и переживает.
 
-Сборка C-программ: gcc freestanding `-nostdlib -ffreestanding -mgeneral-regs-only -fcf-protection=none` (SSE в ring 3 не включён), против `libcward.a`, линковка общим `link.ld`.
+Сборка C-программ: gcc freestanding `-nostdlib -ffreestanding -mgeneral-regs-only -fcf-protection=none` (SSE в ring 3 не включён), против `libvulgaris.a`, линковка общим `link.ld`.
 
 ## Процессы
 
@@ -241,7 +241,7 @@ stdio - обычный C (`user/cward/stdio.c`) поверх write/read, ядр�
 qemu-system-x86_64 -drive format=raw,file=build/facilis.img -display none -serial stdio -m 256
 ```
 
-`build.sh`: юзерленд собирается cargo, C-программы - gcc против `libcward.a`; в образ вшивается только `init`, остальные ELF раскладываются в FAT (`bin/`, `etc/motd`). Нужен nightly с `rust-src` и `llvm-tools-preview` (`rust-toolchain.toml`).
+`build.sh`: юзерленд собирается cargo, C-программы - gcc против `libvulgaris.a`; в образ вшивается только `init`, остальные ELF раскладываются в FAT (`bin/`, `etc/motd`). Нужен nightly с `rust-src` и `llvm-tools-preview` (`rust-toolchain.toml`).
 
 Ядро грузится через BIOS-загрузчик `bootloader 0.11`: paging, GDT/IDT/TSS, таймер, клавиатура, ATA, дерево ФС, передача управления `init` в ring 3. `init` запускает `fetch`, `hello`, `clock` и поднимает `shell`. Ввод клавиш в QEMU - через монитор (`-monitor unix:/tmp/qemu-mon.sock,server,nowait`, `sendkey`), так делает CI (`tools/keys.py`).
 
@@ -254,8 +254,8 @@ simplex/        ядро (crate simplex, target x86_64-simplex)
                 syscall_dispatch/timer_dispatch/keyboard_dispatch - шимы
   src/          safe-слой ядра (fs, proc, elf, syscall) под forbid(unsafe_code)
 user/           юзерленд (target x86_64-facilis)
-  api/          simplex-api: обвязка syscall, парсер list(), args(), bump-аллокатор
-  cward/        c-ward: Rust-обвязка C-ABI + stdio.c (printf/fgets с буферизацией)
+  vulgaris/     библиотека userland: sys (syscall, errno, аллокатор, print!/println!),
+                cabi (C-ABI staticlib) + stdio.c (printf/fgets с буферизацией)
   cworld/       C: malloc, openat, errno, clock_gettime
   cstdio/       тест stdio: форматтер, snprintf, fgets со stdin
   csig/         тест сигналов: обработчик SIGUSR1 и дефолтный SIGUSR2

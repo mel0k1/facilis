@@ -1,0 +1,8 @@
+[package]
+name = "vulgaris"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "vulgaris"
+crate-type = ["rlib", "staticlib"]

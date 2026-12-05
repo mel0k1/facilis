@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{exit, fdinfo, puts_fd, read_fd, write_res, FD_PIPE};
+use vulgaris::{exit, fdinfo, puts_fd, read_fd, write_res, FD_PIPE};
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {

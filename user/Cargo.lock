@@ -6,254 +6,247 @@ version = 4
 name = "facilis-advchild"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-advdemo"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-cat"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-clock"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-counter"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-crash"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-crashgp"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-cvdemo"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-cvwaiter"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
-]
-
-[[package]]
-name = "facilis-cward"
-version = "0.1.0"
-dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-err"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-fdump"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-fetch"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-fuzz"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-gen"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-heap"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-hello"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-init"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-iov"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-lnk"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-ls"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-mkfile"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-mux"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-muxchild"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-noop"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-probe"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-pw"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-race"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-shell"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-sigok"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-slots"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-smash"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-spin"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-sum"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-zap"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
 name = "facilis-zapkill"
 version = "0.1.0"
 dependencies = [
- "simplex-api",
+ "vulgaris",
 ]
 
 [[package]]
-name = "simplex-api"
+name = "vulgaris"
 version = "0.1.0"

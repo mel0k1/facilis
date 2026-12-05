@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{
+use vulgaris::{
     close, cv_broadcast, cv_create, exit, num_str, open, putnum, puts, readfile, sem_create, sleep,
     spawnex, wait, write_res, MODE_WRONLY, O_CREAT,
 };

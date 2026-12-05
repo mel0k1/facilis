@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{exit, putnum, puts, spawn, wait};
+use vulgaris::{exit, putnum, puts, spawn, wait};
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {

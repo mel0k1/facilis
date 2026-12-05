@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{
+use vulgaris::{
     close, exit, mutex_create, mutex_lock, mutex_unlock, open, putnum, puts, spawnex, wait,
     write_res, MODE_WRONLY, O_CREAT,
 };
@@ -26,7 +26,7 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8, _envp: *const *con
         exit(1)
     }
     let mut hs = [0u8; 20];
-    let hn = simplex_api::num_str(m, &mut hs);
+    let hn = vulgaris::num_str(m, &mut hs);
     let h = &hs[20 - hn..];
     let p = spawnex(b"muxchild", &[h, b"1"]);
     if p == 0 {
@@ -61,7 +61,7 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8, _envp: *const *con
         exit(1)
     }
     let mut b = [0u8; 8];
-    let n = simplex_api::readfile(b"tmp/muxcount", &mut b);
+    let n = vulgaris::readfile(b"tmp/muxcount", &mut b);
     if n != 8 {
         puts("mux: count fail\n");
         exit(1)

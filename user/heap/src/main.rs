@@ -1,11 +1,11 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{calloc, exit, free, malloc, puts};
+use vulgaris::{calloc, exit, free, malloc, puts};
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    // 1: write/read 1000 squares through malloc'd array
+
     let p = malloc(4000) as *mut u32;
     if p.is_null() {
         puts("heap: alloc fail\n");
@@ -25,7 +25,6 @@ pub extern "C" fn _start() -> ! {
     puts("\n");
     free(p as *mut u8);
 
-    // 2: calloc must zero
     let q = calloc(64, 8) as *mut u64;
     let zero = (0..64usize).all(|i| unsafe { *q.add(i) } == 0);
     puts("heap: calloc zero ");
@@ -33,7 +32,6 @@ pub extern "C" fn _start() -> ! {
     puts("\n");
     free(q as *mut u8);
 
-    // 3: freed block gets reused by the next same-size malloc
     let a = malloc(256) as u64;
     free(a as *mut u8);
     let b = malloc(256) as u64;
@@ -42,7 +40,6 @@ pub extern "C" fn _start() -> ! {
     puts("\n");
     free(b as *mut u8);
 
-    // 4: 64KB block spans several brk pages
     let big = malloc(65536) as *mut u8;
     if big.is_null() {
         puts("heap: big64k BAD\n");
@@ -58,4 +55,3 @@ pub extern "C" fn _start() -> ! {
     puts("heap: ok\n");
     exit(0)
 }
-

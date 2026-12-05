@@ -1,16 +1,8 @@
-//! cward: the thin libc-ABI layer over facilis, the "c-ward" promise from
-//! the README. plain linux-number calls go straight through (read, write,
-//! open/openat, close, lseek, pread64/pwrite64, brk-backed malloc, exit,
-//! getpid, clock_gettime, sched_yield); anything that needs our own
-//! semantics is translated here instead of leaking the 4096+ block into C.
-#![no_std]
-
 extern crate alloc;
 
 use alloc::vec::Vec;
-use simplex_api as api;
+use crate::sys as api;
 
-// errno values (posix numbers, matching what the kernel returns negated)
 pub const EPERM: i32 = 1;
 pub const ENOENT: i32 = 2;
 pub const ESRCH: i32 = 3;
@@ -65,7 +57,6 @@ fn set_errno(e: i32) {
     unsafe { core::ptr::addr_of_mut!(ERRNO).write(e) }
 }
 
-/// C-ABI syscall: kernel returns negated errno codes; C sees -1 + errno
 unsafe fn c6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
     let r = api::raw6(num, a1, a2, a3, a4, a5, a6) as i64;
     if r < 0 {
@@ -75,8 +66,6 @@ unsafe fn c6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> 
         r
     }
 }
-
-// ---------- stdio ----------
 
 #[no_mangle]
 pub unsafe extern "C" fn write(fd: i32, buf: *const u8, len: usize) -> isize {
@@ -162,7 +151,7 @@ pub unsafe extern "C" fn dup(fd: i32) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn pipe(fds: *mut i32) -> i32 {
-    // our SYS_PIPE takes a 16-byte buffer of two u64 handles
+
     let mut out = [0u8; 16];
     let r = c6(SYS_PIPE, out.as_mut_ptr() as u64, 0, 0, 0, 0, 0);
     if r < 0 {
@@ -174,8 +163,6 @@ pub unsafe extern "C" fn pipe(fds: *mut i32) -> i32 {
     *fds.add(1) = wr;
     0
 }
-
-// ---------- heap ----------
 
 const HEAP_START: u64 = 0x5000_0000;
 const HEAP_LIMIT: u64 = HEAP_START + 2 * 1024 * 1024;
@@ -195,11 +182,6 @@ pub unsafe extern "C" fn sbrk(n: i64) -> i64 {
         -1
     }
 }
-
-// first-fit allocator over the brk region: 16-byte headers {size, free},
-// split on alloc, forward coalesce on free (same layout as simplex_api)
-// heap: simplex_api owns the first-fit allocator over brk (16-byte headers,
-// split + forward coalesce); cward only adds the C ABI on top
 
 #[no_mangle]
 pub unsafe extern "C" fn malloc(sz: usize) -> *mut u8 {
@@ -249,8 +231,6 @@ pub unsafe extern "C" fn realloc(p: *mut u8, sz: usize) -> *mut u8 {
     new
 }
 
-// ---------- process ----------
-
 #[no_mangle]
 pub unsafe extern "C" fn exit_group(code: i32) -> ! {
     api::raw6(SYS_EXIT, code as u64, 0, 0, 0, 0, 0);
@@ -274,7 +254,7 @@ pub unsafe extern "C" fn sched_yield() -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn usleep(us: u32) -> i32 {
-    // our sleep is millisecond-granular and blocking
+
     api::raw6(
         SYS_NANOSLEEP,
         (us as u64 + 999) / 1000 + 1,
@@ -314,8 +294,6 @@ pub unsafe extern "C" fn clock_gettime(clk: i32, tp: *mut u64) -> i32 {
     r as i32
 }
 
-// ---------- dirs ----------
-
 #[no_mangle]
 pub unsafe extern "C" fn mkdir(path: *const u8) -> i32 {
     c6(SYS_MKDIR, path as u64, 0, 0, 0, 0, 0) as i32
@@ -331,8 +309,6 @@ pub unsafe extern "C" fn unlink(path: *const u8) -> i32 {
     c6(SYS_UNLINK, path as u64, 0, 0, 0, 0, 0) as i32
 }
 
-// ---------- misc ----------
-
 #[no_mangle]
 pub unsafe extern "C" fn strlen(mut s: *const u8) -> usize {
     let mut n = 0usize;
@@ -343,7 +319,6 @@ pub unsafe extern "C" fn strlen(mut s: *const u8) -> usize {
     n
 }
 
-/// strerror over a static table; returns NUL-terminated C strings
 #[no_mangle]
 pub unsafe extern "C" fn strerror(e: i32) -> *const u8 {
     static STR_NOENT: &[u8] = b"No such file or directory\0";
@@ -391,8 +366,6 @@ unsafe fn cstr(s: *const u8) -> Option<&'static [u8]> {
     Some(core::slice::from_raw_parts(s, len))
 }
 
-// ---------- signals ----------
-
 pub const SIG_DFL: usize = 0;
 pub const SIG_ERR: isize = -1;
 pub const SIGINT: i32 = 2;
@@ -407,11 +380,10 @@ const F_SIGACTION: u64 = FABI + 27;
 const F_KILL: u64 = FABI + 28;
 const F_SIGRETURN: u64 = FABI + 29;
 
-// kernel jumps here after a handler returns: rdi <- uctx pointer, sigreturn
 core::arch::global_asm!(
     ".text",
-    ".global __cward_sigtramp",
-    "__cward_sigtramp:",
+    ".global __vulgaris_cabi_sigtramp",
+    "__vulgaris_cabi_sigtramp:",
     "mov rdi, [rsp]",
     "mov eax, {num}",
     "int 0x80",
@@ -419,18 +391,16 @@ core::arch::global_asm!(
 );
 
 unsafe extern "C" {
-    fn __cward_sigtramp();
+    fn __vulgaris_cabi_sigtramp();
 }
 
-/// register handler; kernel rewrites the syscall-return context so the
-/// handler runs with rdi = signal number, returns the previous handler
 #[no_mangle]
 pub unsafe extern "C" fn signal(sig: i32, handler: usize) -> isize {
     let r = api::raw6(
         F_SIGACTION,
         sig as u64,
         handler as u64,
-        __cward_sigtramp as usize as u64,
+        __vulgaris_cabi_sigtramp as usize as u64,
         0,
         0,
         0,
@@ -452,6 +422,3 @@ pub unsafe extern "C" fn kill(pid: i32, sig: i32) -> i32 {
 pub unsafe extern "C" fn raise(sig: i32) -> i32 {
     kill(getpid(), sig)
 }
-
-// the api crate's allocator/panic land here through simplex-api; rustc links
-// compiler-builtins (memcpy/memset) into this staticlib for gcc objects

@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{cachestat, exit, info, putnum, puts, write};
+use vulgaris::{cachestat, exit, info, putnum, puts, write};
 
 const ART: &str = include_str!("../art.txt");
 

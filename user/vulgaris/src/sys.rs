@@ -1,5 +1,3 @@
-#![no_std]
-
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -139,7 +137,6 @@ impl<'a> Iterator for Iter<'a> {
     }
 }
 
-/// raw syscall with no errno translation, for the cward libc layer
 pub fn raw6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
     let ret;
     unsafe {
@@ -177,8 +174,7 @@ fn sys6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
             options(nostack)
         );
     }
-    // errno convention: kernel returns negated posix codes; userland sees
-    // -1 (u64::MAX) with the exact reason left in errno
+
     if (ret as i64) < 0 && ret != u64::MAX {
         set_errno((-(ret as i64)) as i32);
         return u64::MAX;
@@ -615,7 +611,6 @@ pub fn brk(addr: u64) -> u64 {
     sys3(SYS_BRK, addr, 0, 0)
 }
 
-/// classic sbrk: negative/positive delta, returns the old break
 pub fn sbrk(n: i64) -> i64 {
     let cur = brk(0);
     if n == 0 {
@@ -629,8 +624,6 @@ pub fn sbrk(n: i64) -> i64 {
     }
 }
 
-// first-fit allocator over the brk region; 16-byte header {size, free},
-// forward coalescing on free, blocks split when the remainder is usable
 unsafe fn rd_hdr(p: u64) -> (u64, u64) {
     let q = p as *const u64;
     (*q, *q.add(1))
@@ -726,8 +719,8 @@ const F_SIGRETURN: u64 = FABI + 29;
 
 core::arch::global_asm!(
     ".text",
-    ".global __api_sigtramp",
-    "__api_sigtramp:",
+    ".global __vulgaris_sigtramp",
+    "__vulgaris_sigtramp:",
     "mov rdi, [rsp]",
     "mov eax, {num}",
     "int 0x80",
@@ -735,11 +728,11 @@ core::arch::global_asm!(
 );
 
 unsafe extern "C" {
-    fn __api_sigtramp();
+    fn __vulgaris_sigtramp();
 }
 
 pub const SIGINT: u64 = 2;
 
 pub fn sigaction(sig: u64, handler: usize) -> u64 {
-    raw6(F_SIGACTION, sig, handler as u64, __api_sigtramp as usize as u64, 0, 0, 0)
+    raw6(F_SIGACTION, sig, handler as u64, __vulgaris_sigtramp as usize as u64, 0, 0, 0)
 }

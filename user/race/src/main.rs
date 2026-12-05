@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{
+use vulgaris::{
     close, exit, num_str, open, putnum, puts, readfile, sem_create, spawnex, wait, write_res,
     MODE_WRONLY, O_CREAT,
 };

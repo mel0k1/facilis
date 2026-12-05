@@ -1,14 +1,14 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{close, dup, exit, fdinfo, puts, putnum, write};
+use vulgaris::{close, dup, exit, fdinfo, puts, putnum, write};
 
 fn kind_name(k: u64, rights: u64, out: &mut [u8]) -> usize {
     let s: &[u8] = match k {
-        simplex_api::FD_CLOSED => b"closed",
-        simplex_api::FD_KEYBOARD => b"keyboard",
-        simplex_api::FD_CONSOLE => b"console",
-        simplex_api::FD_PIPE => {
+        vulgaris::FD_CLOSED => b"closed",
+        vulgaris::FD_KEYBOARD => b"keyboard",
+        vulgaris::FD_CONSOLE => b"console",
+        vulgaris::FD_PIPE => {
             let r = if rights & 1 != 0 { b'r' } else { b'.' };
             let w = if rights & 2 != 0 { b'w' } else { b'.' };
             out[0] = b'p';
@@ -45,7 +45,7 @@ pub extern "C" fn _start() -> ! {
         puts(" console\n");
         let res = close(d);
         let x = fdinfo(d);
-        if res == 0 && x & 0xFF == simplex_api::FD_CLOSED {
+        if res == 0 && x & 0xFF == vulgaris::FD_CLOSED {
             puts("fd");
             putnum(d);
             puts(" closed\n");

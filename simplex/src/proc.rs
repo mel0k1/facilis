@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const USER_STACK_TOP: u64 = 0x7000_0000_0000;
 pub const USER_STACK_PAGES: u64 = 16;
-/// page below the stack that stays unmapped: overflow lands here
+
 pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * 4096;
 pub const USER_HEAP_BASE: u64 = 0x5000_0000;
 pub const USER_HEAP_MAX: u64 = USER_HEAP_BASE + 2 * 1024 * 1024;
@@ -94,7 +94,6 @@ struct Kmutex {
 
 static MUTEXES: Mutex<Vec<Kmutex>> = Mutex::new(Vec::new());
 
-// posix errno values, returned negated in rax; err() converts
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;
@@ -883,8 +882,6 @@ fn wake_pipe_readers_locked(s: &mut Scheduler, h: u64) {
     s.ready.push_back(idx as u64);
 }
 
-/// posix brk: 0 queries, returns the new break on success or the old one on
-/// failure; maps/unmaps whole pages in [USER_HEAP_BASE, USER_HEAP_MAX)
 pub fn sys_brk(new: u64) -> u64 {
     let mut s = SCHED.lock();
     let id = match s.current {
@@ -1598,9 +1595,6 @@ pub fn sig_send(pid: u64, sig: u64) -> u64 {
     0
 }
 
-/// delivery point: every syscall passes here on its way back to userland;
-/// the uctx snapshot plus a trampoline return slot go onto the user stack,
-/// the saved int 0x80 context is rewritten so iretq lands in the handler
 fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64) -> bool {
     let snap = frame::ctx_snapshot(rsp);
     let base = ((snap[18].wrapping_sub(184)) & !15u64) + 8;

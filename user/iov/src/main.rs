@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{
+use vulgaris::{
     close, errno, exit, is_err, open, putnum, puts, raw6, readv, writev, EACCES, EBADF, EFAULT,
     EINVAL, MODE_RDONLY, MODE_WRONLY, O_CREAT, SYS_WRITEV,
 };

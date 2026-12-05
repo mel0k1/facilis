@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{
+use vulgaris::{
     args, close, exit, mutex_lock, mutex_trylock, mutex_unlock, open, parse_u64, readfile,
     write_res, MODE_WRONLY,
 };

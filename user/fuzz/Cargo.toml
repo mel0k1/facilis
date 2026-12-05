@@ -8,4 +8,4 @@ name = "fuzz"
 path = "src/main.rs"
 
 [dependencies]
-simplex-api = { path = "../api" }
+vulgaris = { path = "../vulgaris" }

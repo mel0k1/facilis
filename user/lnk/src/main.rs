@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{close, exit, link, open, puts, readfile, unlink, write_res, MODE_WRONLY, O_CREAT};
+use vulgaris::{close, exit, link, open, puts, readfile, unlink, write_res, MODE_WRONLY, O_CREAT};
 
 #[no_mangle]
 pub extern "C" fn _start(_argc: u64, _argv: *const *const u8, _envp: *const *const u8) -> ! {

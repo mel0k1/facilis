@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{exit, putnum, puts, raw6};
+use vulgaris::{exit, putnum, puts, raw6};
 
 const ROUNDS: u64 = 6;
 const ARGS_PER_NUM: u64 = 3;

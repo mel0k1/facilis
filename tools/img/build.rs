@@ -10,7 +10,7 @@ const FAT_ENTRIES: u64 = FAT_SECTORS * 128;
 const DATA_START: u64 = FAT_LBA + FAT_SECTORS;
 const SECTOR: u64 = 512;
 const EOC: u32 = 0xFFFF_FFFF;
-const MOTD: &[u8] = b"welcome to facilis 0.16.0\n";
+const MOTD: &[u8] = b"welcome to facilis 0.17.0\n";
 
 struct FileNode {
     name: [u8; 16],
@@ -96,7 +96,7 @@ fn main() {
         data: MOTD.to_vec(),
     };
     let root_c = alloc_clusters(&mut fat, &mut cursor, 1);
-    // bin/ may exceed 17 entries: allocate a dir chain of chunks
+
     let bin_chunks = (bin_files.len() + 16) / 17;
     let bin_c = alloc_clusters(&mut fat, &mut cursor, bin_chunks);
     let etc_c = alloc_clusters(&mut fat, &mut cursor, 1);

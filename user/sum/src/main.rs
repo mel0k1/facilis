@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{exit, puts, putnum, read};
+use vulgaris::{exit, puts, putnum, read};
 
 fn parse_line(buf: &[u8], total: &mut u64, acc: &mut u32) {
     for &c in buf {

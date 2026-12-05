@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{exit, puts};
+use vulgaris::{exit, puts};
 use core::hint::black_box;
 
 fn deep(n: u64) -> u64 {
@@ -16,4 +16,3 @@ pub extern "C" fn _start() -> ! {
     puts("smash: survived without hitting guard?!\n");
     exit(r & 0xFF)
 }
-

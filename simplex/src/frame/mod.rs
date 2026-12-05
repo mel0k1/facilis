@@ -35,7 +35,6 @@ extern "sysv64" fn keyboard_dispatch(saved_rsp: u64) {
     crate::proc::keyboard_irq(saved_rsp)
 }
 
-
 use crate::log;
 use core::sync::atomic::{AtomicU16, Ordering};
 use x86_64::instructions::interrupts;

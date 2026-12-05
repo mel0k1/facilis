@@ -101,8 +101,7 @@ fn cache_read(lba: u64, buf: &mut [u8; 512]) -> bool {
         }
         CACHE_STATS.lock().1 += 1;
     }
-    // disk I/O happens without holding the cache lock, so timer flushes and
-    // other tasks' cache hits never wait on an ATA transfer
+
     let mut tmp = [0u8; 512];
     if !ata::read_sectors(lba, 1, &mut tmp) {
         return false;
@@ -560,8 +559,6 @@ fn rewrite_entry_name(dir_start: u32, old: &[u8; 16], new: &[u8; 16]) -> bool {
     false
 }
 
-/// remove the directory entry on disk and mark the tree node dead.
-/// does NOT free the cluster chain - callers decide when the data goes away.
 fn unlink_disk(node: usize) -> bool {
     let (kind, parent, name) = {
         let tree = TREE.lock();
@@ -611,8 +608,6 @@ fn names_on(start: u32) -> u32 {
         .count() as u32
 }
 
-/// the chain is released only when no live names and no open fds point at
-/// the same data; every dead node sharing the start is marked freed together
 fn release_if_dead(node: usize) {
     let (start, freed) = {
         let tree = TREE.lock();
@@ -637,8 +632,6 @@ fn release_if_dead(node: usize) {
     }
 }
 
-/// unix semantics: unlinked name, data survives while open fds exist.
-/// called from syscall layer when at least one fd references the node.
 pub fn unlink_soft(node: usize) -> bool {
     let freed = {
         let tree = TREE.lock();
@@ -650,7 +643,6 @@ pub fn unlink_soft(node: usize) -> bool {
     unlink_disk(node)
 }
 
-/// last fd on a dead node was closed - release the deferred cluster chain.
 pub fn on_last_close(node: usize) {
     let (kind, freed) = {
         let tree = TREE.lock();
@@ -747,8 +739,6 @@ pub fn rmdir(path: &[u8]) -> bool {
     }
 }
 
-/// hard link: a new name pointing at the same cluster chain and size.
-/// the data dies only when the last name is gone and no fd holds it.
 pub fn link(old: &[u8], new: &[u8]) -> bool {
     let tree_len = TREE.lock().len();
     if tree_len == 0 {
@@ -856,7 +846,7 @@ pub fn rename(old: &[u8], new: &[u8]) -> bool {
         tree[onode].name = nname_b;
         true
     } else {
-        // cannot move a directory into its own subtree
+
         if kind == KIND_DIR {
             let mut cur = ndir;
             loop {
@@ -1007,7 +997,6 @@ pub fn node_size(node: usize) -> u64 {
     TREE.lock().get(node).map(|n| n.size).unwrap_or(0)
 }
 
-/// every name sharing the data sees the new size, on disk too
 fn sync_sizes(start: u32, size: u64) {
     {
         let mut tree = TREE.lock();
@@ -1110,7 +1099,7 @@ pub fn read_at(node: usize, offset: u64, buf: &mut [u8]) -> u64 {
         let n = &tree[node];
         (n.start, n.size, n.kind, n.freed)
     };
-    // unlinked but not yet freed: open fds keep reading the data
+
     let zombie = kind == KIND_DEAD && !freed;
     if kind != KIND_FILE && !zombie {
         return u64::MAX;

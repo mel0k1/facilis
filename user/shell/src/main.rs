@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{
+use vulgaris::{
     close, exit, fdinfo, pipe2, putnum, puts, rmtree, sigaction, spawn_in, spawnex, unlink, wait,
     write, read, rename,
 };
@@ -27,7 +27,7 @@ fn read_char() -> u8 {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    unsafe { sigaction(simplex_api::SIGINT, on_int as usize) };
+    unsafe { sigaction(vulgaris::SIGINT, on_int as usize) };
     puts("facilis shell ready\n");
     let mut line = [0u8; 64];
     loop {

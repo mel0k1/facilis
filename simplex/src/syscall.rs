@@ -71,7 +71,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.16.0";
+pub const VERSION: &str = "0.17.0";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 31;
 
@@ -357,7 +357,7 @@ fn sys_readfile(ptr: u64, len: u64, a3: u64) -> u64 {
 }
 
 fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, _mode: u64) -> u64 {
-    // c-ward direct path: AT_FDCWD only, we have no per-dirfd yet
+
     if dirfd != AT_FDCWD {
         return proc::err(proc::EBADF);
     }
@@ -368,7 +368,6 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64, _mode: u64) -> u64 {
     proc::fd_open(&path, flags)
 }
 
-/// linux iovec: two u64 fields, 16 bytes
 fn read_iovec(iov: u64, i: u64) -> Option<(u64, u64)> {
     let raw = mem::user_read(iov.wrapping_add(i * 16), 16)?;
     let base = u64::from_le_bytes(raw[0..8].try_into().ok()?);
@@ -445,7 +444,6 @@ fn sys_readv(fd: u64, iov: u64, iovcnt: u64) -> u64 {
     total
 }
 
-/// CLOCK_REALTIME(0) / CLOCK_MONOTONIC(1): both are uptime for now
 fn sys_clock_gettime(clk: u64, tp: u64) -> u64 {
     if clk > 1 {
         return proc::err(proc::EINVAL);

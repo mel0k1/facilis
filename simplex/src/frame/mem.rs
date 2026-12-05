@@ -321,7 +321,6 @@ impl AddressSpace {
     }
 }
 
-/// map one user-writable page into a task address space (brk growth)
 pub fn map_user_page(p4: PhysFrame<Size4KiB>, page: Page<Size4KiB>, frame: PhysFrame<Size4KiB>) {
     let flags = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
@@ -334,7 +333,6 @@ pub fn map_user_page(p4: PhysFrame<Size4KiB>, page: Page<Size4KiB>, frame: PhysF
     x86_64::instructions::tlb::flush(page.start_address());
 }
 
-/// clear one user page mapping, returning its frame (brk shrink)
 pub fn unmap_user_page(
     p4: PhysFrame<Size4KiB>,
     page: Page<Size4KiB>,
@@ -373,10 +371,6 @@ pub fn base_cr3() -> Option<PhysFrame<Size4KiB>> {
     *ROOT.lock()
 }
 
-/// frees every private frame of a task address space: user data pages and
-/// p1/p2/p3/p4 tables. shared kernel entries (offset map, boot info, higher
-/// half, the kernel image p2 slot) are left alone. switches cr3 to the base
-/// root first so the caller never walks a freed table.
 pub fn destroy_space(p4: PhysFrame<Size4KiB>) {
     let base = match base_cr3() {
         Some(b) => b,

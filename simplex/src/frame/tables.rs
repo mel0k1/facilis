@@ -103,9 +103,6 @@ pub fn translate_at(p4: PhysFrame<Size4KiB>, virt: VirtAddr) -> Option<(PhysAddr
     Some((e1.addr() + (virt.as_u64() & 0xFFF), e1.flags()))
 }
 
-/// makes every page table entry covering [virt, virt+len) writable in the
-/// current address space and flushes the TLB for each page. returns false if
-/// the mapping is not present.
 pub fn make_writable(virt: VirtAddr, len: usize) -> bool {
     let w = PageTableFlags::WRITABLE;
     let start = virt.as_u64() & !0xFFF;

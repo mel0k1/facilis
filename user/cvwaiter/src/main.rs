@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use simplex_api::{
+use vulgaris::{
     args, close, cv_wait, exit, open, parse_u64, readfile, sem_post, sem_wait, write_res,
     yield_now, MODE_WRONLY,
 };
@@ -23,14 +23,14 @@ pub extern "C" fn _start(argc: u64, argv: *const *const u8, _envp: *const *const
     }
     let flag = u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
     if flag == 0 {
-        // predicate not ready yet: release the mutex and park on the cv
+
         let r = cv_wait(cv, m);
         if r == u64::MAX {
             exit(1)
         }
         let _ = sem_wait(m);
     }
-    // predicate true: bump the counter under the mutex
+
     let n = readfile(b"tmp/cvcount", &mut b);
     if n == u64::MAX {
         let _ = sem_post(m);
