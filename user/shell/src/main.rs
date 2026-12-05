@@ -9,7 +9,7 @@ use simplex_api::{
 const CMDS: &[&[u8]] = &[
     b"hello", b"fetch", b"clock", b"gen", b"sum", b"ls", b"cat", b"fdump", b"mkfile", b"race",
     b"zap", b"cv", b"pw", b"lnk", b"mux", b"slots", b"noop", b"crash",
-    b"crashgp", b"adv",
+    b"crashgp", b"adv", b"heap", b"smash", b"err",
 ];
 
 fn read_char() -> u8 {

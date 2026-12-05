@@ -12,8 +12,12 @@ use crate::frame::{self, stubs};
 use crate::log;
 use crate::mem::{alloc_frame, AddressSpace};
 
-const USER_STACK_TOP: u64 = 0x7000_0000_0000;
-const USER_STACK_PAGES: u64 = 16;
+pub const USER_STACK_TOP: u64 = 0x7000_0000_0000;
+pub const USER_STACK_PAGES: u64 = 16;
+/// page below the stack that stays unmapped: overflow lands here
+pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * 4096;
+pub const USER_HEAP_BASE: u64 = 0x5000_0000;
+pub const USER_HEAP_MAX: u64 = USER_HEAP_BASE + 2 * 1024 * 1024;
 const USER_ENTRY_RSP: u64 = USER_STACK_TOP - 8;
 const KSTACK_SIZE: usize = 65536;
 const IDLE_STACK_SIZE: usize = 65536;
@@ -92,6 +96,26 @@ struct Kmutex {
 
 static MUTEXES: Mutex<Vec<Kmutex>> = Mutex::new(Vec::new());
 
+// posix errno values, returned negated in rax; err() converts
+pub const EPERM: i64 = 1;
+pub const ENOENT: i64 = 2;
+pub const ESRCH: i64 = 3;
+pub const EIO: i64 = 5;
+pub const EBADF: i64 = 9;
+pub const ECHILD: i64 = 10;
+pub const EAGAIN: i64 = 11;
+pub const ENOMEM: i64 = 12;
+pub const EACCES: i64 = 13;
+pub const EFAULT: i64 = 14;
+pub const EEXIST: i64 = 17;
+pub const EINVAL: i64 = 22;
+pub const ESPIPE: i64 = 29;
+pub const EPIPE: i64 = 32;
+
+pub const fn err(code: i64) -> u64 {
+    (-(code)) as u64
+}
+
 pub struct Task {
     id: u64,
     state: State,
@@ -106,6 +130,7 @@ pub struct Task {
     io_done: u64,
     fds: Vec<FdEntry>,
     no_preempt: bool,
+    heap_top: u64,
 }
 
 impl Task {
@@ -351,6 +376,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         io_cap: 0,
         io_done: 0,
         fds: alloc::vec![FdEntry::keyboard(), FdEntry::console(), FdEntry::console()],
+        heap_top: USER_HEAP_BASE,
     }
 }
 
@@ -503,20 +529,20 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
     id
 }
 
-pub fn wait(target: u64, current: u64) -> Result<u64, ()> {
+pub fn wait(target: u64, current: u64) -> Result<u64, u64> {
     if target == current {
-        return Err(());
+        return Err(err(EINVAL));
     }
     let mut s = SCHED.lock();
     let slot = match s.tasks.iter().position(|t| t.id == target) {
         Some(i) => i,
-        None => return Err(()),
+        None => return Err(err(ECHILD)),
     };
     let state = s.tasks[slot].state;
     match state {
         State::Done(code) => {
             if s.tasks[slot].reaped {
-                return Err(());
+                return Err(err(ECHILD));
             }
             s.tasks[slot].reaped = true;
             s.free_slots.push(slot);
@@ -525,7 +551,7 @@ pub fn wait(target: u64, current: u64) -> Result<u64, ()> {
         _ => {
             let cur_slot = match s.tasks.iter().position(|t| t.id == current) {
                 Some(i) => i,
-                None => return Err(()),
+                None => return Err(err(ESRCH)),
             };
             s.tasks[cur_slot].state = State::BlockedOn(target);
             drop(s);
@@ -625,11 +651,11 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
         let s = SCHED.lock();
         let id = match s.current {
             Some(i) => i,
-            None => return u64::MAX,
+            None => return err(EBADF),
         };
         match s.tasks[id as usize].fds.get(fd as usize) {
             Some(e) => *e,
-            None => return u64::MAX,
+            None => return err(EBADF),
         }
     };
     match entry.kind {
@@ -637,7 +663,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
             match frame::keyboard::take(cap as usize) {
                 Some(data) => crate::mem::user_write(VirtAddr::new(ptr), &data)
                     .map(|n| n as u64)
-                    .unwrap_or(u64::MAX),
+                    .unwrap_or(err(EFAULT)),
                 None => block_for_key(ptr, cap),
             }
         }
@@ -646,7 +672,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
             let mut tmp = alloc::vec![0u8; cap as usize];
             let n = crate::fs::read_at(node, entry.offset, &mut tmp);
             if n == u64::MAX {
-                return u64::MAX;
+                return err(EIO);
             }
             let res = crate::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize])
                 .map(|k| k as u64)
@@ -661,7 +687,8 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
             }
             res
         }
-        _ => u64::MAX,
+        FdKind::Closed => err(EBADF),
+        _ => err(EACCES),
     }
 }
 
@@ -670,11 +697,11 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
         let s = SCHED.lock();
         let id = match s.current {
             Some(i) => i,
-            None => return u64::MAX,
+            None => return err(EBADF),
         };
         match s.tasks[id as usize].fds.get(fd as usize) {
             Some(e) => *e,
-            None => return u64::MAX,
+            None => return err(EBADF),
         }
     };
     match entry.kind {
@@ -684,27 +711,29 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
                     frame::serial::write_bytes(&data);
                     data.len() as u64
                 }
-                None => u64::MAX,
+                None => err(EFAULT),
             }
         }
         FdKind::Pipe(h) if entry.rights & FD_WRITE != 0 => pipe_write(h, ptr, len),
         FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
             let data = match crate::mem::user_read(VirtAddr::new(ptr), len as usize) {
                 Some(d) => d,
-                None => return u64::MAX,
+                None => return err(EFAULT),
             };
             let n = crate::fs::write_at(node, entry.offset, &data);
-            if n != u64::MAX {
-                let mut s = SCHED.lock();
-                let id = match s.current {
-                    Some(i) => i,
-                    None => return n,
-                };
-                s.tasks[id as usize].fds[fd as usize].offset += n;
+            if n == u64::MAX {
+                return err(EIO);
             }
+            let mut s = SCHED.lock();
+            let id = match s.current {
+                Some(i) => i,
+                None => return n,
+            };
+            s.tasks[id as usize].fds[fd as usize].offset += n;
             n
         }
-        _ => u64::MAX,
+        FdKind::Closed => err(EBADF),
+        _ => err(EACCES),
     }
 }
 
@@ -722,7 +751,7 @@ pub fn fd_info(fd: u64) -> u64 {
             FdKind::Pipe(h) => 3 | ((e.rights as u64) << 8) | (h << 16),
             FdKind::File(node) => 4 | ((e.rights as u64) << 8) | ((node as u64) << 16),
         },
-        None => u64::MAX,
+        None => err(EBADF),
     }
 }
 
@@ -730,11 +759,11 @@ pub fn fd_dup(fd: u64) -> u64 {
     let mut s = SCHED.lock();
     let id = match s.current {
         Some(i) => i,
-        None => return u64::MAX,
+        None => return err(EBADF),
     };
     let e = match s.tasks[id as usize].fds.get(fd as usize) {
         Some(e) if e.kind != FdKind::Closed => *e,
-        _ => return u64::MAX,
+        _ => return err(EBADF),
     };
     let new = s.tasks[id as usize].alloc_fd();
     if let FdKind::Pipe(h) = e.kind {
@@ -769,6 +798,49 @@ fn wake_pipe_readers_locked(s: &mut Scheduler, h: u64) {
     s.ready.push_back(idx as u64);
 }
 
+/// posix brk: 0 queries, returns the new break on success or the old one on
+/// failure; maps/unmaps whole pages in [USER_HEAP_BASE, USER_HEAP_MAX)
+pub fn sys_brk(new: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let id = match s.current {
+        Some(i) => i,
+        None => return err(EINVAL),
+    };
+    let old = s.tasks[id as usize].heap_top;
+    if new == 0 {
+        return old;
+    }
+    if new < USER_HEAP_BASE || new > USER_HEAP_MAX {
+        return old;
+    }
+    let old_end = (old + 4095) & !4095;
+    let new_end = (new + 4095) & !4095;
+    if new_end > old_end {
+        let n = (new_end - old_end) / 4096;
+        for i in 0..n {
+            let page = Page::containing_address(VirtAddr::new(old_end + i * 4096));
+            let frame = match crate::mem::alloc_frame() {
+                Some(f) => f,
+                None => return old,
+            };
+            crate::mem::map_user_page(s.tasks[id as usize].cr3, page, frame);
+            unsafe {
+                core::ptr::write_bytes(page.start_address().as_mut_ptr::<u8>(), 0, 4096)
+            };
+        }
+    } else if new_end < old_end {
+        let n = (old_end - new_end) / 4096;
+        for i in 0..n {
+            let page = Page::containing_address(VirtAddr::new(new_end + i * 4096));
+            if let Some(frame) = crate::mem::unmap_user_page(s.tasks[id as usize].cr3, page) {
+                crate::mem::release_frame(frame);
+            }
+        }
+    }
+    s.tasks[id as usize].heap_top = new;
+    new
+}
+
 fn pipe_writer_gone_locked(s: &mut Scheduler, h: u64) {
     {
         let mut ps = PIPES.lock();
@@ -786,14 +858,14 @@ pub fn fd_close(fd: u64) -> u64 {
         let mut s = SCHED.lock();
         let id = match s.current {
             Some(i) => i,
-            None => return u64::MAX,
+            None => return err(EBADF),
         };
         let e = match s.tasks[id as usize].fds.get(fd as usize) {
             Some(e) => *e,
-            None => return u64::MAX,
+            None => return err(EBADF),
         };
         if e.kind == FdKind::Closed {
-            return u64::MAX;
+            return err(EBADF);
         }
         if let FdKind::Pipe(h) = e.kind {
             if e.rights & FD_WRITE != 0 {
@@ -831,12 +903,12 @@ pub fn fd_count_on(node: usize) -> u32 {
 pub fn fd_open(path: &[u8], flags: u64) -> u64 {
     let (node, rights) = match crate::fs::open(path, flags) {
         Some(v) => v,
-        None => return u64::MAX,
+        None => return err(ENOENT),
     };
     let mut s = SCHED.lock();
     let id = match s.current {
         Some(i) => i,
-        None => return u64::MAX,
+        None => return err(EBADF),
     };
     let fd = s.tasks[id as usize].alloc_fd();
     s.tasks[id as usize].fds[fd as usize] =
@@ -871,11 +943,11 @@ pub fn pread_fd(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
         let s = SCHED.lock();
         let id = match s.current {
             Some(i) => i,
-            None => return u64::MAX,
+            None => return err(EBADF),
         };
         match s.tasks[id as usize].fds.get(fd as usize) {
             Some(e) => *e,
-            None => return u64::MAX,
+            None => return err(EBADF),
         }
     };
     match entry.kind {
@@ -883,14 +955,15 @@ pub fn pread_fd(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
             let mut tmp = alloc::vec![0u8; cap as usize];
             let n = crate::fs::read_at(node, offset, &mut tmp);
             if n == u64::MAX {
-                return u64::MAX;
+                return err(EIO);
             }
             match crate::mem::user_write(VirtAddr::new(ptr), &tmp[..n as usize]) {
                 Some(k) => k as u64,
-                None => u64::MAX,
+                None => err(EFAULT),
             }
         }
-        _ => u64::MAX,
+        FdKind::Closed => err(EBADF),
+        _ => err(EACCES),
     }
 }
 
@@ -899,22 +972,23 @@ pub fn pwrite_fd(fd: u64, ptr: u64, len: u64, offset: u64) -> u64 {
         let s = SCHED.lock();
         let id = match s.current {
             Some(i) => i,
-            None => return u64::MAX,
+            None => return err(EBADF),
         };
         match s.tasks[id as usize].fds.get(fd as usize) {
             Some(e) => *e,
-            None => return u64::MAX,
+            None => return err(EBADF),
         }
     };
     match entry.kind {
         FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
             let data = match crate::mem::user_read(VirtAddr::new(ptr), len as usize) {
                 Some(d) => d,
-                None => return u64::MAX,
+                None => return err(EFAULT),
             };
             crate::fs::write_at(node, offset, &data)
         }
-        _ => u64::MAX,
+        FdKind::Closed => err(EBADF),
+        _ => err(EACCES),
     }
 }
 
@@ -922,7 +996,7 @@ pub fn fd_seek(fd: u64, off: u64, whence: u64) -> u64 {
     let mut s = SCHED.lock();
     let id = match s.current {
         Some(i) => i,
-        None => return u64::MAX,
+        None => return err(EBADF),
     };
     let base = {
         let t = &mut s.tasks[id as usize];
@@ -932,11 +1006,11 @@ pub fn fd_seek(fd: u64, off: u64, whence: u64) -> u64 {
                     0 => off,
                     1 => e.offset.wrapping_add(off),
                     2 => crate::fs::node_size(node).wrapping_add(off),
-                    _ => return u64::MAX,
+                    _ => return err(EINVAL),
                 },
-                _ => return u64::MAX,
+                _ => return err(ESPIPE),
             },
-            None => return u64::MAX,
+            None => return err(EBADF),
         }
     };
     s.tasks[id as usize].fds[fd as usize].offset = base;
@@ -972,7 +1046,7 @@ fn mutex_valid(h: u64) -> bool {
 
 pub fn mutex_lock(h: u64) -> u64 {
     if !mutex_valid(h) {
-        return u64::MAX;
+        return err(EINVAL);
     }
     let pid = current_id();
     if pid == u64::MAX {
@@ -1002,7 +1076,7 @@ pub fn mutex_lock(h: u64) -> u64 {
 
 pub fn mutex_trylock(h: u64) -> u64 {
     if !mutex_valid(h) {
-        return u64::MAX;
+        return err(EINVAL);
     }
     let pid = current_id();
     let mut ms = MUTEXES.lock();
@@ -1016,19 +1090,19 @@ pub fn mutex_trylock(h: u64) -> u64 {
         m.count = 1;
         return 0;
     }
-    u64::MAX
+    err(EAGAIN)
 }
 
 pub fn mutex_unlock(h: u64) -> u64 {
     if !mutex_valid(h) {
-        return u64::MAX;
+        return err(EINVAL);
     }
     let pid = current_id();
     let mut s = SCHED.lock();
     let mut ms = MUTEXES.lock();
     let m = &mut ms[h as usize - 1];
     if m.owner != pid {
-        return u64::MAX;
+        return err(EPERM);
     }
     if m.count > 1 {
         m.count -= 1;
@@ -1068,7 +1142,7 @@ fn sem_valid(h: u64) -> bool {
 
 pub fn sem_wait(h: u64) -> u64 {
     if !sem_valid(h) {
-        return u64::MAX;
+        return err(EINVAL);
     }
     {
         let mut sems = SEMS.lock();
@@ -1089,7 +1163,7 @@ pub fn sem_wait(h: u64) -> u64 {
 
 pub fn sem_post(h: u64) -> u64 {
     if !sem_valid(h) {
-        return u64::MAX;
+        return err(EINVAL);
     }
     let mut s = SCHED.lock();
     if let Some(idx) = (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedSem(h)) {
@@ -1120,7 +1194,7 @@ fn cv_valid(h: u64) -> bool {
 
 pub fn cv_wait(hcv: u64, hsem: u64) -> u64 {
     if !cv_valid(hcv) || !sem_valid(hsem) {
-        return u64::MAX;
+        return err(EINVAL);
     }
     {
         // release the mutex: plain increment, no wake scan - sem waiters
@@ -1139,7 +1213,7 @@ pub fn cv_wait(hcv: u64, hsem: u64) -> u64 {
 
 pub fn cv_signal(hcv: u64) -> u64 {
     if !cv_valid(hcv) {
-        return u64::MAX;
+        return err(EINVAL);
     }
     let mut s = SCHED.lock();
     if let Some(idx) = (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedCv(hcv)) {
@@ -1153,7 +1227,7 @@ pub fn cv_signal(hcv: u64) -> u64 {
 
 pub fn cv_broadcast(hcv: u64) -> u64 {
     if !cv_valid(hcv) {
-        return u64::MAX;
+        return err(EINVAL);
     }
     let mut s = SCHED.lock();
     let mut woken = 0u64;

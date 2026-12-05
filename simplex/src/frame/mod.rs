@@ -185,6 +185,11 @@ extern "x86-interrupt" fn page_fault_handler(frame: InterruptStackFrame, err: Pa
             cr2.as_u64(),
             err
         );
+        let guard_lo = crate::proc::USER_STACK_GUARD;
+        let guard_hi = crate::proc::USER_STACK_TOP - crate::proc::USER_STACK_PAGES * 4096;
+        if cr2.as_u64() >= guard_lo && cr2.as_u64() < guard_hi {
+            log!("stack guard hit (stack overflow) cr2 {:#x}", cr2.as_u64());
+        }
         user_fault(0, cr2.as_u64(), frame.instruction_pointer.as_u64());
     }
     let (p4, _) = x86_64::registers::control::Cr3::read();

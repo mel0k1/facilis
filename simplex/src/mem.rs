@@ -321,6 +321,54 @@ impl AddressSpace {
     }
 }
 
+/// map one user-writable page into a task address space (brk growth)
+pub fn map_user_page(p4: PhysFrame<Size4KiB>, page: Page<Size4KiB>, frame: PhysFrame<Size4KiB>) {
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE;
+    {
+        let mut fa = FRAMES.lock();
+        tables::map_at(p4, page, frame, true, flags, &mut *fa);
+    }
+    x86_64::instructions::tlb::flush(page.start_address());
+}
+
+/// clear one user page mapping, returning its frame (brk shrink)
+pub fn unmap_user_page(
+    p4: PhysFrame<Size4KiB>,
+    page: Page<Size4KiB>,
+) -> Option<PhysFrame<Size4KiB>> {
+    let t4 = tables::ptable(p4.start_address());
+    let e4 = &t4[page.p4_index()];
+    if !present(e4) {
+        return None;
+    }
+    let t3 = tables::ptable(entry_frame(e4).start_address());
+    let e3 = &t3[page.p3_index()];
+    if !present(e3) {
+        return None;
+    }
+    let t2 = tables::ptable(entry_frame(e3).start_address());
+    let e2 = &t2[page.p2_index()];
+    if !present(e2) {
+        return None;
+    }
+    let t1 = tables::ptable(entry_frame(e2).start_address());
+    let e1 = &t1[page.p1_index()];
+    if !present(e1) {
+        return None;
+    }
+    let frame = entry_frame(e1);
+    t1[page.p1_index()].set_unused();
+    x86_64::instructions::tlb::flush(page.start_address());
+    Some(frame)
+}
+
+pub fn release_frame(f: PhysFrame<Size4KiB>) {
+    FRAMES.lock().release(f);
+}
+
 pub fn base_cr3() -> Option<PhysFrame<Size4KiB>> {
     *ROOT.lock()
 }

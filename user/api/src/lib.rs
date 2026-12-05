@@ -46,6 +46,7 @@ pub const SYS_MKDIR: u64 = 83;
 pub const SYS_RMDIR: u64 = 84;
 pub const SYS_LINK: u64 = 86;
 pub const SYS_UNLINK: u64 = 87;
+pub const SYS_BRK: u64 = 12;
 
 pub const FABI: u64 = 4096;
 pub const F_SPAWN: u64 = FABI;
@@ -155,7 +156,62 @@ fn sys6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
             options(nostack)
         );
     }
+    // errno convention: kernel returns negated posix codes; userland sees
+    // -1 (u64::MAX) with the exact reason left in errno
+    if (ret as i64) < 0 && ret != u64::MAX {
+        set_errno((-(ret as i64)) as i32);
+        return u64::MAX;
+    }
     ret
+}
+
+pub const EPERM: i32 = 1;
+pub const ENOENT: i32 = 2;
+pub const ESRCH: i32 = 3;
+pub const EIO: i32 = 5;
+pub const EBADF: i32 = 9;
+pub const ECHILD: i32 = 10;
+pub const EAGAIN: i32 = 11;
+pub const ENOMEM: i32 = 12;
+pub const EACCES: i32 = 13;
+pub const EFAULT: i32 = 14;
+pub const EEXIST: i32 = 17;
+pub const EINVAL: i32 = 22;
+pub const ESPIPE: i32 = 29;
+pub const EPIPE: i32 = 32;
+
+static mut ERRNO: i32 = 0;
+
+pub fn errno() -> i32 {
+    unsafe { core::ptr::addr_of!(ERRNO).read() }
+}
+
+pub fn set_errno(e: i32) {
+    unsafe { core::ptr::addr_of_mut!(ERRNO).write(e) }
+}
+
+pub fn is_err(r: u64) -> bool {
+    r == u64::MAX
+}
+
+pub fn strerror(e: i32) -> &'static str {
+    match e {
+        EPERM => "Permission denied",
+        ENOENT => "No such file or directory",
+        ESRCH => "No such process",
+        EIO => "I/O error",
+        EBADF => "Bad file descriptor",
+        ECHILD => "No child processes",
+        EAGAIN => "Resource temporarily unavailable",
+        ENOMEM => "Cannot allocate memory",
+        EACCES => "Permission denied",
+        EFAULT => "Bad address",
+        EEXIST => "File exists",
+        EINVAL => "Invalid argument",
+        ESPIPE => "Illegal seek",
+        EPIPE => "Broken pipe",
+        _ => "Unknown error",
+    }
 }
 
 fn sys3(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
@@ -498,6 +554,115 @@ pub fn exit(code: u64) -> ! {
             options(noreturn, nostack)
         );
     }
+}
+
+pub const HEAP_START: u64 = 0x5000_0000;
+pub const HEAP_LIMIT: u64 = HEAP_START + 2 * 1024 * 1024;
+const HDR_SZ: u64 = 16;
+
+pub fn brk(addr: u64) -> u64 {
+    sys3(SYS_BRK, addr, 0, 0)
+}
+
+/// classic sbrk: negative/positive delta, returns the old break
+pub fn sbrk(n: i64) -> i64 {
+    let cur = brk(0);
+    if n == 0 {
+        return cur as i64;
+    }
+    let new = (cur as i64).wrapping_add(n);
+    if brk(new as u64) == new as u64 {
+        cur as i64
+    } else {
+        -1
+    }
+}
+
+// first-fit allocator over the brk region; 16-byte header {size, free},
+// forward coalescing on free, blocks split when the remainder is usable
+unsafe fn rd_hdr(p: u64) -> (u64, u64) {
+    let q = p as *const u64;
+    (*q, *q.add(1))
+}
+
+unsafe fn wr_hdr(p: u64, size: u64, free: u64) {
+    let q = p as *mut u64;
+    q.write(size);
+    q.add(1).write(free);
+}
+
+pub fn malloc(sz: u64) -> *mut u8 {
+    let need = (sz + 15) & !15;
+    let mut cur = HEAP_START;
+    let t = brk(0);
+    while cur + HDR_SZ <= t {
+        let (size, free) = unsafe { rd_hdr(cur) };
+        if free == 1 && size >= need {
+            if size >= need + HDR_SZ + 16 {
+                unsafe { wr_hdr(cur + HDR_SZ + need, size - need - HDR_SZ, 1) };
+                unsafe { wr_hdr(cur, need, 0) };
+            } else {
+                unsafe { wr_hdr(cur, size, 0) };
+            }
+            return (cur + HDR_SZ) as *mut u8;
+        }
+        cur = cur.wrapping_add(HDR_SZ.wrapping_add(size));
+        if cur < HEAP_START {
+            break;
+        }
+    }
+    if cur.wrapping_add(HDR_SZ.wrapping_add(need)) > HEAP_LIMIT {
+        return core::ptr::null_mut();
+    }
+    let new_top = (cur + HDR_SZ + need + 4095) & !4095;
+    if brk(new_top) != new_top {
+        return core::ptr::null_mut();
+    }
+    unsafe { wr_hdr(cur, need, 0) };
+    let rem = new_top - (cur + HDR_SZ + need);
+    if rem >= HDR_SZ + 16 {
+        unsafe { wr_hdr(cur + HDR_SZ + need, rem - HDR_SZ, 1) };
+    }
+    (cur + HDR_SZ) as *mut u8
+}
+
+pub fn free(p: *mut u8) {
+    let pa = p as u64;
+    if pa <= HEAP_START || pa >= HEAP_LIMIT {
+        return;
+    }
+    let cur = pa - HDR_SZ;
+    let (size, _) = unsafe { rd_hdr(cur) };
+    if size == 0 || size > HEAP_LIMIT - HEAP_START {
+        return;
+    }
+    unsafe { wr_hdr(cur, size, 1) };
+    let mut c = cur;
+    loop {
+        let t = brk(0);
+        let (sz, _) = unsafe { rd_hdr(c) };
+        let nxt = c + HDR_SZ + sz;
+        if nxt + HDR_SZ > t {
+            break;
+        }
+        let (nsz, nfr) = unsafe { rd_hdr(nxt) };
+        if nfr != 1 {
+            break;
+        }
+        unsafe { wr_hdr(c, sz + HDR_SZ + nsz, 1) };
+    }
+}
+
+pub fn calloc(n: u64, sz: u64) -> *mut u8 {
+    let total = match n.checked_mul(sz) {
+        Some(v) => v,
+        None => return core::ptr::null_mut(),
+    };
+    let p = malloc(total);
+    if !p.is_null() {
+        unsafe { core::ptr::write_bytes(p, 0, total as usize) };
+    }
+    p
 }
 
 #[panic_handler]

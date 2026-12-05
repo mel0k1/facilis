@@ -26,6 +26,7 @@ const SYS_MKDIR: u64 = 83;
 const SYS_RMDIR: u64 = 84;
 const SYS_LINK: u64 = 86;
 const SYS_UNLINK: u64 = 87;
+const SYS_BRK: u64 = 12;
 
 const F_SPAWN: u64 = FABI;
 const F_SPAWNE: u64 = FABI + 1;
@@ -59,9 +60,9 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.10.0";
-pub const LINUX_SYSCALLS: u64 = 18;
-pub const FACILIS_SYSCALLS: u64 = 27;
+pub const VERSION: &str = "0.11.0";
+pub const LINUX_SYSCALLS: u64 = 19;
+pub const FACILIS_SYSCALLS: u64 = 28;
 
 struct NoPreempt;
 
@@ -109,6 +110,7 @@ extern "sysv64" fn syscall_dispatch(
         SYS_RMDIR => sys_rmdir(a1),
         SYS_LINK => sys_link(a1, a2),
         SYS_UNLINK => sys_unlink(a1),
+        SYS_BRK => proc::sys_brk(a1),
         F_SPAWN => sys_spawn(a1, a2),
         F_SPAWNE => sys_spawnex(a1, a2, a3),
         F_SPAWNIN => {
@@ -265,7 +267,7 @@ fn sys_wait(target: u64) -> u64 {
     }
     match proc::wait(target, current) {
         Ok(code) => code,
-        Err(()) => ERR,
+        Err(code) => code,
     }
 }
 

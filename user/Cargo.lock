@@ -66,6 +66,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-err"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
 name = "facilis-fdump"
 version = "0.1.0"
 dependencies = [
@@ -81,6 +88,13 @@ dependencies = [
 
 [[package]]
 name = "facilis-gen"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-heap"
 version = "0.1.0"
 dependencies = [
  "simplex-api",
@@ -172,6 +186,13 @@ dependencies = [
 
 [[package]]
 name = "facilis-slots"
+version = "0.1.0"
+dependencies = [
+ "simplex-api",
+]
+
+[[package]]
+name = "facilis-smash"
 version = "0.1.0"
 dependencies = [
  "simplex-api",
