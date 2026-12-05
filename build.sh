@@ -12,7 +12,7 @@ for prog in init fetch hello clock shell gen sum fdump probe ls cat mkfile count
 done
 # cworld: first C program, gcc freestanding against the cward staticlib
 CW=$ROOT/user/target/x86_64-facilis/release/libcward.a
-gcc -O2 -ffreestanding -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -fno-pie -c user/cworld/cworld.c -o user/cworld/cworld.o
+gcc -O2 -ffreestanding -fno-stack-protector -fno-builtin -fno-asynchronous-unwind-tables -fno-pie -fcf-protection=none -mgeneral-regs-only -c user/cworld/cworld.c -o user/cworld/cworld.o
 gcc -nostdlib -static -no-pie -Wl,-T,user/link.ld -Wl,--build-id=none -o simplex/embed/cworld user/cworld/cworld.o $CW
 
 (cd simplex && RUSTFLAGS="-Z unstable-options" cargo build)

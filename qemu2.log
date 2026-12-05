@@ -1,0 +1,99 @@
+INFO : Framebuffer info: FrameBufferInfo { byte_len: 2764800, width: 1280, height: 720, pixel_format: Bgr, bytes_per_pixel: 3, stride: 1280 }
+INFO : 4th Stage
+INFO : BiosInfo { stage_4: Region { start: 130000, len: 24b60 }, kernel: Region { start: 1000000, len: 290158 }, ramdisk: Region { start: 1291000, len: 0 }, config_file: Region { start: 1291000, len: 0 }, last_used_addr: 1290fff, framebuffer: BiosFramebufferInfo { region: Region { start: fd000000, len: 2a3000 }, width: 500, height: 2d0, bytes_per_pixel: 3, stride: 500, pixel_format: Bgr }, memory_map_addr: 122a0, memory_map_len: 7 }
+INFO : BIOS boot
+INFO : Elf file loaded at Pointer {
+    addr: 0x0000000001000000,
+    metadata: 2687320,
+}
+INFO : virtual_address_offset: 0x0
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(4), offset: 0, virtual_addr: 200000, physical_addr: 200000, file_size: c5bc, mem_size: c5bc, align: 1000 })
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(5), offset: c5c0, virtual_addr: 20d5c0, physical_addr: 20d5c0, file_size: 56df9, mem_size: 56df9, align: 1000 })
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 633c0, virtual_addr: 2653c0, physical_addr: 2653c0, file_size: 7c30, mem_size: 7c40, align: 1000 })
+INFO : Mapping bss section
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 6aff0, virtual_addr: 26dff0, physical_addr: 26dff0, file_size: 129c, mem_size: 2b620, align: 1000 })
+INFO : Mapping bss section
+INFO : Entry point at: 0x20de70
+INFO : Creating GDT at PhysAddr(0x12d9000)
+INFO : Map framebuffer
+INFO : Map physical memory
+INFO : Allocate bootinfo
+INFO : Create Memory Map
+INFO : Create bootinfo
+INFO : Jumping to kernel entry point at VirtAddr(0x20de70)
+[simplex] simplex framekernel boot
+[simplex] frames ready
+[simplex] frames ready
+[simplex] protection ready
+[simplex] heap ready
+[simplex] timers ready
+[simplex] ata ready
+[simplex] fs: 4 dirs, 40 files
+[simplex] starting init
+facilis init: starting fetch
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                    .@@@%.                   =%#                                
+                    .%@@@@#               =%@@@%                                
+                     :@@@@@%-           -%@@@@@+                                
+                     .#@@@@@@#######**#%@@@@@@@             #+                  
+                      -@@@@@@@@@@@@@@@@@@@@@@@            #@@@@@@%.             
+                      :%@@@@@@@@@@@@@@@@@@@@@:         .*@@**+-:=**@*           
+                      .*@@@=-+@@@@@@@@@@@@@@-         *@@+.        .#+          
+                      .*@@    +@@@@@@@@@@@@@-        @@*            -%-         
+                      -%@@    +@@@@@+  #@@@+        *@+      .:     -@+.        
+                      -@@@@@@@@@@@@@@@@@@@@=       =%@      =@@@@@  -@*.        
+                      .:=%@@@@@@@@@@@@@@@@@=       #@@      @+ .#*  :#:         
+                           +%@@@@@@@%%%%@%=        #@@     -@:     :@+          
+                             .*@@.                 #@@#     +%====@@+           
+                              =%@                  .%@%:     .:-#@@:            
+                              +@@                    %@*.                       
+                              +@@                     +@*.                      
+                              +@@#                    .+@#.                     
+                              +@@@+                     =@@.                    
+                              +@@@@*.                    +@@#                   
+                             =@@@@@@%+.                   =@@%-                 
+                            :%@@@@@@@@@%.                  .@@@=                
+                             -%@@@@@@@@@@@*.                .@@@%.              
+                              -%@@@@@@@@@@@@#=               :@@@:              
+                               +@@@@@@@@@@@@@@#              :%@@:              
+                                %@@@@@@@@@@@@@@%.            :%@#.              
+                                %@%@@@@@@@@@@@@@%=           :@@-               
+                                %@ .*@@@@@@@@@@@@%:         .%@+                
+                                 @  -%@@@@@@@@@@@@+.        @@*                 
+                                %* .:#@@@@@@@@@@@@@%-    .#@@%:                 
+                               *@@@@@@@@@@@@@@@@@@@@@@#*#@@@=                   
+                             -%@@@@@@@@@@@@@@@@@@@@@@@@#:..                     
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+os       facilis 0.12.0
+kernel   simplex 0.12.0
+arch     x86_64
+abi      linux 26 + facilis 28 (base 4096)
+uptime   40 ms
+cache: 0 hits, 69 misses, 0 flushes
+facilis init: fetch exited with 0
+facilis init: spawn hello
+hello: facilis userland alive
+hello: pid 2
+facilis init: hello exited with 0
+facilis init: spawn clock
+2026-12-05 14:26:26
+2026-12-05 14:26:27
+facilis init: clock exited with 0
+facilis init: spawn shell
+facilis shell ready
+> cworld
+cworld: hello from C on facilis
+cworld: malloc wr/rd ok
+cworld: openat read 64 bytes
+cworld: open /nope errno=2 (No such file or directory)
+cworld: uptime 10.30s, pid 5
+cworld: ok
+[shell] exit 0
+> 
