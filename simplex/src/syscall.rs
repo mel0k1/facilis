@@ -85,7 +85,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.33.3";
+pub const VERSION: &str = "0.33.4";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 40;
 
@@ -266,6 +266,9 @@ fn sys_pipe(buf: u64) -> u64 {
 
 fn sys_nanosleep(ts: u64) -> u64 {
     if ts == 0 {
+        return ERR;
+    }
+    if proc::has_pending_blocker() {
         return ERR;
     }
     let raw = match mem::user_read(ts, 16) {

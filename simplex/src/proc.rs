@@ -239,6 +239,18 @@ pub fn fifo_open_reset(h: u64) {
     ps[(h - 1) as usize].eof = false;
 }
 
+pub fn has_pending_blocker() -> bool {
+    let s = SCHED.lock();
+    match s.current {
+        Some(i) => {
+            let t = &s.tasks[i as usize];
+            let cont = 1u64 << SIGCONT;
+            t.pending & !cont != 0
+        }
+        None => false,
+    }
+}
+
 pub fn sys_getppid() -> u64 {
     let s = SCHED.lock();
     match s.current {

@@ -1457,7 +1457,7 @@ pub fn open(path: &[u8], flags: u64) -> Option<(usize, u8)> {
         Some(node) => {
             let ok = {
                 let tree = TREE.lock();
-                matches!(tree[node].kind, KIND_FILE | KIND_PSEUDO)
+                matches!(tree[node].kind, KIND_FILE | KIND_PSEUDO | KIND_FIFO)
             };
             if !ok {
                 return None;

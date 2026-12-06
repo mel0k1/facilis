@@ -101,8 +101,9 @@ pub extern "C" fn _start() -> ! {
 
     let c2 = fork();
     if c2 == 0 {
-        sleep(2000);
-        exit(0)
+        loop {
+            sleep(200);
+        }
     }
     sleep(100);
     let plen = path_of(&mut pb, b"/proc/", c2);
