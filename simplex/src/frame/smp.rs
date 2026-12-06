@@ -48,10 +48,12 @@ core::arch::global_asm!(
     "mov ecx, 0xC0000080",
     "rdmsr",
     "or eax, 0x100",
+    "or eax, 0x800",
     "wrmsr",
     "mov word ptr [0x9000], 5",
     "mov eax, cr0",
     "or eax, 0x80000000",
+    "and eax, 0x9FFFFFFF",
     "mov cr0, eax",
     "mov word ptr [0x9000], 6",
     "tramp_far2:",
@@ -112,7 +114,7 @@ static mut AP_STACK: [u8; 16384] = [0; 16384];
 extern "sysv64" fn ap_main(_idx: u64) -> ! {
     // no log here: the serial lock's atomics crash the AP's first kernel run
     unsafe {
-        (core::ptr::addr_of_mut!(ONLINE) as *mut u32).write_volatile(1);
+        core::ptr::write_volatile(core::ptr::addr_of!(ONLINE) as *mut u32, 1);
     }
     loop {
         x86_64::instructions::interrupts::disable();
@@ -303,11 +305,6 @@ fn spin_ms(ms: u64) {
 
 pub fn init() {
     crate::frame::mem::reserve_frames(0x8000, 2);
-    let dbg = find_rsdp();
-    match dbg {
-        Some(p) => crate::log!("smp: rsdp at {:#x} rev {}", p, read8(p + 15)),
-        None => crate::log!("smp: rsdp NOT FOUND"),
-    }
     let targets = madt_targets();
     if targets.is_empty() {
         crate::log!("smp: aps=1 online=1");
@@ -315,9 +312,7 @@ pub fn init() {
     }
     crate::log!("smp: madt targets {:?}", targets);
     let base = lapic_base();
-    crate::log!("smp: lapic base {:#x}", base);
     let bsp_id = (read32(base + 0x20) >> 24) & 0xFF;
-    crate::log!("smp: bsp id {}", bsp_id);
     let targets: Vec<u8> = targets.into_iter().filter(|t| *t != bsp_id as u8).collect();
     let total = targets.len() + 1;
     if targets.is_empty() {
@@ -344,8 +339,8 @@ pub fn init() {
     let off = |sym: u64| -> u64 { sym - start_v };
     let patch32 = |phys: u64, val: u32| unsafe {
         let q = tables::phys_to_virt(PhysAddr::new(phys)).as_u64() as *mut u16;
-        q.write_volatile(val as u16);
-        q.add(1).write_volatile((val >> 16) as u16);
+        q.write_unaligned(val as u16);
+        q.add(1).write_unaligned((val >> 16) as u16);
     };
     let far1 = unsafe { &tramp_far1 as *const u8 as u64 };
     let far2 = unsafe { &tramp_far2 as *const u8 as u64 };
@@ -354,7 +349,6 @@ pub fn init() {
     patch32(0x8000 + off(far1) + 2, (0x8000 + off(pm32)) as u32);
     patch32(0x8000 + off(far2) + 1, (0x8000 + off(lm64)) as u32);
     x86_64::instructions::interrupts::enable();
-    crate::log!("smp: irq on");
     let (start_v, end_v) = unsafe {
         (
             &smp_tramp_start as *const u8 as u64,
@@ -398,11 +392,6 @@ pub fn init() {
         (tables::phys_to_virt(PhysAddr::new(slot_off(idt_desc))).as_u64() as *mut u16)
             .write_volatile(lim);
     }
-    crate::log!("smp: slots done");
-    let rd = |a: u64| -> u64 {
-        unsafe { (tables::phys_to_virt(PhysAddr::new(a)).as_u64() as *const u64).read_volatile() }
-    };
-    crate::log!("smp: slots f0/f8/100/108: {} {} {} {}", rd(0x80F0), rd(0x80F8), rd(0x8100), rd(0x8108));
     // trampoline GDT: null, code32 (sel 8), data (sel 16), code64 (sel 24)
     write64(0x8400, 0);
     write64(0x8408, 0x00CF9A000000FFFF);
@@ -416,19 +405,12 @@ pub fn init() {
         dp.add(1).write_volatile(0);
     }
     write64(0x8428, p4.start_address().as_u64());
-    crate::log!("smp: tramp gdt/cr3 written, sending init-sipi");
-    crate::log!("smp: sipi start");
     for (i, t) in targets.iter().enumerate() {
         write32(base + 0x310, (*t as u32) << 24);
         write32(base + 0x300, 0x00004500);
         spin_ms(10);
-        crate::log!("smp: init sent to {}", t);
         write32(base + 0x310, (*t as u32) << 24);
-        crate::log!("smp: dest written {}", t);
         write32(base + 0x300, 0x00004600 | 0x8);
-        crate::log!("smp: sipi write done online={}", unsafe {
-            (core::ptr::addr_of!(ONLINE) as *const u32).read_volatile()
-        });
         spin_ms(2);
         if unsafe { (core::ptr::addr_of!(ONLINE) as *const u32).read_volatile() } as usize <= i {
             write32(base + 0x310, (*t as u32) << 24);
@@ -437,12 +419,6 @@ pub fn init() {
         }
     }
     spin_ms(100);
-    crate::log!("smp: final check magic={:x}", unsafe {
-        (tables::phys_to_virt(PhysAddr::new(0x9100)).as_u64() as *const u64).read_volatile()
-    });
-    let mk = unsafe {
-        (tables::phys_to_virt(PhysAddr::new(0x9000)).as_u64() as *const u16).read_volatile()
-    };
     let online = 1 + unsafe { (core::ptr::addr_of!(ONLINE) as *const u32).read_volatile() } as usize;
-    crate::log!("smp: aps={} online={} marker={}", total, online, mk);
+    crate::log!("smp: aps={} online={}", total, online);
 }
