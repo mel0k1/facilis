@@ -26,6 +26,8 @@ try:
 except socket.timeout:
     pass
 time.sleep(6)
+type_keys(s, list("umnt") + ["ret"])
+time.sleep(6)
 type_keys(s, list("rt") + ["ret"])
 time.sleep(5)
 type_keys(s, list("ttin") + ["ret"])

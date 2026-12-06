@@ -38,6 +38,7 @@ struct Node {
     children: Vec<usize>,
     freed: bool,
     pseudo: u32,
+    mounted: bool,
 }
 
 static TREE: Mutex<Vec<Node>> = Mutex::new(Vec::new());
@@ -110,6 +111,7 @@ impl PseudoFile for Zero {
 }
 
 static PSEUDO: Mutex<Vec<Box<dyn PseudoFile>>> = Mutex::new(Vec::new());
+static SHADOW: Mutex<Vec<(usize, Vec<usize>)>> = Mutex::new(Vec::new());
 static FATS: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
 static FAT_LBAS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static DATA_STARTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -504,6 +506,7 @@ fn add_dir_children(dir_idx: usize, c: u32, dev: u8, depth: usize, stats: &mut (
                 children: Vec::new(),
                 freed: false,
                 pseudo: 0,
+                mounted: false,
             });
             tree[dir_idx].children.push(idx);
         }
@@ -589,6 +592,7 @@ pub fn init() -> bool {
             children: Vec::new(),
             freed: false,
             pseudo: 0,
+            mounted: false,
         });
     }
     if !add_dir_children(0, root_cluster, 0, 1, &mut stats) {
@@ -632,6 +636,7 @@ pub fn mount_pseudo(path: &[u8], entries: Vec<(&'static str, Box<dyn PseudoFile>
             children: Vec::new(),
             freed: false,
             pseudo: idx,
+            mounted: false,
         });
         let child = tree.len() - 1;
         tree[node].children.push(child);
@@ -688,17 +693,25 @@ pub fn mount_dev(dev: usize, path: &[u8]) -> bool {
         Some(n) => n,
         None => return false,
     };
-    let (kind, empty) = {
+    let (kind, children) = {
         let tree = TREE.lock();
-        (tree[node].kind, tree[node].children.is_empty())
+        (tree[node].kind, tree[node].children.clone())
     };
-    if kind != KIND_DIR || !empty {
+    if kind != KIND_DIR || !children.is_empty() && SHADOW.lock().iter().any(|(n, _)| *n == node) {
         return false;
     }
     let root_cluster = match init_device(dev) {
         Some(r) => r,
         None => return false,
     };
+    if !children.is_empty() {
+        SHADOW.lock().push((node, children));
+    }
+    {
+        let mut tree = TREE.lock();
+        tree[node].children.clear();
+        tree[node].mounted = true;
+    }
     let mut stats = (0u32, 0u32);
     if !add_dir_children(node, root_cluster, dev as u8, 1, &mut stats) {
         return false;
@@ -711,6 +724,60 @@ pub fn mount_dev(dev: usize, path: &[u8]) -> bool {
         stats.1
     );
     true
+}
+
+fn is_in_subtree(root: usize, node: usize) -> bool {
+    if root == node {
+        return true;
+    }
+    let mut cur = node;
+    let tree = TREE.lock();
+    for _ in 0..64 {
+        if cur == 0 {
+            return false;
+        }
+        cur = tree[cur].parent;
+        if cur == root {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn umount(path: &[u8], open_files: &[usize]) -> u64 {
+    let node = match resolve_dir(path) {
+        Some(n) => n,
+        None => return crate::proc::err(crate::proc::ENOENT),
+    };
+    let (kind, mounted) = {
+        let tree = TREE.lock();
+        (tree[node].kind, tree[node].mounted)
+    };
+    if kind != KIND_DIR || !mounted {
+        return crate::proc::err(crate::proc::EINVAL);
+    }
+    for &f in open_files {
+        if is_in_subtree(node, f) {
+            return crate::proc::err(crate::proc::EBUSY);
+        }
+    }
+    let shadow = {
+        let mut sh = SHADOW.lock();
+        match sh.iter().position(|(n, _)| *n == node) {
+            Some(i) => sh.remove(i).1,
+            None => Vec::new(),
+        }
+    };
+    {
+        let mut tree = TREE.lock();
+        tree[node].children = shadow;
+        tree[node].mounted = false;
+    }
+    log!(
+        "fs: umounted {}",
+        core::str::from_utf8(path).unwrap_or("?")
+    );
+    0
 }
 
 pub fn lookup(path: &[u8]) -> Option<usize> {
@@ -1030,6 +1097,7 @@ pub fn link(old: &[u8], new: &[u8]) -> bool {
         children: Vec::new(),
         freed: false,
         pseudo: 0,
+        mounted: false,
     });
     let idx = tree.len() - 1;
     tree[ndir].children.push(idx);
@@ -1220,6 +1288,7 @@ fn create_node(parent: usize, name: &[u8; 16], kind: u8) -> Option<usize> {
         children: Vec::new(),
         freed: false,
         pseudo: 0,
+        mounted: false,
     });
     let new_idx = tree.len() - 1;
     tree[parent].children.push(new_idx);

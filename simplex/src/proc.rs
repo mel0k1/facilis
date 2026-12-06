@@ -112,6 +112,7 @@ pub const ENOMEM: i64 = 12;
 pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
 pub const EEXIST: i64 = 17;
+pub const EBUSY: i64 = 16;
 pub const EINVAL: i64 = 22;
 pub const ESPIPE: i64 = 29;
 pub const EPIPE: i64 = 32;
@@ -137,6 +138,28 @@ pub fn sys_setpgid(pid: u64, pgid: u64) -> u64 {
     }
     s.tasks[slot].pgid = new;
     0
+}
+
+pub fn sys_umount(ptr: u64, len: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return err(EINVAL);
+    }
+    let path = match crate::frame::mem::user_read(ptr, len as usize) {
+        Some(p) => p,
+        None => return err(EFAULT),
+    };
+    let mut open_files: Vec<usize> = Vec::new();
+    {
+        let s = SCHED.lock();
+        for t in &s.tasks {
+            for e in &t.fds {
+                if let FdKind::File(n) = e.kind {
+                    open_files.push(n);
+                }
+            }
+        }
+    }
+    crate::fs::umount(&path, &open_files)
 }
 
 pub fn sys_getpgid(pid: u64) -> u64 {

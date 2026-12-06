@@ -10,7 +10,7 @@ const FAT_ENTRIES: u64 = FAT_SECTORS * 128;
 const DATA_START: u64 = FAT_LBA + FAT_SECTORS;
 const SECTOR: u64 = 512;
 const EOC: u32 = 0xFFFF_FFFF;
-const MOTD: &[u8] = b"welcome to facilis 0.27.0\n";
+const MOTD: &[u8] = b"welcome to facilis 0.28.0\n";
 
 struct FileNode {
     name: [u8; 16],
