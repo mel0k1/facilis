@@ -496,7 +496,7 @@ pub fn boot() -> ! {
 pub fn fault_kill(kind: u64, cr2: u64, rip: u64) -> ! {
     let pid = current_id();
     let (code, what) = match kind {
-        0 => (139u64, "page fault"),
+        0 => (139u64, "user page fault"),
         2 => (132u64, "undefined instruction"),
         _ => (135u64, "general protection fault"),
     };
@@ -568,7 +568,11 @@ pub fn sigint_all() {
         }
         s.tasks[i].pendingq.push_back(SIGINT);
         s.tasks[i].pending |= 1u64 << SIGINT;
-        wake_sig_locked(&mut s, i, SIGINT);
+        if matches!(s.tasks[i].state, State::BlockedKey | State::Sleeping(_)) {
+            set_rax(s.tasks[i].saved_rsp, err(EINTR));
+            s.tasks[i].state = State::Ready;
+            s.ready.push_back(i as u64);
+        }
     }
 }
 
