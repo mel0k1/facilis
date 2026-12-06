@@ -216,7 +216,19 @@ fn open_proc_status(pid: u64) -> u64 {
     for i in 0..n {
         p.push(tmp[n - 1 - i]);
     }
-    fd_open(&p, crate::fs::MODE_RDONLY)
+    let (node, rights) = match crate::fs::open(&p, crate::fs::MODE_RDONLY) {
+        Some(v) => v,
+        None => return err(ENOENT),
+    };
+    let mut s = SCHED.lock();
+    let id = match s.current {
+        Some(i) => i,
+        None => return err(EBADF),
+    };
+    let fd = s.tasks[id as usize].alloc_fd();
+    s.tasks[id as usize].fds[fd as usize] =
+        FdEntry { kind: FdKind::File(node), rights, offset: 0 };
+    fd
 }
 
 pub fn fifo_open_reset(h: u64) {
