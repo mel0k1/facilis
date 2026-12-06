@@ -24,7 +24,7 @@ core::arch::global_asm!(
     "mov eax, cr0",
     "or eax, 1",
     "mov cr0, eax",
-    ".byte 0xEA",
+    ".byte 0x66, 0xEA",
     ".long tramp_pm32",
     ".word 8",
     "tramp_pm32:",
@@ -75,6 +75,7 @@ core::arch::global_asm!(
     ".quad 0",
     "tramp_ap_slot:",
     ".quad 0",
+    ".balign 8",
     "tramp_idt_desc:",
     ".word 0",
     ".quad 0",
@@ -289,15 +290,17 @@ pub fn init() {
         None => crate::log!("smp: rsdp NOT FOUND"),
     }
     let targets = madt_targets();
-    let total = targets.len() + 1;
     if targets.is_empty() {
         crate::log!("smp: aps=1 online=1");
         return;
     }
     crate::log!("smp: madt targets {:?}", targets);
     let base = lapic_base();
+    crate::log!("smp: lapic base {:#x}", base);
     let bsp_id = (read32(base + 0x20) >> 24) & 0xFF;
+    crate::log!("smp: bsp id {}", bsp_id);
     let targets: Vec<u8> = targets.into_iter().filter(|t| *t != bsp_id as u8).collect();
+    let total = targets.len() + 1;
     if targets.is_empty() {
         crate::log!("smp: aps={} online=1", total);
         return;
@@ -318,6 +321,15 @@ pub fn init() {
         }
         i += 1;
     }
+    x86_64::instructions::interrupts::enable();
+    crate::log!("smp: irq on");
+    let (start_v, end_v) = unsafe {
+        (
+            &smp_tramp_start as *const u8 as u64,
+            &smp_tramp_end as *const u8 as u64,
+        )
+    };
+    let size = end_v - start_v;
     let (p4, _) = Cr3::read();
     for i in 0..2 {
         let v = VirtAddr::new(0x8000 + i * 4096);
@@ -343,21 +355,37 @@ pub fn init() {
     }
     write64(slot_off(entry_slot), ap_main as u64);
     write64(slot_off(ap_slot), 0);
-    write64(slot_off(idt_desc) + 2, crate::frame::idt_base());
-    write32(slot_off(idt_desc), crate::frame::idt_limit() as u32);
+    let ib = crate::frame::idt_base();
+    for i in 0..4u64 {
+        let half = ((ib >> (i * 16)) & 0xFFFF) as u16;
+        unsafe {
+            (tables::phys_to_virt(PhysAddr::new(slot_off(idt_desc) + 2 + i * 2)).as_u64()
+                as *mut u16)
+                .write_volatile(half);
+        }
+    }
+    let lim = crate::frame::idt_limit() as u16;
+    unsafe {
+        (tables::phys_to_virt(PhysAddr::new(slot_off(idt_desc))).as_u64() as *mut u16)
+            .write_volatile(lim);
+    }
+    crate::log!("smp: slots done");
     let (gb, gl) = crate::frame::kernel_gdt_desc();
     write64(0x8100, (gb << 16) | gl as u64);
     write32(0x8108, p4.start_address().as_u64() as u32);
+    crate::log!("smp: gdt/pml4 written, sending init-sipi");
+    crate::log!("smp: sipi start");
     for (i, t) in targets.iter().enumerate() {
         write32(base + 0x310, (*t as u32) << 24);
         write32(base + 0x300, 0x00004500);
         spin_ms(10);
+        crate::log!("smp: init sent to {}", t);
         write32(base + 0x310, (*t as u32) << 24);
-        write32(base + 0x300, 0x00004600 | 0x80);
+        write32(base + 0x300, 0x00004600 | 0x8);
         spin_ms(2);
         if ONLINE.load(Ordering::Relaxed) as usize <= i {
             write32(base + 0x310, (*t as u32) << 24);
-            write32(base + 0x300, 0x00004600 | 0x80);
+            write32(base + 0x300, 0x00004600 | 0x8);
             spin_ms(10);
         }
     }

@@ -518,6 +518,10 @@ pub fn schedule_switch() {
                 let mut s = SCHED.lock();
                 let alive = s.tasks.iter().any(|t| !matches!(t.state, State::Done(_)));
                 if !alive {
+                    if s.tasks.is_empty() {
+                        drop(s);
+                        return;
+                    }
                     drop(s);
                     frame::halt("no runnable tasks, halting");
                 }
