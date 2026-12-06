@@ -271,12 +271,6 @@ pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
     let rip = unsafe { ctx_read(saved_rsp, 15) };
     let cr2 = Cr2::read().map(|a| a.as_u64()).unwrap_or(0);
     if cs == user_cs() {
-        log!(
-            "user page fault at {:#x} cr2 {:#x} err {}",
-            rip,
-            cr2,
-            err
-        );
         let guard_lo = crate::proc::USER_STACK_GUARD;
         let guard_hi = crate::proc::USER_STACK_TOP - crate::proc::USER_STACK_PAGES * 4096;
         if cr2 >= guard_lo && cr2 < guard_hi {
@@ -285,6 +279,12 @@ pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
         if fault_hook(0, err, cr2, rip, saved_rsp) {
             return;
         }
+        log!(
+            "user page fault at {:#x} cr2 {:#x} err {}",
+            rip,
+            cr2,
+            err
+        );
         halt("fault hook returned");
     }
     let (p4, _) = x86_64::registers::control::Cr3::read();
