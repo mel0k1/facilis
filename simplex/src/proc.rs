@@ -231,6 +231,7 @@ pub struct Task {
     mmap_next: u64,
     pgid: u64,
     sid: u64,
+    shared: Vec<(u64, u64)>,
     pending: u64,
     pendingq: VecDeque<u64>,
     rtq: VecDeque<(u64, u64)>,
@@ -525,6 +526,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         mmap_next: MMAP_BASE,
         pgid: 0,
         sid: 0,
+        shared: Vec::new(),
         pending: 0,
         pendingq: VecDeque::new(),
         rtq: VecDeque::new(),
@@ -815,7 +817,8 @@ pub fn fork_current() -> u64 {
     };
     let child_id = s.next_id;
     s.next_id += 1;
-    let child_cr3 = match crate::frame::mem::fork_space(s.tasks[cur].cr3) {
+    let shared = s.tasks[cur].shared.clone();
+    let child_cr3 = match crate::frame::mem::fork_space(s.tasks[cur].cr3, &shared) {
         Some(c) => c,
         None => return err(ENOMEM),
     };
@@ -834,6 +837,7 @@ pub fn fork_current() -> u64 {
     let mmap_next = s.tasks[cur].mmap_next;
     let pgid = s.tasks[cur].pgid;
     let sid = s.tasks[cur].sid;
+    let shared = s.tasks[cur].shared.clone();
     let handlers = s.tasks[cur].handlers;
     let sigflags = s.tasks[cur].sigflags;
     let sigtramp = s.tasks[cur].sigtramp;
@@ -863,6 +867,7 @@ pub fn fork_current() -> u64 {
         mmap_next,
         pgid,
         sid,
+        shared,
         pending: 0,
         pendingq: VecDeque::new(),
         rtq: VecDeque::new(),
@@ -1161,7 +1166,7 @@ fn pop_writer(s: &mut Scheduler, h: u64) -> Option<usize> {
     }
 }
 
-pub fn sys_mmap(addr: u64, len: u64, prot: u64) -> u64 {
+pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64) -> u64 {
     if len == 0 || len > MMAP_MAX - MMAP_BASE {
         return err(EINVAL);
     }
@@ -1183,6 +1188,9 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64) -> u64 {
     };
     if base + pages * 4096 > MMAP_MAX {
         return err(ENOMEM);
+    }
+    if flags & 1 != 0 {
+        s.tasks[cur].shared.push((base, base + pages * 4096));
     }
     let p4 = s.tasks[cur].cr3;
     drop(s);

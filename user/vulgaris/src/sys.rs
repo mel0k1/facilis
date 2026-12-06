@@ -639,8 +639,15 @@ pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
 pub const PROT_EXEC: u64 = 4;
 
+pub const MAP_SHARED: u64 = 1;
+pub const MAP_PRIVATE: u64 = 2;
+
 pub fn mmap(addr: u64, len: u64, prot: u64) -> u64 {
-    sys3(9, addr, len, prot)
+    mmap_f(addr, len, prot, 0)
+}
+
+pub fn mmap_f(addr: u64, len: u64, prot: u64, flags: u64) -> u64 {
+    sys6(9, addr, len, prot, flags, 0, 0)
 }
 
 pub fn mprotect(addr: u64, len: u64, prot: u64) -> u64 {

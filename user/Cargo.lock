@@ -248,6 +248,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-shm"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-sigok"
 version = "0.1.0"
 dependencies = [

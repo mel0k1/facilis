@@ -650,7 +650,7 @@ fn user_shared(i: usize) -> bool {
         || i >= 256
 }
 
-pub fn fork_space(p4: PhysFrame<Size4KiB>) -> Option<PhysFrame<Size4KiB>> {
+pub fn fork_space(p4: PhysFrame<Size4KiB>, shared: &[(u64, u64)]) -> Option<PhysFrame<Size4KiB>> {
     let img = ((crate::kernel_run as usize as u64) >> 21) as usize & 0x1FF;
     let mut fa = FRAMES.lock();
     let new_p4 = fa.alloc()?;
@@ -700,8 +700,15 @@ pub fn fork_space(p4: PhysFrame<Size4KiB>) -> Option<PhysFrame<Size4KiB>> {
                     }
                     let f = entry_frame(&t1[m]);
                     fa.share(f);
+                    let va = ((i as u64) << 39)
+                        | ((j as u64) << 30)
+                        | ((k as u64) << 21)
+                        | ((m as u64) << 12);
+                    let is_shared = shared
+                        .iter()
+                        .any(|(lo, hi)| va >= *lo && va < *hi);
                     let mut flags = t1[m].flags();
-                    if flags.contains(PageTableFlags::WRITABLE) {
+                    if flags.contains(PageTableFlags::WRITABLE) && !is_shared {
                         flags.remove(PageTableFlags::WRITABLE);
                         flags.insert(PageTableFlags::BIT_9);
                     }
