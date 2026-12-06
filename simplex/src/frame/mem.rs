@@ -193,6 +193,19 @@ impl Frames {
         self.free_frames += 1;
     }
 
+    pub fn reserve(&mut self, start: u64, count: u64) {
+        for i in 0..count {
+            let idx = (start / 4096 + i) as usize;
+            let w = idx / 64;
+            let bit = idx % 64;
+            if self.bitmap[w] & (1u64 << bit) == 0 {
+                self.bitmap[w] |= 1u64 << bit;
+                self.used_frames += 1;
+                self.free_frames -= 1;
+            }
+        }
+    }
+
     pub fn init_bitmap(&mut self) {
         if self.mode == AllocMode::Bitmap {
             return;
@@ -257,6 +270,10 @@ unsafe impl FrameAllocator<Size4KiB> for Frames {
 
 pub fn frames_init(regions: &'static [MemoryRegion]) {
     FRAMES.lock().fill(regions);
+}
+
+pub fn reserve_frames(start: u64, count: u64) {
+    FRAMES.lock().reserve(start, count)
 }
 
 pub fn frames_bitmap_init() {
