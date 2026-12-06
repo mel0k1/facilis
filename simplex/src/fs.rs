@@ -1042,6 +1042,22 @@ fn release_if_dead(node: usize) {
     }
 }
 
+pub fn unlink_fifo(node: usize) -> bool {
+    let (kind, freed, parent) = {
+        let tree = TREE.lock();
+        let n = &tree[node];
+        (n.kind, n.freed, n.parent)
+    };
+    if freed || kind != KIND_FIFO {
+        return false;
+    }
+    let mut tree = TREE.lock();
+    tree[node].kind = KIND_DEAD;
+    tree[node].freed = true;
+    tree[parent].children.retain(|&i| i != node);
+    true
+}
+
 pub fn unlink_soft(node: usize) -> bool {
     let freed = {
         let tree = TREE.lock();
@@ -1408,7 +1424,7 @@ pub fn node_dev(node: usize) -> Option<u8> {
 pub fn node_start(node: usize) -> Option<u32> {
     let tree = TREE.lock();
     tree.get(node).and_then(|n| {
-        if n.kind == KIND_FILE || (n.kind == KIND_DEAD && !n.freed) {
+        if n.kind == KIND_FILE || n.kind == KIND_FIFO || (n.kind == KIND_DEAD && !n.freed) {
             Some(n.start)
         } else {
             None

@@ -85,7 +85,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.33.4";
+pub const VERSION: &str = "0.33.5";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 40;
 
@@ -160,7 +160,13 @@ pub extern "sysv64" fn syscall_dispatch(
         F_WAIT => sys_wait(a1),
         F_INFO => sys_info(a1, a2),
         F_CLOCK => sys_clock(a1, a2),
-        F_SLEEP => proc::sleep_for(a1),
+        F_SLEEP => {
+            if proc::has_pending_blocker() {
+                ERR
+            } else {
+                proc::sleep_for(a1)
+            }
+        }
         F_YIELD => {
             proc::yield_now();
             0
@@ -589,7 +595,7 @@ fn sys_unlink(path_ptr: u64) -> u64 {
     };
     let kind = crate::fs::node_kind(node);
     if kind == crate::fs::KIND_FIFO {
-        return if crate::fs::unlink_soft(node) {
+        return if crate::fs::unlink_fifo(node) {
             0
         } else {
             ERR

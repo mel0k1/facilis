@@ -125,6 +125,13 @@ pub extern "C" fn _start() -> ! {
         fail("stop open");
     }
     if !contains(&buf[..n], b"state stopped") {
+        puts("proc: got [");
+        for i in 0..n.min(64) {
+            if buf[i] >= 32 && buf[i] < 127 {
+                puts(core::str::from_utf8(&buf[i..i + 1]).unwrap_or("?"));
+            }
+        }
+        puts("]\n");
         fail("stop state");
     }
     puts("proc: stopped ok\n");

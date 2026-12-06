@@ -1535,6 +1535,9 @@ pub fn fd_open(path: &[u8], flags: u64) -> u64 {
     };
     let fifo = crate::fs::node_kind(node) == crate::fs::KIND_FIFO;
     let fifo_h = if fifo { crate::fs::node_start(node).unwrap_or(0) as u64 } else { 0 };
+    if fifo && fifo_h == 0 {
+        return err(EBADF);
+    }
     let mut s = SCHED.lock();
     let id = match s.current {
         Some(i) => i,
@@ -1899,6 +1902,9 @@ pub fn cv_broadcast(hcv: u64) -> u64 {
 }
 
 pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
+    if h == 0 || (h as usize) > PIPES.lock().len() {
+        return u64::MAX;
+    }
     let empty_eof = {
         let mut ps = PIPES.lock();
         let p = &mut ps[(h - 1) as usize];
@@ -1937,6 +1943,9 @@ pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
 }
 
 pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
+    if h == 0 || (h as usize) > PIPES.lock().len() {
+        return u64::MAX;
+    }
     let wrote = {
         let mut ps = PIPES.lock();
         let p = &mut ps[(h - 1) as usize];
