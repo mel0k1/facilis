@@ -831,7 +831,7 @@ pub fn proc_pid_node(pid: u64) -> bool {
         kind: KIND_PSEUDO,
         dev: 0,
         start: 0,
-        size: pid.min(u32::MAX as u64) as u32,
+        size: pid,
         parent: dir,
         children: Vec::new(),
         freed: false,
@@ -1499,7 +1499,7 @@ pub fn read_at(node: usize, offset: u64, buf: &mut [u8]) -> u64 {
             if pi == PROC_IDX.load(core::sync::atomic::Ordering::Relaxed) {
                 let pid = {
                     let tree = TREE.lock();
-                    tree[node].size as u64
+                    tree[node].size
                 };
                 let content = proc_status_text(pid);
                 let len = content.len() as u64;

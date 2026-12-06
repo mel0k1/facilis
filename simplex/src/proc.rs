@@ -216,7 +216,7 @@ fn open_proc_status(pid: u64) -> u64 {
     for i in 0..n {
         p.push(tmp[n - 1 - i]);
     }
-    fd_open(&p, MODE_RDONLY)
+    fd_open(&p, crate::fs::MODE_RDONLY)
 }
 
 pub fn sys_getppid() -> u64 {
