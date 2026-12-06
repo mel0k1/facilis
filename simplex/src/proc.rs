@@ -602,7 +602,8 @@ pub fn boot() -> ! {
     frame::set_user_fault_hook(fault_dispatch);
     let blob = load_blob(b"init").expect("init program missing");
     log!("starting init");
-    push_task(&blob);
+    let init_id = push_task(&blob);
+    TERM.store(init_id, Ordering::Relaxed);
     loop {
         schedule_switch();
     }
