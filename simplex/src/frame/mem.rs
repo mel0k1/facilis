@@ -32,6 +32,7 @@ pub struct Frames {
     regions: &'static [MemoryRegion],
     mode: AllocMode,
     bitmap: Vec<u64>,
+    refs: Vec<u32>,
     total_frames: u64,
     used_frames: u64,
     free_frames: u64,
@@ -47,6 +48,7 @@ impl Frames {
             regions: &[],
             mode: AllocMode::Bump,
             bitmap: Vec::new(),
+            refs: Vec::new(),
             total_frames: 0,
             used_frames: 0,
             free_frames: 0,
@@ -118,6 +120,7 @@ impl Frames {
                 self.bitmap[w] |= 1u64 << bit;
                 self.hint = w;
                 let idx = (w * 64 + bit) as u64;
+                self.mark_refs(idx);
                 self.used_frames += 1;
                 self.free_frames -= 1;
                 return Some(idx);
@@ -126,6 +129,32 @@ impl Frames {
             self.hint = w;
         }
         None
+    }
+
+    fn mark_refs(&mut self, idx: u64) {
+        let i = idx as usize;
+        if i < self.refs.len() {
+            self.refs[i] = 1;
+        }
+    }
+
+    pub fn refc(&self, frame: PhysFrame<Size4KiB>) -> u32 {
+        let idx = (frame.start_address().as_u64() / 4096) as usize;
+        if idx < self.refs.len() {
+            self.refs[idx]
+        } else {
+            1
+        }
+    }
+
+    pub fn share(&mut self, frame: PhysFrame<Size4KiB>) {
+        if self.mode != AllocMode::Bitmap {
+            return;
+        }
+        let idx = (frame.start_address().as_u64() / 4096) as usize;
+        if idx < self.refs.len() {
+            self.refs[idx] += 1;
+        }
     }
 
     pub fn alloc(&mut self) -> Option<PhysFrame<Size4KiB>> {
@@ -148,6 +177,13 @@ impl Frames {
         let mask = 1u64 << bit;
         if self.bitmap[w] & mask == 0 {
             super::halt("double frame free");
+        }
+        if idx < self.refs.len() && self.refs[idx] > 1 {
+            self.refs[idx] -= 1;
+            return;
+        }
+        if idx < self.refs.len() {
+            self.refs[idx] = 0;
         }
         self.bitmap[w] &= !mask;
         if w < self.hint {
@@ -194,7 +230,17 @@ impl Frames {
             bitmap[idx / 64] |= 1u64 << (idx % 64);
             free -= 1;
         }
+        let mut refs = alloc::vec![0u32; words * 64];
+        for w in 0..words {
+            let mut word = bitmap[w];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                refs[w * 64 + bit] = 1;
+                word &= !(1u64 << bit);
+            }
+        }
         self.bitmap = bitmap;
+        self.refs = refs;
         self.total_frames = total;
         self.free_frames = free;
         self.used_frames = total - free;
@@ -534,4 +580,133 @@ pub fn zero_frame(f: PhysFrame<Size4KiB>) {
 pub fn write_frame(f: PhysFrame<Size4KiB>, off: usize, bytes: &[u8]) {
     let p = tables::phys_to_virt(f.start_address()).as_u64() as *mut u8;
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(off), bytes.len()) };
+}
+
+fn user_shared(i: usize) -> bool {
+    i == tables::offset_index()
+        || i as u64 == super::boot_info_p4_index()
+        || i as u64 == crate::FB_P4_INDEX.load(core::sync::atomic::Ordering::Relaxed)
+        || i >= 256
+}
+
+pub fn fork_space(p4: PhysFrame<Size4KiB>) -> Option<PhysFrame<Size4KiB>> {
+    let img = ((crate::kernel_run as usize as u64) >> 21) as usize & 0x1FF;
+    let mut fa = FRAMES.lock();
+    let new_p4 = fa.alloc()?;
+    unsafe { core::ptr::write_bytes(tables::ptable(new_p4.start_address()) as *mut PageTable, 0, 1) };
+    let t4 = tables::ptable(p4.start_address());
+    let n4 = tables::ptable(new_p4.start_address());
+    for i in 0..512 {
+        if user_shared(i) {
+            if present(&t4[i]) {
+                n4[i].set_addr(t4[i].addr(), t4[i].flags());
+            }
+            continue;
+        }
+        if !present(&t4[i]) {
+            continue;
+        }
+        let p3f = entry_frame(&t4[i]);
+        let new_p3 = fa.alloc()?;
+        unsafe { core::ptr::write_bytes(tables::ptable(new_p3.start_address()) as *mut PageTable, 0, 1) };
+        let t3 = tables::ptable(p3f.start_address());
+        let n3 = tables::ptable(new_p3.start_address());
+        for j in 0..512 {
+            if !present(&t3[j]) {
+                continue;
+            }
+            let p2f = entry_frame(&t3[j]);
+            let new_p2 = fa.alloc()?;
+            unsafe { core::ptr::write_bytes(tables::ptable(new_p2.start_address()) as *mut PageTable, 0, 1) };
+            let t2 = tables::ptable(p2f.start_address());
+            let n2 = tables::ptable(new_p2.start_address());
+            for k in 0..512 {
+                if !present(&t2[k]) {
+                    continue;
+                }
+                if i == 0 && j == 0 && k == img {
+                    n2[k].set_addr(t2[k].addr(), t2[k].flags());
+                    continue;
+                }
+                let p1f = entry_frame(&t2[k]);
+                let t1 = tables::ptable(p1f.start_address());
+                for m in 0..512 {
+                    if !present(&t1[m]) {
+                        continue;
+                    }
+                    if !t1[m].flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+                        continue;
+                    }
+                    let f = entry_frame(&t1[m]);
+                    fa.share(f);
+                    let mut flags = t1[m].flags();
+                    if flags.contains(PageTableFlags::WRITABLE) {
+                        flags.remove(PageTableFlags::WRITABLE);
+                        flags.insert(PageTableFlags::BIT_9);
+                    }
+                    t1[m].set_flags(flags);
+                }
+                let new_p1 = fa.alloc()?;
+                let n1 = tables::ptable(new_p1.start_address());
+                for m in 0..512 {
+                    n1[m].set_addr(t1[m].addr(), t1[m].flags());
+                }
+                n2[k].set_addr(new_p1.start_address(), t2[k].flags());
+            }
+            n3[j].set_addr(new_p2.start_address(), t3[j].flags());
+        }
+        n4[i].set_addr(new_p3.start_address(), t4[i].flags());
+    }
+    Some(new_p4)
+}
+
+pub fn cow_resolve(virt: u64) -> bool {
+    let (cur, _) = Cr3::read();
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt));
+    let t4 = tables::ptable(cur.start_address());
+    let e4 = &t4[page.p4_index()];
+    if !present(e4) {
+        return false;
+    }
+    let t3 = tables::ptable(entry_frame(e4).start_address());
+    let e3 = &t3[page.p3_index()];
+    if !present(e3) || e3.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return false;
+    }
+    let t2 = tables::ptable(entry_frame(e3).start_address());
+    let e2 = &t2[page.p2_index()];
+    if !present(e2) || e2.flags().contains(PageTableFlags::HUGE_PAGE) {
+        return false;
+    }
+    let p1 = tables::ptable(entry_frame(e2).start_address());
+    let e1 = &mut p1[page.p1_index()];
+    if !present(e1) {
+        return false;
+    }
+    let flags = e1.flags();
+    if !flags.contains(PageTableFlags::BIT_9) {
+        return false;
+    }
+    let old = entry_frame(e1);
+    let mut new_flags = flags;
+    new_flags.remove(PageTableFlags::BIT_9);
+    let mut fa = FRAMES.lock();
+    if fa.refc(old) > 1 {
+        let nf = match fa.alloc() {
+            Some(f) => f,
+            None => return false,
+        };
+        let src = tables::phys_to_virt(old.start_address()).as_u64() as *const u8;
+        let dst = tables::phys_to_virt(nf.start_address()).as_u64() as *mut u8;
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, 4096) };
+        fa.release(old);
+        new_flags.insert(PageTableFlags::WRITABLE);
+        e1.set_addr(nf.start_address(), new_flags);
+    } else {
+        new_flags.insert(PageTableFlags::WRITABLE);
+        e1.set_flags(new_flags);
+    }
+    drop(fa);
+    x86_64::instructions::tlb::flush(page.start_address());
+    true
 }

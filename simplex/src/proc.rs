@@ -501,7 +501,10 @@ pub fn fault_kill(kind: u64, cr2: u64, rip: u64) -> ! {
 pub const SIGSEGV: u64 = 11;
 pub const SIGILL: u64 = 4;
 
-pub fn fault_dispatch(kind: u64, cr2: u64, rip: u64, saved_rsp: u64) -> bool {
+pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -> bool {
+    if kind == 0 && err & 2 != 0 && crate::frame::mem::cow_resolve(cr2) {
+        return true;
+    }
     let sig = if kind == 0 { SIGSEGV } else { SIGILL };
     let (handler, tramp) = {
         let mut s = SCHED.lock();
@@ -643,6 +646,65 @@ pub fn wait(target: u64, current: u64) -> Result<u64, u64> {
             Ok(0)
         }
     }
+}
+
+pub fn fork_current() -> u64 {
+    let mut s = SCHED.lock();
+    let cur = match s.current {
+        Some(i) => i as usize,
+        None => return err(EAGAIN),
+    };
+    let child_id = s.next_id;
+    s.next_id += 1;
+    let child_cr3 = match crate::frame::mem::fork_space(s.tasks[cur].cr3) {
+        Some(c) => c,
+        None => return err(ENOMEM),
+    };
+    crate::frame::mem::switch_cr3(s.tasks[cur].cr3);
+    let snap = frame::ctx_snapshot(s.tasks[cur].saved_rsp);
+    let fpu_src = s.tasks[cur].fpu.clone();
+    let mut fds = s.tasks[cur].fds.clone();
+    for e in &fds {
+        if let FdKind::Pipe(h) = e.kind {
+            if e.rights & FD_WRITE != 0 {
+                PIPES.lock()[(h - 1) as usize].writers += 1;
+            }
+        }
+    }
+    let heap_top = s.tasks[cur].heap_top;
+    let handlers = s.tasks[cur].handlers;
+    let sigtramp = s.tasks[cur].sigtramp;
+    let kbox = ftask::aligned_box(KSTACK_SIZE, 16);
+    let mut fpu = ftask::aligned_box(FPU_AREA, 16);
+    fpu.copy_from_slice(&fpu_src);
+    let kstack_top = kbox.as_ptr() as u64 + KSTACK_SIZE as u64;
+    let saved_rsp = kstack_top - IMAGE_SIZE;
+    let mut vals = snap;
+    vals[14] = 0;
+    frame::ctx_load(saved_rsp, &vals);
+    let child = Task {
+        id: child_id,
+        state: State::Ready,
+        reaped: false,
+        saved_rsp,
+        cr3: child_cr3,
+        _kstack: kbox,
+        fpu,
+        kstack_top,
+        io_ptr: 0,
+        io_cap: 0,
+        io_done: 0,
+        fds,
+        no_preempt: false,
+        heap_top,
+        pending: 0,
+        handlers,
+        sigtramp,
+    };
+    let slot = place_task(child, &mut s);
+    s.ready.push_back(slot as u64);
+    frame::ctx_set(s.tasks[cur].saved_rsp, frame::CTX_RAX, child_id);
+    child_id
 }
 
 pub fn can_preempt() -> bool {

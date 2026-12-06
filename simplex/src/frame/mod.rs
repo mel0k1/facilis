@@ -95,17 +95,17 @@ pub fn boot_info_p4_index() -> u64 {
 
 static USER_FAULT_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-pub fn set_user_fault_hook(f: fn(u64, u64, u64, u64) -> bool) {
+pub fn set_user_fault_hook(f: fn(u64, u64, u64, u64, u64) -> bool) {
     USER_FAULT_HOOK.store(f as usize, core::sync::atomic::Ordering::Relaxed);
 }
 
-fn fault_hook(kind: u64, cr2: u64, rip: u64, saved_rsp: u64) -> bool {
+fn fault_hook(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -> bool {
     let f = USER_FAULT_HOOK.load(core::sync::atomic::Ordering::Relaxed);
     if f == 0 {
         halt("user fault without hook");
     }
-    let g: fn(u64, u64, u64, u64) -> bool = unsafe { core::mem::transmute(f) };
-    g(kind, cr2, rip, saved_rsp)
+    let g: fn(u64, u64, u64, u64, u64) -> bool = unsafe { core::mem::transmute(f) };
+    g(kind, err, cr2, rip, saved_rsp)
 }
 
 pub fn switch_to_boot_stack(continuation: usize, arg: usize) -> ! {
@@ -277,7 +277,7 @@ pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
         if cr2 >= guard_lo && cr2 < guard_hi {
             log!("stack guard hit (stack overflow) cr2 {:#x}", cr2);
         }
-        if fault_hook(0, cr2, rip, saved_rsp) {
+        if fault_hook(0, err, cr2, rip, saved_rsp) {
             return;
         }
         halt("fault hook returned");
@@ -301,7 +301,7 @@ pub extern "sysv64" fn gp_dispatch(saved_rsp: u64) {
     let rip = unsafe { ctx_read(saved_rsp, 15) };
     if cs == user_cs() {
         log!("user general protection fault at {:#x}", rip);
-        if fault_hook(1, 0, rip, saved_rsp) {
+        if fault_hook(1, 0, 0, rip, saved_rsp) {
             return;
         }
         halt("fault hook returned");
@@ -316,7 +316,7 @@ pub extern "sysv64" fn ud_dispatch(saved_rsp: u64) {
     let rip = unsafe { ctx_read(saved_rsp, 15) };
     if cs == user_cs() {
         log!("user undefined instruction at {:#x}", rip);
-        if fault_hook(2, 0, rip, saved_rsp) {
+        if fault_hook(2, 0, 0, rip, saved_rsp) {
             return;
         }
         halt("fault hook returned");

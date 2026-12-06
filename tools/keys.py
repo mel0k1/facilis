@@ -26,6 +26,8 @@ try:
 except socket.timeout:
     pass
 time.sleep(6)
+type_keys(s, list("forktest") + ["ret"])
+time.sleep(4)
 type_keys(s, list("hello") + ["ret"])
 time.sleep(2)
 type_keys(s, list("clock") + ["ret"])

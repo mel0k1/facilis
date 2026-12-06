@@ -458,6 +458,10 @@ pub fn wait(pid: u64) -> u64 {
     sys3(F_WAIT, pid, 0, 0)
 }
 
+pub fn fork() -> u64 {
+    sys6(F_FORK, 0, 0, 0, 0, 0, 0)
+}
+
 pub fn info(buf: &mut [u8]) -> u64 {
     sys3(F_INFO, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
 }
@@ -716,6 +720,7 @@ fn panic(_: &PanicInfo) -> ! {
 
 const F_SIGACTION: u64 = FABI + 27;
 const F_SIGRETURN: u64 = FABI + 29;
+const F_FORK: u64 = FABI + 30;
 
 core::arch::global_asm!(
     ".text",
