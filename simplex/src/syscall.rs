@@ -497,7 +497,24 @@ fn sys_open(path_ptr: u64, flags: u64) -> u64 {
 }
 
 fn sys_mknod(path_ptr: u64, mode: u64) -> u64 {
-    proc::sys_mknod(path_ptr, mode)
+    if path_ptr == 0 {
+        return ERR;
+    }
+    let path = match user_path(path_ptr) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    if mode & 0xF000 != 0x1000 {
+        return ERR;
+    }
+    if crate::fs::lookup(&path).is_some() {
+        return ERR;
+    }
+    let h = proc::pipe_create();
+    if !crate::fs::mkfifo(&path, h) {
+        return ERR;
+    }
+    0
 }
 
 fn sys_mkdir(path_ptr: u64) -> u64 {

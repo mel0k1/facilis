@@ -227,27 +227,6 @@ pub fn fifo_open_reset(h: u64) {
     ps[(h - 1) as usize].eof = false;
 }
 
-pub fn sys_mknod(path_ptr: u64, mode: u64) -> u64 {
-    if path_ptr == 0 {
-        return err(EINVAL);
-    }
-    let path = match user_path(path_ptr) {
-        Some(p) => p,
-        None => return err(EINVAL),
-    };
-    if mode & 0xF000 != 0x1000 {
-        return err(EINVAL);
-    }
-    if crate::fs::lookup(&path).is_some() {
-        return err(EEXIST);
-    }
-    let h = pipe_create();
-    if !crate::fs::mkfifo(&path, h) {
-        return err(EINVAL);
-    }
-    0
-}
-
 pub fn sys_getppid() -> u64 {
     let s = SCHED.lock();
     match s.current {
