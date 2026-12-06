@@ -728,9 +728,11 @@ pub fn boot() -> ! {
     frame::fpu_init();
     frame::set_user_fault_hook(fault_dispatch);
     let blob = load_blob(b"init").expect("init program missing");
+    TERM.store(0, Ordering::Relaxed);
     log!("starting init");
     let init_id = push_task(&blob);
     TERM.store(init_id, Ordering::Relaxed);
+
     loop {
         schedule_switch();
     }
