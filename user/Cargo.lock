@@ -234,6 +234,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-rt"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-shell"
 version = "0.1.0"
 dependencies = [

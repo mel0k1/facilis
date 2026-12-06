@@ -210,8 +210,9 @@ pub struct Task {
     sid: u64,
     pending: u64,
     pendingq: VecDeque<u64>,
-    handlers: [u64; 32],
-    sigflags: [u64; 32],
+    rtq: VecDeque<(u64, u64)>,
+    handlers: [u64; 64],
+    sigflags: [u64; 64],
     sigtramp: u64,
 }
 
@@ -503,8 +504,9 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         sid: 0,
         pending: 0,
         pendingq: VecDeque::new(),
-        handlers: [0; 32],
-        sigflags: [0; 32],
+        rtq: VecDeque::new(),
+        handlers: [0; 64],
+        sigflags: [0; 64],
         sigtramp: 0,
     }
 }
@@ -615,7 +617,7 @@ pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -
         let t = &s.tasks[id as usize];
         (t.handlers[sig as usize], t.sigtramp)
     };
-    if handler != 0 && deliver_ctx(saved_rsp, sig, handler, tramp) {
+    if handler != 0 && deliver_ctx(saved_rsp, sig, handler, tramp, 0) {
         return true;
     }
     fault_kill(kind, cr2, rip)
@@ -840,6 +842,7 @@ pub fn fork_current() -> u64 {
         sid,
         pending: 0,
         pendingq: VecDeque::new(),
+        rtq: VecDeque::new(),
         handlers,
         sigflags,
         sigtramp,
@@ -1934,7 +1937,7 @@ pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
 pub const SIGUSR2: u64 = 12;
 pub const SIGTERM: u64 = 15;
-const NSIG: usize = 32;
+const NSIG: usize = 64;
 
 pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64, flags: u64) -> u64 {
     if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL {
@@ -1969,13 +1972,35 @@ pub fn sig_send(pid: u64, sig: u64) -> u64 {
     if matches!(s.tasks[slot].state, State::Done(_)) {
         return err(ESRCH);
     }
+    if sig >= 32 {
+        s.tasks[slot].rtq.push_back((sig, 0));
+    }
     s.tasks[slot].pendingq.push_back(sig);
     s.tasks[slot].pending |= 1u64 << sig;
     wake_sig_locked(&mut s, slot, sig);
     0
 }
 
-fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64) -> bool {
+pub fn sig_queue(pid: u64, sig: u64, value: u64) -> u64 {
+    if sig < 32 || (sig as usize) >= NSIG {
+        return err(EINVAL);
+    }
+    let mut s = SCHED.lock();
+    let slot = match s.tasks.iter().position(|t| t.id == pid) {
+        Some(i) => i,
+        None => return err(ESRCH),
+    };
+    if matches!(s.tasks[slot].state, State::Done(_)) {
+        return err(ESRCH);
+    }
+    s.tasks[slot].rtq.push_back((sig, value));
+    s.tasks[slot].pendingq.push_back(sig);
+    s.tasks[slot].pending |= 1u64 << sig;
+    wake_sig_locked(&mut s, slot, sig);
+    0
+}
+
+fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64, value: u64) -> bool {
     let snap = frame::ctx_snapshot(rsp);
     let base = ((snap[18].wrapping_sub(184)) & !15u64) + 8;
     let mut blob = [0u8; 176];
@@ -1988,13 +2013,14 @@ fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64) -> bool {
         exit_current(139);
     }
     frame::ctx_set(rsp, frame::CTX_RDI, sig);
+    frame::ctx_set(rsp, frame::CTX_RSI, value);
     frame::ctx_set(rsp, frame::CTX_RIP, handler);
     frame::ctx_set(rsp, frame::CTX_RSP, base);
     true
 }
 
 pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
-    let (sig, handler, tramp) = {
+    let (sig, value, handler, tramp) = {
         let mut s = SCHED.lock();
         let id = match s.current {
             Some(i) => i,
@@ -2009,15 +2035,23 @@ pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
             None => t.pending.trailing_zeros() as u64,
         };
         t.pending &= !(1u64 << sig);
+        let value = if sig >= 32 {
+            match t.rtq.iter().position(|(sg, _)| *sg == sig) {
+                Some(i) => t.rtq.remove(i).map(|p| p.1).unwrap_or(0),
+                None => 0,
+            }
+        } else {
+            0
+        };
         let handler = t.handlers[sig as usize];
         let tramp = t.sigtramp;
-        (sig, handler, tramp)
+        (sig, value, handler, tramp)
     };
     set_rax(rsp, ret);
     if handler == 0 {
         exit_current(128 + sig);
     }
-    deliver_ctx(rsp, sig, handler, tramp);
+    deliver_ctx(rsp, sig, handler, tramp, value);
     0
 }
 

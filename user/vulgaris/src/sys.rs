@@ -767,6 +767,7 @@ const F_GETPGID: u64 = FABI + 33;
 const F_SETSID: u64 = FABI + 34;
 const F_TCSETPGRP: u64 = FABI + 35;
 const F_TCGETPGRP: u64 = FABI + 36;
+const F_SIGQUEUE: u64 = FABI + 37;
 const F_MOUNT: u64 = FABI + 31;
 
 core::arch::global_asm!(
@@ -798,4 +799,8 @@ pub fn sigaction_f(sig: u64, handler: usize, flags: u64) -> u64 {
 
 pub fn kill(pid: u64, sig: u64) -> u64 {
     sys3(F_KILL, pid, sig, 0)
+}
+
+pub fn sigqueue(pid: u64, sig: u64, value: u64) -> u64 {
+    sys3(F_SIGQUEUE, pid, sig, value)
 }

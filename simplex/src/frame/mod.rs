@@ -222,6 +222,7 @@ unsafe fn ctx_write(rsp: u64, idx: u64, val: u64) {
 
 pub const CTX_RAX: u64 = 14;
 pub const CTX_RDI: u64 = 9;
+pub const CTX_RSI: u64 = 10;
 pub const CTX_RIP: u64 = 15;
 pub const CTX_RSP: u64 = 18;
 pub const CTX_LEN: usize = 20;
