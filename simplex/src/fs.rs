@@ -816,9 +816,6 @@ pub fn proc_pid_node(pid: u64) -> bool {
         None => return false,
     };
     let nb = digits16(pid);
-    if find_child_in(dir, &nb).is_some() {
-        return true;
-    }
     let idx = PROC_IDX.load(core::sync::atomic::Ordering::Relaxed);
     if idx == usize::MAX {
         return false;
@@ -826,6 +823,9 @@ pub fn proc_pid_node(pid: u64) -> bool {
     let mut tree = TREE.lock();
     if tree[dir].kind != KIND_DIR {
         return false;
+    }
+    if tree[dir].children.iter().any(|&c| tree[c].name == nb) {
+        return true;
     }
     tree.push(Node {
         name: nb,
@@ -862,7 +862,7 @@ pub fn mkfifo(path: &[u8], handle: u64) -> bool {
         None => return false,
     };
     let mut tree = TREE.lock();
-    if find_child_in(dir, &name_b).is_some() {
+    if tree[dir].children.iter().any(|&c| tree[c].name == name_b) {
         return false;
     }
     tree.push(Node {
