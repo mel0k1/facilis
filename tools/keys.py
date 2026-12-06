@@ -26,6 +26,8 @@ try:
 except socket.timeout:
     pass
 time.sleep(6)
+type_keys(s, list("mmapf") + ["ret"])
+time.sleep(6)
 type_keys(s, list("fifo") + ["ret"])
 time.sleep(6)
 type_keys(s, list("proc") + ["ret"])

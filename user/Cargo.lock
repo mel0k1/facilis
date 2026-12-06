@@ -171,6 +171,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-mmapf"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-mounttest"
 version = "0.1.0"
 dependencies = [

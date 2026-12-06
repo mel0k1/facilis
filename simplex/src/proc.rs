@@ -1269,7 +1269,7 @@ fn pop_writer(s: &mut Scheduler, h: u64) -> Option<usize> {
     }
 }
 
-pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64) -> u64 {
+pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64 {
     if len == 0 || len > MMAP_MAX - MMAP_BASE {
         return err(EINVAL);
     }
@@ -1295,6 +1295,19 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64) -> u64 {
     if flags & 1 != 0 {
         s.tasks[cur].shared.push((base, base + pages * 4096));
     }
+    let file_node = if fd != 0 {
+        match s.tasks[cur].fds.get(fd as usize) {
+            Some(FdEntry { kind: FdKind::File(n), .. }) => {
+                if prot & 1 == 0 {
+                    return err(EINVAL);
+                }
+                Some(*n)
+            }
+            _ => return err(EBADF),
+        }
+    } else {
+        None
+    };
     let p4 = s.tasks[cur].cr3;
     drop(s);
     let flags = crate::frame::mem::prot_page_flags(prot);
@@ -1314,6 +1327,20 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64) -> u64 {
         };
         crate::frame::mem::zero_frame(frame);
         crate::frame::mem::map_user_page_flags(p4, page, frame, flags);
+    }
+    if let Some(node) = file_node {
+        let mut buf = alloc::vec![0u8; 4096];
+        for i in 0..pages {
+            let want = (pages * 4096 - i * 4096).min(4096) as usize;
+            let n = crate::fs::read_at(node, off + i * 4096, &mut buf[..want]);
+            if n == u64::MAX || n == 0 {
+                continue;
+            }
+            let n = (n as usize).min(want);
+            if crate::frame::mem::user_write(base + i * 4096, &buf[..n]).is_none() {
+                return err(EFAULT);
+            }
+        }
     }
     base
 }

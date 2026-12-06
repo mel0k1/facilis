@@ -85,7 +85,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.31.1";
+pub const VERSION: &str = "0.32.0";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 40;
 
@@ -135,7 +135,7 @@ pub extern "sysv64" fn syscall_dispatch(
         SYS_LINK => sys_link(a1, a2),
         SYS_UNLINK => sys_unlink(a1),
         SYS_BRK => proc::sys_brk(a1),
-        SYS_MMAP => proc::sys_mmap(a1, a2, a3, a4),
+        SYS_MMAP => proc::sys_mmap(a1, a2, a3, a4, a5, a6),
         SYS_MPROTECT => proc::sys_mprotect(a1, a2, a3),
         SYS_MUNMAP => proc::sys_munmap(a1, a2),
         SYS_READV => sys_readv(a1, a2, a3),
