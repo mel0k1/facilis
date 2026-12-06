@@ -38,6 +38,7 @@ const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
 const SYS_GETPPID: u64 = 110;
+const SYS_MKNOD: u64 = 133;
 const AT_FDCWD: u64 = (-100i64) as u64;
 
 const F_SPAWN: u64 = FABI;
@@ -84,7 +85,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.31.0";
+pub const VERSION: &str = "0.31.1";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 40;
 
@@ -148,6 +149,7 @@ pub extern "sysv64" fn syscall_dispatch(
         SYS_EXIT_GROUP => proc::exit_current(a1),
         SYS_OPENAT => sys_openat(a1, a2, a3, a4),
         SYS_GETPPID => proc::sys_getppid(),
+        SYS_MKNOD => sys_mknod(a1, a2),
         F_SPAWN => sys_spawn(a1, a2),
         F_SPAWNE => sys_spawnex(a1, a2, a3),
         F_SPAWNIN => {
@@ -494,6 +496,10 @@ fn sys_open(path_ptr: u64, flags: u64) -> u64 {
     proc::fd_open(&path, flags)
 }
 
+fn sys_mknod(path_ptr: u64, mode: u64) -> u64 {
+    proc::sys_mknod(path_ptr, mode)
+}
+
 fn sys_mkdir(path_ptr: u64) -> u64 {
     let path = match user_path(path_ptr) {
         Some(p) => p,
@@ -561,7 +567,15 @@ fn sys_unlink(path_ptr: u64) -> u64 {
         Some(n) => n,
         None => return ERR,
     };
-    if crate::fs::node_kind(node) != crate::fs::KIND_FILE {
+    let kind = crate::fs::node_kind(node);
+    if kind == crate::fs::KIND_FIFO {
+        return if crate::fs::unlink_soft(node) {
+            0
+        } else {
+            ERR
+        };
+    }
+    if kind != crate::fs::KIND_FILE {
         return ERR;
     }
     let start = match crate::fs::node_start(node) {

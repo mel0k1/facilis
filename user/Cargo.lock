@@ -87,6 +87,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-fifo"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-forktest"
 version = "0.1.0"
 dependencies = [

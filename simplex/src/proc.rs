@@ -219,6 +219,35 @@ fn open_proc_status(pid: u64) -> u64 {
     fd_open(&p, crate::fs::MODE_RDONLY)
 }
 
+pub fn fifo_open_reset(h: u64) {
+    let mut ps = PIPES.lock();
+    if h == 0 || (h as usize) > ps.len() {
+        return;
+    }
+    ps[(h - 1) as usize].eof = false;
+}
+
+pub fn sys_mknod(path_ptr: u64, mode: u64) -> u64 {
+    if path_ptr == 0 {
+        return err(EINVAL);
+    }
+    let path = match user_path(path_ptr) {
+        Some(p) => p,
+        None => return err(EINVAL),
+    };
+    if mode & 0xF000 != 0x1000 {
+        return err(EINVAL);
+    }
+    if crate::fs::lookup(&path).is_some() {
+        return err(EEXIST);
+    }
+    let h = pipe_create();
+    if !crate::fs::mkfifo(&path, h) {
+        return err(EINVAL);
+    }
+    0
+}
+
 pub fn sys_getppid() -> u64 {
     let s = SCHED.lock();
     match s.current {
@@ -1474,14 +1503,22 @@ pub fn fd_open(path: &[u8], flags: u64) -> u64 {
         Some(v) => v,
         None => return err(ENOENT),
     };
+    let fifo = crate::fs::node_kind(node) == crate::fs::KIND_FIFO;
+    let fifo_h = if fifo { crate::fs::node_start(node).unwrap_or(0) as u64 } else { 0 };
     let mut s = SCHED.lock();
     let id = match s.current {
         Some(i) => i,
         None => return err(EBADF),
     };
     let fd = s.tasks[id as usize].alloc_fd();
-    s.tasks[id as usize].fds[fd as usize] =
-        FdEntry { kind: FdKind::File(node), rights, offset: 0 };
+    s.tasks[id as usize].fds[fd as usize] = if fifo {
+        if flags & crate::fs::MODE_WRONLY != 0 || flags & 3 == 2 {
+            fifo_open_reset(fifo_h);
+        }
+        FdEntry { kind: FdKind::Pipe(fifo_h), rights: FD_READ | FD_WRITE, offset: 0 }
+    } else {
+        FdEntry { kind: FdKind::File(node), rights, offset: 0 }
+    };
     fd
 }
 

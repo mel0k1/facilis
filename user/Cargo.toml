@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["vulgaris", "init", "fetch", "hello", "clock", "shell", "gen", "sum", "fdump", "probe", "ls", "cat", "mkfile", "counter", "race", "zap", "zapkill", "cvdemo", "cvwaiter", "noop", "pw", "lnk", "mux", "muxchild", "slots", "crash", "crashgp", "advdemo", "advchild", "heap", "smash", "err", "vulgaris", "spin", "sigok", "iov", "fuzz", "forktest", "pipeq", "mounttest", "sigrestart", "wpfork", "proctest", "memmap", "pgrp", "ttin", "rt", "umnt", "shm", "stp", "proc"]
+members = ["vulgaris", "init", "fetch", "hello", "clock", "shell", "gen", "sum", "fdump", "probe", "ls", "cat", "mkfile", "counter", "race", "zap", "zapkill", "cvdemo", "cvwaiter", "noop", "pw", "lnk", "mux", "muxchild", "slots", "crash", "crashgp", "advdemo", "advchild", "heap", "smash", "err", "vulgaris", "spin", "sigok", "iov", "fuzz", "forktest", "pipeq", "mounttest", "sigrestart", "wpfork", "proctest", "memmap", "pgrp", "ttin", "rt", "umnt", "shm", "stp", "proc", "fifo"]
 
 [profile.release]
 panic = "abort"

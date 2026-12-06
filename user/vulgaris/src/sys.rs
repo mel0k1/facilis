@@ -350,9 +350,18 @@ pub fn pipe2() -> (u64, u64) {
 }
 
 pub const SYS_GETPPID: u64 = 110;
+pub const SYS_MKNOD: u64 = 133;
+pub const S_IFIFO: u64 = 0x1000;
 
 pub fn getppid() -> u64 {
     sys3(SYS_GETPPID, 0, 0, 0)
+}
+
+pub fn mknod(path: &[u8], mode: u64) -> u64 {
+    match pathz(path) {
+        Some(p) => sys3(SYS_MKNOD, p.as_ptr() as u64, mode, 0),
+        None => u64::MAX,
+    }
 }
 
 pub fn getpid() -> u64 {

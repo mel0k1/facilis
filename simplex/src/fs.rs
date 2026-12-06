@@ -13,6 +13,7 @@ pub const KIND_FILE: u8 = 0;
 const KIND_DIR: u8 = 1;
 const KIND_DEAD: u8 = 2;
 pub const KIND_PSEUDO: u8 = 3;
+pub const KIND_FIFO: u8 = 4;
 const TOMBSTONE: u8 = 0xFF;
 const EOC: u32 = 0xFFFF_FFFF;
 const FAT_ENTRIES: usize = 8192;
@@ -845,6 +846,40 @@ pub fn proc_pid_node(pid: u64) -> bool {
 
 pub fn proc_status_text(pid: u64) -> Vec<u8> {
     crate::proc::proc_status_for(pid).unwrap_or_default()
+}
+
+pub fn mkfifo(path: &[u8], handle: u64) -> bool {
+    let (dir_path, name) = match split_parent(path) {
+        Some(v) => v,
+        None => return false,
+    };
+    let name_b = match name_bytes16(name) {
+        Some(v) => v,
+        None => return false,
+    };
+    let dir = match resolve_dir(dir_path) {
+        Some(n) => n,
+        None => return false,
+    };
+    let mut tree = TREE.lock();
+    if find_child_in(dir, &name_b).is_some() {
+        return false;
+    }
+    tree.push(Node {
+        name: name_b,
+        kind: KIND_FIFO,
+        dev: 0,
+        start: handle.min(u32::MAX as u64) as u32,
+        size: 0,
+        parent: dir,
+        children: Vec::new(),
+        freed: false,
+        pseudo: 0,
+        mounted: false,
+    });
+    let child = tree.len() - 1;
+    tree[dir].children.push(child);
+    true
 }
 
 pub fn lookup(path: &[u8]) -> Option<usize> {

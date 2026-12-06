@@ -245,6 +245,10 @@ mmap принимает флаги через a4: MAP_SHARED (1) записыв�
 
 mount_dev больше не требует пустой каталог: прежние дети узла уходят в SHADOW-список и возвращаются при umount (4134). umount проверяет EBUSY - открытые fd внутри поддерева монтирования запрещают снятие, поддерево определяется проходом по parent-цепочке. Данные устройства при umount не освобождаются - перемонтирование возвращает содержимое. Тест `umnt`: файл на корневой ФС под точкой монтирования, mount dev1 поверх, файл на dev1, подложка невидима, umount с открытым fd даёт EBUSY, после закрытия снимается и подложка читается: `umnt: mounted`, `umnt: over ok`, `umnt: shadowed ok`, `umnt: busy ok`, `umnt: under ok`.
 
+## Named pipes: mknod и FIFO
+
+mknod - линуксовый номер 133 - с mode S_IFIFO (0x1000) создаёт FIFO-узел KIND_FIFO с живым пайпом (handle в node.start); другие типы узлов и повторное имя отклоняются. fd_open на FIFO отдаёт FdKind::Pipe с правами R|W; открытие на запись сбрасывает eof-флаг пайпа (новый цикл читатель-писатель). unlink снимает FIFO через unlink_soft без дисковых операций. Тест `fifo`: дубликат mknod даёт ошибку, ребёнок-читатель блокируется на пустом FIFO, отец пишет `fifo msg`, ребёнок получает ровно 8 байт, unlink и повторный open дают ENOENT.
+
 ## /proc/<pid>, ppid и getppid
 
 open("/proc/<pid>") отдаёт живой статус: pid, ppid, pgid, sid, state (ready/blocked-*/sleeping/stopped/done), fds. Узел создаётся лениво в дереве как KIND_PSEUDO с особым индексом, pid лежит в node.size, содержимое генерируется при каждом чтении. Задачи получили ppid (init - 0, fork и spawn наследуют от отца); getppid - линуксовый номер 110. Тест `proc`: свой статус содержит pid, ребёнок сверяет getppid с отцовским статусом, спящий ребёнок виден как state sleeping, SIGSTOP переключает его в state stopped, SIGCONT+SIGTERM дают exit 143.
