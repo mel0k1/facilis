@@ -141,6 +141,92 @@ pub fn sys_setpgid(pid: u64, pgid: u64) -> u64 {
     0
 }
 
+pub fn proc_status_for(pid: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let s = SCHED.lock();
+        let mut found = false;
+        for t in &s.tasks {
+            if t.id != pid {
+                continue;
+            }
+            found = true;
+            push_dec(&mut out, b"pid ", t.id);
+            push_dec(&mut out, b"\nppid ", t.ppid);
+            push_dec(&mut out, b"\npgid ", t.pgid);
+            push_dec(&mut out, b"\nsid ", t.sid);
+            out.extend_from_slice(b"\nstate ");
+            out.extend_from_slice(state_name(&t.state).as_bytes());
+            let mut n = 0usize;
+            for e in &t.fds {
+                if !matches!(e.kind, FdKind::Closed) {
+                    n += 1;
+                }
+            }
+            push_dec(&mut out, b"\nfds ", n as u64);
+            out.push(b'\n');
+            break;
+        }
+        if !found {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn push_dec(out: &mut Vec<u8>, head: &[u8], v: u64) {
+    out.extend_from_slice(head);
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut n = 0;
+    let mut x = v;
+    while x > 0 {
+        tmp[n] = b'0' + (x % 10) as u8;
+        x /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        out.push(tmp[n - 1 - i]);
+    }
+}
+
+fn proc_pid_alive(pid: u64) -> bool {
+    let s = SCHED.lock();
+    s.tasks
+        .iter()
+        .any(|t| t.id == pid && !matches!(t.state, State::Done(_)))
+}
+
+fn open_proc_status(pid: u64) -> u64 {
+    if !proc_pid_alive(pid) || !crate::fs::proc_pid_node(pid) {
+        return err(ENOENT);
+    }
+    let mut p: Vec<u8> = b"/proc/".to_vec();
+    let mut tmp = [0u8; 20];
+    let mut n = 0;
+    let mut x = pid;
+    while x > 0 {
+        tmp[n] = b'0' + (x % 10) as u8;
+        x /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        p.push(tmp[n - 1 - i]);
+    }
+    fd_open(&p, MODE_RDONLY)
+}
+
+pub fn sys_getppid() -> u64 {
+    let s = SCHED.lock();
+    match s.current {
+        Some(i) => s.tasks[i as usize].ppid,
+        None => 0,
+    }
+}
+
 pub fn sys_umount(ptr: u64, len: u64) -> u64 {
     if ptr == 0 || len == 0 || len > 64 {
         return err(EINVAL);
@@ -232,6 +318,7 @@ pub struct Task {
     mmap_next: u64,
     pgid: u64,
     sid: u64,
+    ppid: u64,
     shared: Vec<(u64, u64)>,
     pending: u64,
     pendingq: VecDeque<u64>,
@@ -280,7 +367,7 @@ pub fn current_id_raw() -> u64 {
     CURRENT_ID.load(Ordering::Relaxed)
 }
 
-fn state_name(s: &State) -> &'static str {
+pub fn state_name(s: &State) -> &'static str {
     match s {
         State::Ready => "ready",
         State::BlockedOn(_) => "blocked-on",
@@ -528,6 +615,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         mmap_next: MMAP_BASE,
         pgid: 0,
         sid: 0,
+        ppid: 0,
         shared: Vec::new(),
         pending: 0,
         pendingq: VecDeque::new(),
@@ -576,6 +664,7 @@ fn push_task(blob: &[u8]) -> u64 {
         Some(c) => {
             t.pgid = s.tasks[c as usize].pgid;
             t.sid = s.tasks[c as usize].sid;
+            t.ppid = s.tasks[c as usize].id;
         }
         None => {
             t.pgid = id;
@@ -761,6 +850,7 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
         Some(c) => {
             t.pgid = s.tasks[c as usize].pgid;
             t.sid = s.tasks[c as usize].sid;
+            t.ppid = s.tasks[c as usize].id;
         }
         None => {
             t.pgid = id;
@@ -821,6 +911,7 @@ pub fn fork_current() -> u64 {
     let child_id = s.next_id;
     s.next_id += 1;
     let shared = s.tasks[cur].shared.clone();
+    let ppid = s.tasks[cur].id;
     let child_cr3 = match crate::frame::mem::fork_space(s.tasks[cur].cr3, &shared) {
         Some(c) => c,
         None => return err(ENOMEM),
@@ -870,6 +961,7 @@ pub fn fork_current() -> u64 {
         mmap_next,
         pgid,
         sid,
+        ppid,
         shared,
         pending: 0,
         pendingq: VecDeque::new(),
@@ -1365,6 +1457,19 @@ pub fn fd_count_on(node: usize) -> u32 {
 }
 
 pub fn fd_open(path: &[u8], flags: u64) -> u64 {
+    if path.starts_with(b"/proc/") {
+        let rest = &path[b"/proc/".len()..];
+        if !rest.is_empty()
+            && rest.iter().all(|b| b.is_ascii_digit())
+            && rest[0] != b'0'
+        {
+            let mut pid = 0u64;
+            for b in rest {
+                pid = pid * 10 + (*b - b'0') as u64;
+            }
+            return open_proc_status(pid);
+        }
+    }
     let (node, rights) = match crate::fs::open(path, flags) {
         Some(v) => v,
         None => return err(ENOENT),

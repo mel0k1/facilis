@@ -37,6 +37,7 @@ const SYS_GETTID: u64 = 186;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
+const SYS_GETPPID: u64 = 110;
 const AT_FDCWD: u64 = (-100i64) as u64;
 
 const F_SPAWN: u64 = FABI;
@@ -83,7 +84,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.30.0";
+pub const VERSION: &str = "0.31.0";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 40;
 
@@ -146,6 +147,7 @@ pub extern "sysv64" fn syscall_dispatch(
         SYS_CLOCK_GETTIME => sys_clock_gettime(a1, a2),
         SYS_EXIT_GROUP => proc::exit_current(a1),
         SYS_OPENAT => sys_openat(a1, a2, a3, a4),
+        SYS_GETPPID => proc::sys_getppid(),
         F_SPAWN => sys_spawn(a1, a2),
         F_SPAWNE => sys_spawnex(a1, a2, a3),
         F_SPAWNIN => {

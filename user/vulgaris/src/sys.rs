@@ -349,6 +349,12 @@ pub fn pipe2() -> (u64, u64) {
     (rd, wr)
 }
 
+pub const SYS_GETPPID: u64 = 110;
+
+pub fn getppid() -> u64 {
+    sys3(SYS_GETPPID, 0, 0, 0)
+}
+
 pub fn getpid() -> u64 {
     sys3(SYS_GETPID, 0, 0, 0)
 }

@@ -112,6 +112,15 @@ impl PseudoFile for Zero {
 
 static PSEUDO: Mutex<Vec<Box<dyn PseudoFile>>> = Mutex::new(Vec::new());
 static SHADOW: Mutex<Vec<(usize, Vec<usize>)>> = Mutex::new(Vec::new());
+static PROC_IDX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+struct ProcStatusStub;
+
+impl PseudoFile for ProcStatusStub {
+    fn generate(&self) -> Vec<u8> {
+        Vec::new()
+    }
+}
 static FATS: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
 static FAT_LBAS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static DATA_STARTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -662,6 +671,7 @@ pub fn mount_pseudo_boot() {
                 ("tasks", Box::new(Tasks)),
             ],
         );
+        PROC_IDX.store(PSEUDO.lock().len() - 1, core::sync::atomic::Ordering::Relaxed);
     }
     if mkdir(b"/dev") {
         mount_pseudo(
@@ -778,6 +788,63 @@ pub fn umount(path: &[u8], open_files: &[usize]) -> u64 {
         core::str::from_utf8(path).unwrap_or("?")
     );
     0
+}
+
+fn digits16(mut v: u64) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    if v == 0 {
+        buf[0] = b'0';
+        return buf;
+    }
+    let mut tmp = [0u8; 20];
+    let mut n = 0;
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        buf[i] = tmp[n - 1 - i];
+    }
+    buf
+}
+
+pub fn proc_pid_node(pid: u64) -> bool {
+    let dir = match resolve_dir(b"/proc") {
+        Some(n) => n,
+        None => return false,
+    };
+    let nb = digits16(pid);
+    if find_child_in(dir, &nb).is_some() {
+        return true;
+    }
+    let idx = PROC_IDX.load(core::sync::atomic::Ordering::Relaxed);
+    if idx == usize::MAX {
+        return false;
+    }
+    let mut tree = TREE.lock();
+    if tree[dir].kind != KIND_DIR {
+        return false;
+    }
+    tree.push(Node {
+        name: nb,
+        kind: KIND_PSEUDO,
+        dev: 0,
+        start: 0,
+        size: pid.min(u32::MAX as u64) as u32,
+        parent: dir,
+        children: Vec::new(),
+        freed: false,
+        pseudo: idx as u32,
+        mounted: false,
+    });
+    let child = tree.len() - 1;
+    tree[dir].children.push(child);
+    true
+}
+
+pub fn proc_status_text(pid: u64) -> Vec<u8> {
+    crate::proc::proc_status_for(pid).unwrap_or_default()
 }
 
 pub fn lookup(path: &[u8]) -> Option<usize> {
@@ -1429,6 +1496,21 @@ pub fn read_at(node: usize, offset: u64, buf: &mut [u8]) -> u64 {
             }
         };
         if let Some(pi) = pseudo {
+            if pi == PROC_IDX.load(core::sync::atomic::Ordering::Relaxed) {
+                let pid = {
+                    let tree = TREE.lock();
+                    tree[node].size as u64
+                };
+                let content = proc_status_text(pid);
+                let len = content.len() as u64;
+                if offset >= len {
+                    return 0;
+                }
+                let start_i = offset as usize;
+                let end = ((offset + buf.len() as u64).min(len)) as usize;
+                buf[..end - start_i].copy_from_slice(&content[start_i..end]);
+                return (end - start_i) as u64;
+            }
             let content = PSEUDO.lock()[pi].generate();
             let len = content.len() as u64;
             if offset >= len {

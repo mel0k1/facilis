@@ -9,7 +9,7 @@ use vulgaris::{
 const CMDS: &[&[u8]] = &[
     b"hello", b"fetch", b"clock", b"gen", b"sum", b"ls", b"cat", b"fdump", b"mkfile", b"race",
     b"zap", b"cv", b"pw", b"lnk", b"mux", b"slots", b"noop", b"crash",
-    b"crashgp", b"adv", b"heap", b"smash", b"err", b"forktest", b"pipeq", b"mount", b"sigrestart", b"wpfork", b"proctest", b"memmap", b"pgrp", b"ttin", b"rt", b"umnt", b"shm", b"stp", b"cworld", b"cstdio", b"csig",
+    b"crashgp", b"adv", b"heap", b"smash", b"err", b"forktest", b"pipeq", b"mount", b"sigrestart", b"wpfork", b"proctest", b"memmap", b"pgrp", b"ttin", b"rt", b"umnt", b"shm", b"stp", b"proc", b"cworld", b"cstdio", b"csig",
     b"csgv", b"cill", b"spin", b"sigok", b"iov", b"fuzz",
 ];
 
