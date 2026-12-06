@@ -44,6 +44,7 @@ enum State {
     BlockedMutex(u64),
     BlockedCv(u64),
     Sleeping(u64),
+    Stopped,
     Done(u64),
 }
 
@@ -290,13 +291,14 @@ fn state_name(s: &State) -> &'static str {
         State::BlockedMutex(_) => "blocked-mutex",
         State::BlockedCv(_) => "blocked-cv",
         State::Sleeping(_) => "sleeping",
+        State::Stopped => "stopped",
         State::Done(_) => "done",
     }
 }
 
 fn state_payload(s: &State) -> u64 {
     match s {
-        State::Ready | State::BlockedKey => 0,
+        State::Ready | State::BlockedKey | State::Stopped => 0,
         State::BlockedOn(x) | State::BlockedPipeR(x) | State::BlockedPipeW(x)
         | State::BlockedSem(x) | State::BlockedMutex(x) | State::BlockedCv(x)
         | State::Sleeping(x) | State::Done(x) => *x,
@@ -1903,6 +1905,16 @@ pub fn yield_now() {
     schedule_switch();
 }
 
+fn stop_current() -> ! {
+    let mut s = SCHED.lock();
+    let cur = s.current.expect("no current task");
+    s.tasks[cur as usize].state = State::Stopped;
+    drop(s);
+    loop {
+        schedule_switch();
+    }
+}
+
 pub fn exit_current(code: u64) -> ! {
     let (file_nodes, dead_cr3) = {
         let mut s = SCHED.lock();
@@ -1969,10 +1981,13 @@ pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
 pub const SIGUSR2: u64 = 12;
 pub const SIGTERM: u64 = 15;
+pub const SIGCONT: u64 = 18;
+pub const SIGSTOP: u64 = 19;
+pub const SIGTSTP: u64 = 20;
 const NSIG: usize = 64;
 
 pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64, flags: u64) -> u64 {
-    if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL {
+    if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL || sig == SIGSTOP {
         return err(EINVAL);
     }
     if handler != 0 && tramp == 0 {
@@ -2009,7 +2024,17 @@ pub fn sig_send(pid: u64, sig: u64) -> u64 {
     }
     s.tasks[slot].pendingq.push_back(sig);
     s.tasks[slot].pending |= 1u64 << sig;
-    wake_sig_locked(&mut s, slot, sig);
+    if matches!(s.tasks[slot].state, State::Stopped) {
+        if sig == SIGCONT {
+            s.tasks[slot].state = State::Ready;
+            s.ready.push_back(slot as u64);
+        } else if sig != SIGSTOP && sig != SIGTSTP {
+            s.tasks[slot].state = State::Ready;
+            s.ready.push_back(slot as u64);
+        }
+    } else {
+        wake_sig_locked(&mut s, slot, sig);
+    }
     0
 }
 
@@ -2028,7 +2053,12 @@ pub fn sig_queue(pid: u64, sig: u64, value: u64) -> u64 {
     s.tasks[slot].rtq.push_back((sig, value));
     s.tasks[slot].pendingq.push_back(sig);
     s.tasks[slot].pending |= 1u64 << sig;
-    wake_sig_locked(&mut s, slot, sig);
+    if matches!(s.tasks[slot].state, State::Stopped) && sig != SIGSTOP && sig != SIGTSTP {
+        s.tasks[slot].state = State::Ready;
+        s.ready.push_back(slot as u64);
+    } else {
+        wake_sig_locked(&mut s, slot, sig);
+    }
     0
 }
 
@@ -2081,7 +2111,13 @@ pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
     };
     set_rax(rsp, ret);
     if handler == 0 {
-        exit_current(128 + sig);
+        if sig == SIGSTOP || sig == SIGTSTP {
+            stop_current();
+        }
+        if sig != SIGCONT {
+            exit_current(128 + sig);
+        }
+        return 0;
     }
     deliver_ctx(rsp, sig, handler, tramp, value);
     0

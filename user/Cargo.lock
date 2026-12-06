@@ -290,6 +290,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-stp"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-sum"
 version = "0.1.0"
 dependencies = [

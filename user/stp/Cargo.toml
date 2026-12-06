@@ -1,0 +1,11 @@
+[package]
+name = "facilis-stp"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "stp"
+path = "src/main.rs"
+
+[dependencies]
+vulgaris = { path = "../vulgaris" }
