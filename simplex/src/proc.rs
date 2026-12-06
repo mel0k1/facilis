@@ -134,9 +134,13 @@ pub struct Task {
     no_preempt: bool,
     heap_top: u64,
     pending: u64,
+    pendingq: VecDeque<u64>,
     handlers: [u64; 32],
+    sigflags: [u64; 32],
     sigtramp: u64,
 }
+
+pub const SA_RESTART: u64 = 1;
 
 impl Task {
     fn alloc_fd(&mut self) -> u64 {
@@ -420,7 +424,9 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         fds: alloc::vec![FdEntry::keyboard(), FdEntry::console(), FdEntry::console()],
         heap_top: USER_HEAP_BASE,
         pending: 0,
+        pendingq: VecDeque::new(),
         handlers: [0; 32],
+        sigflags: [0; 32],
         sigtramp: 0,
     }
 }
@@ -527,22 +533,42 @@ pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -
     fault_kill(kind, cr2, rip)
 }
 
+fn wake_sig_locked(s: &mut Scheduler, slot: usize, sig: u64) {
+    let blocked = matches!(
+        s.tasks[slot].state,
+        State::BlockedKey
+            | State::Sleeping(_)
+            | State::BlockedPipeR(_)
+            | State::BlockedPipeW(_)
+            | State::BlockedSem(_)
+            | State::BlockedMutex(_)
+            | State::BlockedCv(_)
+            | State::BlockedOn(_)
+    );
+    if !blocked {
+        return;
+    }
+    let restartable = !matches!(s.tasks[slot].state, State::BlockedPipeW(_));
+    let t = &mut s.tasks[slot];
+    if t.sigflags[sig as usize] & SA_RESTART != 0 && restartable {
+        let rip = frame::ctx_get(t.saved_rsp, frame::CTX_RIP);
+        frame::ctx_set(t.saved_rsp, frame::CTX_RIP, rip.wrapping_sub(2));
+    } else {
+        set_rax(t.saved_rsp, err(EINTR));
+    }
+    t.state = State::Ready;
+    s.ready.push_back(slot as u64);
+}
+
 pub fn sigint_all() {
     let mut s = SCHED.lock();
     for i in 0..s.tasks.len() {
         if s.tasks[i].id == 0 || matches!(s.tasks[i].state, State::Done(_)) {
             continue;
         }
+        s.tasks[i].pendingq.push_back(SIGINT);
         s.tasks[i].pending |= 1u64 << SIGINT;
-        let interrupted = matches!(
-            s.tasks[i].state,
-            State::BlockedKey | State::Sleeping(_)
-        );
-        if interrupted {
-            set_rax(s.tasks[i].saved_rsp, err(EINTR));
-            s.tasks[i].state = State::Ready;
-            s.ready.push_back(i as u64);
-        }
+        wake_sig_locked(&mut s, i, SIGINT);
     }
 }
 
@@ -679,6 +705,7 @@ pub fn fork_current() -> u64 {
     }
     let heap_top = s.tasks[cur].heap_top;
     let handlers = s.tasks[cur].handlers;
+    let sigflags = s.tasks[cur].sigflags;
     let sigtramp = s.tasks[cur].sigtramp;
     let kbox = ftask::aligned_box(KSTACK_SIZE, 16);
     let mut fpu = ftask::aligned_box(FPU_AREA, 16);
@@ -704,7 +731,9 @@ pub fn fork_current() -> u64 {
         no_preempt: false,
         heap_top,
         pending: 0,
+        pendingq: VecDeque::new(),
         handlers,
+        sigflags,
         sigtramp,
     };
     let slot = place_task(child, &mut s);
@@ -1687,7 +1716,7 @@ pub const SIGUSR2: u64 = 12;
 pub const SIGTERM: u64 = 15;
 const NSIG: usize = 32;
 
-pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64) -> u64 {
+pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64, flags: u64) -> u64 {
     if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL {
         return err(EINVAL);
     }
@@ -1701,6 +1730,7 @@ pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64) -> u64 {
     };
     let old = s.tasks[id as usize].handlers[sig as usize];
     s.tasks[id as usize].handlers[sig as usize] = handler;
+    s.tasks[id as usize].sigflags[sig as usize] = flags & SA_RESTART;
     if handler != 0 {
         s.tasks[id as usize].sigtramp = tramp;
     }
@@ -1719,7 +1749,9 @@ pub fn sig_send(pid: u64, sig: u64) -> u64 {
     if matches!(s.tasks[slot].state, State::Done(_)) {
         return err(ESRCH);
     }
+    s.tasks[slot].pendingq.push_back(sig);
     s.tasks[slot].pending |= 1u64 << sig;
+    wake_sig_locked(&mut s, slot, sig);
     0
 }
 
@@ -1752,10 +1784,13 @@ pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
         if t.pending == 0 {
             return ret;
         }
-        let sig = t.pending.trailing_zeros() as u64;
+        let sig = match t.pendingq.pop_front() {
+            Some(v) => v,
+            None => t.pending.trailing_zeros() as u64,
+        };
+        t.pending &= !(1u64 << sig);
         let handler = t.handlers[sig as usize];
         let tramp = t.sigtramp;
-        t.pending &= !(1u64 << sig);
         (sig, handler, tramp)
     };
     set_rax(rsp, ret);

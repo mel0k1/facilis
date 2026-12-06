@@ -26,6 +26,8 @@ try:
 except socket.timeout:
     pass
 time.sleep(6)
+type_keys(s, list("sigrestart") + ["ret"])
+time.sleep(6)
 type_keys(s, list("mount") + ["ret"])
 time.sleep(6)
 type_keys(s, list("pipeq") + ["ret"])

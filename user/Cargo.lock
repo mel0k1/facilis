@@ -227,6 +227,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-sigrestart"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-slots"
 version = "0.1.0"
 dependencies = [

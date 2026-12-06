@@ -2,14 +2,14 @@
 #![no_main]
 
 use vulgaris::{
-    close, exit, fdinfo, pipe2, putnum, puts, rmtree, sigaction, spawn_in, spawnex, unlink, wait,
+    close, exit, fdinfo, pipe2, putnum, puts, rmtree, sigaction, spawn_in, spawnex, unlink, wait, EINTR,
     write, read, rename,
 };
 
 const CMDS: &[&[u8]] = &[
     b"hello", b"fetch", b"clock", b"gen", b"sum", b"ls", b"cat", b"fdump", b"mkfile", b"race",
     b"zap", b"cv", b"pw", b"lnk", b"mux", b"slots", b"noop", b"crash",
-    b"crashgp", b"adv", b"heap", b"smash", b"err", b"forktest", b"pipeq", b"mount", b"cworld", b"cstdio", b"csig",
+    b"crashgp", b"adv", b"heap", b"smash", b"err", b"forktest", b"pipeq", b"mount", b"sigrestart", b"cworld", b"cstdio", b"csig",
     b"csgv", b"cill", b"spin", b"sigok", b"iov", b"fuzz",
 ];
 
@@ -153,7 +153,10 @@ pub extern "C" fn _start() -> ! {
                 puts("shell: spawn failed\n");
                 continue;
             }
-            let code = wait(pid);
+            let mut code = wait(pid);
+            while code == EINTR {
+                code = wait(pid);
+            }
             puts("[shell] exit ");
             putnum(code);
             puts("\n");

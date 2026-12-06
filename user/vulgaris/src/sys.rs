@@ -725,6 +725,7 @@ fn panic(_: &PanicInfo) -> ! {
 const F_SIGACTION: u64 = FABI + 27;
 const F_SIGRETURN: u64 = FABI + 29;
 const F_FORK: u64 = FABI + 30;
+const F_KILL: u64 = FABI + 28;
 const F_MOUNT: u64 = FABI + 31;
 
 core::arch::global_asm!(
@@ -742,7 +743,18 @@ unsafe extern "C" {
 }
 
 pub const SIGINT: u64 = 2;
+pub const SIGUSR1: u64 = 10;
+pub const SA_RESTART: u64 = 1;
+pub const EINTR: u64 = 0xFFFF_FFFF_FFFF_FFFC;
 
 pub fn sigaction(sig: u64, handler: usize) -> u64 {
     raw6(F_SIGACTION, sig, handler as u64, __vulgaris_sigtramp as usize as u64, 0, 0, 0)
+}
+
+pub fn sigaction_f(sig: u64, handler: usize, flags: u64) -> u64 {
+    raw6(F_SIGACTION, sig, handler as u64, __vulgaris_sigtramp as usize as u64, flags, 0, 0)
+}
+
+pub fn kill(pid: u64, sig: u64) -> u64 {
+    sys3(F_KILL, pid, sig, 0)
 }

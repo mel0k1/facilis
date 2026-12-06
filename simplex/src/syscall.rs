@@ -73,7 +73,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.20.0";
+pub const VERSION: &str = "0.21.0";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 33;
 
@@ -170,7 +170,7 @@ pub extern "sysv64" fn syscall_dispatch(
             let (total, free) = mem::frame_stats();
             (total << 32) | (free & 0xFFFF_FFFF)
         }
-        F_SIGACTION => proc::sig_set_handler(a1, a2, a3),
+        F_SIGACTION => proc::sig_set_handler(a1, a2, a3, a4),
         F_KILL => proc::sig_send(a1, a2),
         F_SIGRETURN => proc::sig_return(a1),
         F_FORK => proc::fork_current(),
