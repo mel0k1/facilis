@@ -110,8 +110,8 @@ pub extern "sysv64" fn syscall_dispatch(
     a2: u64,
     a3: u64,
     a4: u64,
-    _a5: u64,
-    _a6: u64,
+    a5: u64,
+    a6: u64,
     saved_rsp: u64,
 ) -> u64 {
     proc::record_saved(saved_rsp);
