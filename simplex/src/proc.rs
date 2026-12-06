@@ -116,6 +116,75 @@ pub const EINVAL: i64 = 22;
 pub const ESPIPE: i64 = 29;
 pub const EPIPE: i64 = 32;
 
+static TERM: AtomicU64 = AtomicU64::new(1);
+
+pub fn sys_setpgid(pid: u64, pgid: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let cur = match s.current {
+        Some(i) => s.tasks[i as usize].id,
+        None => return err(EINVAL),
+    };
+    let target = if pid == 0 { cur } else { pid };
+    let slot = match s.tasks.iter().position(|t| t.id == target && !matches!(t.state, State::Done(_))) {
+        Some(i) => i,
+        None => return err(ESRCH),
+    };
+    let self_id = s.tasks[slot].id;
+    let self_sid = s.tasks[slot].sid;
+    let new = if pgid == 0 { self_id } else { pgid };
+    if new != self_id && !s.tasks.iter().any(|o| o.pgid == new && o.sid == self_sid && !matches!(o.state, State::Done(_))) {
+        return err(EPERM);
+    }
+    s.tasks[slot].pgid = new;
+    0
+}
+
+pub fn sys_getpgid(pid: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let cur = match s.current {
+        Some(i) => s.tasks[i as usize].id,
+        None => return u64::MAX,
+    };
+    let target = if pid == 0 { cur } else { pid };
+    match s.tasks.iter().position(|t| t.id == target) {
+        Some(i) => s.tasks[i].pgid,
+        None => u64::MAX,
+    }
+}
+
+pub fn sys_setsid() -> u64 {
+    let mut s = SCHED.lock();
+    let cur = match s.current {
+        Some(i) => i as usize,
+        None => return u64::MAX,
+    };
+    let self_id = s.tasks[cur].id;
+    if s.tasks.iter().any(|t| t.pgid == self_id && t.id != self_id) {
+        return err(EPERM);
+    }
+    s.tasks[cur].pgid = self_id;
+    s.tasks[cur].sid = self_id;
+    self_id
+}
+
+pub fn sys_tcsetpgrp(pgid: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let ok = s
+        .tasks
+        .iter()
+        .any(|t| t.pgid == pgid && !matches!(t.state, State::Done(_)));
+    drop(s);
+    if !ok {
+        return err(ESRCH);
+    }
+    TERM.store(pgid, Ordering::Relaxed);
+    0
+}
+
+pub fn sys_tcgetpgrp() -> u64 {
+    TERM.load(Ordering::Relaxed)
+}
+
 pub const fn err(code: i64) -> u64 {
     (-(code)) as u64
 }
@@ -136,6 +205,8 @@ pub struct Task {
     no_preempt: bool,
     heap_top: u64,
     mmap_next: u64,
+    pgid: u64,
+    sid: u64,
     pending: u64,
     pendingq: VecDeque<u64>,
     handlers: [u64; 32],
@@ -427,6 +498,8 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         fds: alloc::vec![FdEntry::keyboard(), FdEntry::console(), FdEntry::console()],
         heap_top: USER_HEAP_BASE,
         mmap_next: MMAP_BASE,
+        pgid: 0,
+        sid: 0,
         pending: 0,
         pendingq: VecDeque::new(),
         handlers: [0; 32],
@@ -469,6 +542,16 @@ fn push_task(blob: &[u8]) -> u64 {
     s.next_id += 1;
     let mut t = create_task(blob, &[], &[]);
     t.id = id;
+    match s.current {
+        Some(c) => {
+            t.pgid = s.tasks[c as usize].pgid;
+            t.sid = s.tasks[c as usize].sid;
+        }
+        None => {
+            t.pgid = id;
+            t.sid = id;
+        }
+    }
     let slot = place_task(t, &mut s);
     s.ready.push_back(slot as u64);
     id
@@ -643,6 +726,16 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
     let mut t = create_task(&blob_data, &argv, &env);
     t.id = id;
     let mut s = SCHED.lock();
+    match s.current {
+        Some(c) => {
+            t.pgid = s.tasks[c as usize].pgid;
+            t.sid = s.tasks[c as usize].sid;
+        }
+        None => {
+            t.pgid = id;
+            t.sid = id;
+        }
+    }
     match mode {
         1 => t.fds[0] = FdEntry { kind: FdKind::Pipe(handle), rights: FD_READ, offset: 0 },
         2 => {
@@ -713,6 +806,8 @@ pub fn fork_current() -> u64 {
     }
     let heap_top = s.tasks[cur].heap_top;
     let mmap_next = s.tasks[cur].mmap_next;
+    let pgid = s.tasks[cur].pgid;
+    let sid = s.tasks[cur].sid;
     let handlers = s.tasks[cur].handlers;
     let sigflags = s.tasks[cur].sigflags;
     let sigtramp = s.tasks[cur].sigtramp;
@@ -740,6 +835,8 @@ pub fn fork_current() -> u64 {
         no_preempt: false,
         heap_top,
         mmap_next,
+        pgid,
+        sid,
         pending: 0,
         pendingq: VecDeque::new(),
         handlers,

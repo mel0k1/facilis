@@ -71,14 +71,19 @@ const F_KILL: u64 = FABI + 28;
 const F_SIGRETURN: u64 = FABI + 29;
 const F_FORK: u64 = FABI + 30;
 const F_MOUNT: u64 = FABI + 31;
+const F_SETPGID: u64 = FABI + 32;
+const F_GETPGID: u64 = FABI + 33;
+const F_SETSID: u64 = FABI + 34;
+const F_TCSETPGRP: u64 = FABI + 35;
+const F_TCGETPGRP: u64 = FABI + 36;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.24.0";
+pub const VERSION: &str = "0.25.0";
 pub const LINUX_SYSCALLS: u64 = 26;
-pub const FACILIS_SYSCALLS: u64 = 33;
+pub const FACILIS_SYSCALLS: u64 = 38;
 
 struct NoPreempt;
 
@@ -181,6 +186,11 @@ pub extern "sysv64" fn syscall_dispatch(
         F_SIGRETURN => proc::sig_return(a1),
         F_FORK => proc::fork_current(),
         F_MOUNT => sys_mount(a1, a2, a3),
+        F_SETPGID => proc::sys_setpgid(a1, a2),
+        F_GETPGID => proc::sys_getpgid(a1),
+        F_SETSID => proc::sys_setsid(),
+        F_TCSETPGRP => proc::sys_tcsetpgrp(a1),
+        F_TCGETPGRP => proc::sys_tcgetpgrp(),
         _ => ERR,
     };
     proc::signal_tail(saved_rsp, r)

@@ -462,6 +462,26 @@ pub fn fork() -> u64 {
     sys6(F_FORK, 0, 0, 0, 0, 0, 0)
 }
 
+pub fn setpgid(pid: u64, pgid: u64) -> u64 {
+    sys3(F_SETPGID, pid, pgid, 0)
+}
+
+pub fn getpgid(pid: u64) -> u64 {
+    sys3(F_GETPGID, pid, 0, 0)
+}
+
+pub fn setsid() -> u64 {
+    sys3(F_SETSID, 0, 0, 0)
+}
+
+pub fn tcsetpgrp(pgid: u64) -> u64 {
+    sys3(F_TCSETPGRP, pgid, 0, 0)
+}
+
+pub fn tcgetpgrp() -> u64 {
+    sys3(F_TCGETPGRP, 0, 0, 0)
+}
+
 pub fn mount(dev: u64, path: &[u8]) -> u64 {
     sys6(F_MOUNT, dev, path.as_ptr() as u64, path.len() as u64, 0, 0, 0)
 }
@@ -742,6 +762,11 @@ const F_SIGACTION: u64 = FABI + 27;
 const F_SIGRETURN: u64 = FABI + 29;
 const F_FORK: u64 = FABI + 30;
 const F_KILL: u64 = FABI + 28;
+const F_SETPGID: u64 = FABI + 32;
+const F_GETPGID: u64 = FABI + 33;
+const F_SETSID: u64 = FABI + 34;
+const F_TCSETPGRP: u64 = FABI + 35;
+const F_TCGETPGRP: u64 = FABI + 36;
 const F_MOUNT: u64 = FABI + 31;
 
 core::arch::global_asm!(
