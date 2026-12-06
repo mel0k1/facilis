@@ -1341,6 +1341,15 @@ pub fn mutex_unlock(h: u64) -> u64 {
     0
 }
 
+pub fn task_list() -> Vec<(u64, &'static str)> {
+    let s = SCHED.lock();
+    s.tasks
+        .iter()
+        .filter(|t| !matches!(t.state, State::Done(_)))
+        .map(|t| (t.id, state_name(&t.state)))
+        .collect()
+}
+
 pub fn taskstat() -> u64 {
     let s = SCHED.lock();
     let live = s

@@ -26,6 +26,8 @@ try:
 except socket.timeout:
     pass
 time.sleep(6)
+type_keys(s, list("proctest") + ["ret"])
+time.sleep(5)
 type_keys(s, list("wpfork") + ["ret"])
 time.sleep(6)
 type_keys(s, list("sigrestart") + ["ret"])

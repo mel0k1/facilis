@@ -76,6 +76,7 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
         log!("ata ready");
         if fs::init() {
             fs::mount_boot();
+            fs::mount_pseudo_boot();
         }
     } else {
         log!("ata: no drive, only embedded programs");

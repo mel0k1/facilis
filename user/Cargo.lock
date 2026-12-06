@@ -199,6 +199,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-proctest"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-pw"
 version = "0.1.0"
 dependencies = [

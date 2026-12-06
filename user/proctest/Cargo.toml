@@ -1,0 +1,11 @@
+[package]
+name = "facilis-proctest"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "proctest"
+path = "src/main.rs"
+
+[dependencies]
+vulgaris = { path = "../vulgaris" }

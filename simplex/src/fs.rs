@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
@@ -11,6 +12,7 @@ const DIR_MAGIC: &[u8; 8] = b"FCFSDIR\0";
 pub const KIND_FILE: u8 = 0;
 const KIND_DIR: u8 = 1;
 const KIND_DEAD: u8 = 2;
+pub const KIND_PSEUDO: u8 = 3;
 const TOMBSTONE: u8 = 0xFF;
 const EOC: u32 = 0xFFFF_FFFF;
 const FAT_ENTRIES: usize = 8192;
@@ -35,9 +37,79 @@ struct Node {
     parent: usize,
     children: Vec<usize>,
     freed: bool,
+    pseudo: u32,
 }
 
 static TREE: Mutex<Vec<Node>> = Mutex::new(Vec::new());
+
+pub trait PseudoFile: Send {
+    fn generate(&self) -> Vec<u8>;
+    fn writable(&self) -> bool {
+        false
+    }
+    fn accept(&self, _data: &[u8]) {}
+}
+
+struct Uptime;
+impl PseudoFile for Uptime {
+    fn generate(&self) -> Vec<u8> {
+        alloc::format!("{} ms
+", crate::frame::legacy::uptime_ms()).into_bytes()
+    }
+}
+
+struct Meminfo;
+impl PseudoFile for Meminfo {
+    fn generate(&self) -> Vec<u8> {
+        let (total, free) = crate::frame::mem::frame_stats();
+        alloc::format!("frames total {} free {}
+", total, free).into_bytes()
+    }
+}
+
+struct Version;
+impl PseudoFile for Version {
+    fn generate(&self) -> Vec<u8> {
+        alloc::format!("facilis {}
+", crate::syscall::VERSION).into_bytes()
+    }
+}
+
+struct Tasks;
+impl PseudoFile for Tasks {
+    fn generate(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (id, st) in crate::proc::task_list() {
+            out.extend_from_slice(alloc::format!("pid {} {}
+", id, st).as_bytes());
+        }
+        out
+    }
+}
+
+struct Null;
+impl PseudoFile for Null {
+    fn generate(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn accept(&self, _data: &[u8]) {}
+}
+
+struct Zero;
+impl PseudoFile for Zero {
+    fn generate(&self) -> Vec<u8> {
+        alloc::vec![0u8; 4096]
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn accept(&self, _data: &[u8]) {}
+}
+
+static PSEUDO: Mutex<Vec<Box<dyn PseudoFile>>> = Mutex::new(Vec::new());
 static FATS: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
 static FAT_LBAS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static DATA_STARTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -431,6 +503,7 @@ fn add_dir_children(dir_idx: usize, c: u32, dev: u8, depth: usize, stats: &mut (
                 parent: dir_idx,
                 children: Vec::new(),
                 freed: false,
+                pseudo: 0,
             });
             tree[dir_idx].children.push(idx);
         }
@@ -515,6 +588,7 @@ pub fn init() -> bool {
             parent: 0,
             children: Vec::new(),
             freed: false,
+            pseudo: 0,
         });
     }
     if !add_dir_children(0, root_cluster, 0, 1, &mut stats) {
@@ -523,6 +597,73 @@ pub fn init() -> bool {
     }
     log!("fs: {} dirs, {} files", stats.0, stats.1);
     true
+}
+
+pub fn mount_pseudo(path: &[u8], entries: Vec<(&'static str, Box<dyn PseudoFile>)>) -> bool {
+    let node = match resolve_dir(path) {
+        Some(n) => n,
+        None => return false,
+    };
+    let (kind, empty) = {
+        let tree = TREE.lock();
+        (tree[node].kind, tree[node].children.is_empty())
+    };
+    if kind != KIND_DIR || !empty {
+        return false;
+    }
+    let mut ps = PSEUDO.lock();
+    for (name, file) in entries {
+        let b = name.as_bytes();
+        if b.is_empty() || b.len() > 16 {
+            continue;
+        }
+        let mut nb = [0u8; 16];
+        nb[..b.len()].copy_from_slice(b);
+        let idx = ps.len() as u32;
+        ps.push(file);
+        let mut tree = TREE.lock();
+        tree.push(Node {
+            name: nb,
+            kind: KIND_PSEUDO,
+            dev: 0,
+            start: 0,
+            size: 0,
+            parent: node,
+            children: Vec::new(),
+            freed: false,
+            pseudo: idx,
+        });
+        let child = tree.len() - 1;
+        tree[node].children.push(child);
+    }
+    let n = ps.len();
+    drop(ps);
+    log!(
+        "fs: pseudo {} ({} files)",
+        core::str::from_utf8(path).unwrap_or("?"),
+        n
+    );
+    true
+}
+
+pub fn mount_pseudo_boot() {
+    if mkdir(b"/proc") {
+        mount_pseudo(
+            b"/proc",
+            alloc::vec![
+                ("uptime", Box::new(Uptime)),
+                ("meminfo", Box::new(Meminfo)),
+                ("version", Box::new(Version)),
+                ("tasks", Box::new(Tasks)),
+            ],
+        );
+    }
+    if mkdir(b"/dev") {
+        mount_pseudo(
+            b"/dev",
+            alloc::vec![("null", Box::new(Null)), ("zero", Box::new(Zero))],
+        );
+    }
 }
 
 pub fn mount_boot() {
@@ -888,6 +1029,7 @@ pub fn link(old: &[u8], new: &[u8]) -> bool {
         parent: ndir,
         children: Vec::new(),
         freed: false,
+        pseudo: 0,
     });
     let idx = tree.len() - 1;
     tree[ndir].children.push(idx);
@@ -1077,6 +1219,7 @@ fn create_node(parent: usize, name: &[u8; 16], kind: u8) -> Option<usize> {
         parent,
         children: Vec::new(),
         freed: false,
+        pseudo: 0,
     });
     let new_idx = tree.len() - 1;
     tree[parent].children.push(new_idx);
@@ -1141,11 +1284,11 @@ pub fn open(path: &[u8], flags: u64) -> Option<(usize, u8)> {
     let dir = resolve_dir(dir_path)?;
     match find_child_in(dir, &name_b) {
         Some(node) => {
-            let is_file = {
+            let ok = {
                 let tree = TREE.lock();
-                tree[node].kind == KIND_FILE
+                matches!(tree[node].kind, KIND_FILE | KIND_PSEUDO)
             };
-            if !is_file {
+            if !ok {
                 return None;
             }
             Some((node, rights))
@@ -1206,6 +1349,28 @@ pub fn read_at(node: usize, offset: u64, buf: &mut [u8]) -> u64 {
     if buf.is_empty() {
         return 0;
     }
+    {
+        let pseudo = {
+            let tree = TREE.lock();
+            let n = &tree[node];
+            if n.kind == KIND_PSEUDO {
+                Some(n.pseudo as usize)
+            } else {
+                None
+            }
+        };
+        if let Some(pi) = pseudo {
+            let content = PSEUDO.lock()[pi].generate();
+            let len = content.len() as u64;
+            if offset >= len {
+                return 0;
+            }
+            let start_i = offset as usize;
+            let end = ((offset + buf.len() as u64).min(len)) as usize;
+            buf[..end - start_i].copy_from_slice(&content[start_i..end]);
+            return (end - start_i) as u64;
+        }
+    }
     let (start, size, kind, dev, freed) = {
         let tree = TREE.lock();
         let n = &tree[node];
@@ -1226,6 +1391,25 @@ pub fn read_at(node: usize, offset: u64, buf: &mut [u8]) -> u64 {
 pub fn write_at(node: usize, offset: u64, data: &[u8]) -> u64 {
     if data.is_empty() {
         return 0;
+    }
+    {
+        let pseudo = {
+            let tree = TREE.lock();
+            let n = &tree[node];
+            if n.kind == KIND_PSEUDO {
+                Some(n.pseudo as usize)
+            } else {
+                None
+            }
+        };
+        if let Some(pi) = pseudo {
+            let pf = &PSEUDO.lock()[pi];
+            if !pf.writable() {
+                return u64::MAX;
+            }
+            pf.accept(data);
+            return data.len() as u64;
+        }
     }
     let (start, size, kind, dev, freed) = {
         let tree = TREE.lock();
