@@ -611,6 +611,22 @@ pub fn exit(code: u64) -> ! {
     }
 }
 
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+
+pub fn mmap(addr: u64, len: u64, prot: u64) -> u64 {
+    sys3(9, addr, len, prot)
+}
+
+pub fn mprotect(addr: u64, len: u64, prot: u64) -> u64 {
+    sys3(10, addr, len, prot)
+}
+
+pub fn munmap(addr: u64, len: u64) -> u64 {
+    sys3(11, addr, len, 0)
+}
+
 pub const HEAP_START: u64 = 0x5000_0000;
 pub const HEAP_LIMIT: u64 = HEAP_START + 2 * 1024 * 1024;
 const HDR_SZ: u64 = 16;

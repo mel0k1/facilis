@@ -150,6 +150,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-memmap"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-mkfile"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,11 @@
+[package]
+name = "facilis-memmap"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "memmap"
+path = "src/main.rs"
+
+[dependencies]
+vulgaris = { path = "../vulgaris" }

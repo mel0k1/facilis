@@ -27,6 +27,9 @@ const SYS_RMDIR: u64 = 84;
 const SYS_LINK: u64 = 86;
 const SYS_UNLINK: u64 = 87;
 const SYS_BRK: u64 = 12;
+const SYS_MMAP: u64 = 9;
+const SYS_MPROTECT: u64 = 10;
+const SYS_MUNMAP: u64 = 11;
 const SYS_READV: u64 = 19;
 const SYS_WRITEV: u64 = 20;
 const SYS_SCHED_YIELD: u64 = 24;
@@ -73,7 +76,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.23.0";
+pub const VERSION: &str = "0.24.0";
 pub const LINUX_SYSCALLS: u64 = 26;
 pub const FACILIS_SYSCALLS: u64 = 33;
 
@@ -123,6 +126,9 @@ pub extern "sysv64" fn syscall_dispatch(
         SYS_LINK => sys_link(a1, a2),
         SYS_UNLINK => sys_unlink(a1),
         SYS_BRK => proc::sys_brk(a1),
+        SYS_MMAP => proc::sys_mmap(a1, a2, a3),
+        SYS_MPROTECT => proc::sys_mprotect(a1, a2, a3),
+        SYS_MUNMAP => proc::sys_munmap(a1, a2),
         SYS_READV => sys_readv(a1, a2, a3),
         SYS_WRITEV => sys_writev(a1, a2, a3),
         SYS_SCHED_YIELD => {

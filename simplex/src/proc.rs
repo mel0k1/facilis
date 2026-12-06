@@ -19,6 +19,8 @@ pub const USER_STACK_PAGES: u64 = 16;
 pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * 4096;
 pub const USER_HEAP_BASE: u64 = 0x5000_0000;
 pub const USER_HEAP_MAX: u64 = USER_HEAP_BASE + 2 * 1024 * 1024;
+pub const MMAP_BASE: u64 = 0x6000_0000;
+pub const MMAP_MAX: u64 = MMAP_BASE + 8 * 1024 * 1024;
 const USER_ENTRY_RSP: u64 = USER_STACK_TOP - 8;
 const KSTACK_SIZE: usize = 65536;
 const PIPE_CAP: usize = 4096;
@@ -133,6 +135,7 @@ pub struct Task {
     fds: Vec<FdEntry>,
     no_preempt: bool,
     heap_top: u64,
+    mmap_next: u64,
     pending: u64,
     pendingq: VecDeque<u64>,
     handlers: [u64; 32],
@@ -423,6 +426,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         io_done: 0,
         fds: alloc::vec![FdEntry::keyboard(), FdEntry::console(), FdEntry::console()],
         heap_top: USER_HEAP_BASE,
+        mmap_next: MMAP_BASE,
         pending: 0,
         pendingq: VecDeque::new(),
         handlers: [0; 32],
@@ -708,6 +712,7 @@ pub fn fork_current() -> u64 {
         }
     }
     let heap_top = s.tasks[cur].heap_top;
+    let mmap_next = s.tasks[cur].mmap_next;
     let handlers = s.tasks[cur].handlers;
     let sigflags = s.tasks[cur].sigflags;
     let sigtramp = s.tasks[cur].sigtramp;
@@ -734,6 +739,7 @@ pub fn fork_current() -> u64 {
         fds,
         no_preempt: false,
         heap_top,
+        mmap_next,
         pending: 0,
         pendingq: VecDeque::new(),
         handlers,
@@ -1012,6 +1018,92 @@ fn pop_writer(s: &mut Scheduler, h: u64) -> Option<usize> {
             return idx;
         }
     }
+}
+
+pub fn sys_mmap(addr: u64, len: u64, prot: u64) -> u64 {
+    if len == 0 || len > MMAP_MAX - MMAP_BASE {
+        return err(EINVAL);
+    }
+    let pages = len.div_ceil(4096);
+    let mut s = SCHED.lock();
+    let cur = match s.current {
+        Some(i) => i as usize,
+        None => return err(EINVAL),
+    };
+    let base = if addr == 0 {
+        let b = s.tasks[cur].mmap_next;
+        s.tasks[cur].mmap_next = b + pages * 4096;
+        b
+    } else {
+        if addr < MMAP_BASE || addr % 4096 != 0 || addr + pages * 4096 > MMAP_MAX {
+            return err(EINVAL);
+        }
+        addr
+    };
+    if base + pages * 4096 > MMAP_MAX {
+        return err(ENOMEM);
+    }
+    let p4 = s.tasks[cur].cr3;
+    drop(s);
+    let flags = crate::frame::mem::prot_page_flags(prot);
+    for i in 0..pages {
+        let page = Page::containing_address(VirtAddr::new(base + i * 4096));
+        let frame = match alloc_frame() {
+            Some(f) => f,
+            None => {
+                for j in 0..i {
+                    let pg = Page::containing_address(VirtAddr::new(base + j * 4096));
+                    if let Some(f) = crate::frame::mem::unmap_user_page(p4, pg) {
+                        crate::frame::mem::release_frame(f);
+                    }
+                }
+                return err(ENOMEM);
+            }
+        };
+        crate::frame::mem::zero_frame(frame);
+        crate::frame::mem::map_user_page_flags(p4, page, frame, flags);
+    }
+    base
+}
+
+pub fn sys_munmap(addr: u64, len: u64) -> u64 {
+    if addr % 4096 != 0 || len == 0 {
+        return err(EINVAL);
+    }
+    let pages = len.div_ceil(4096);
+    let mut s = SCHED.lock();
+    let cur = match s.current {
+        Some(i) => i as usize,
+        None => return err(EINVAL),
+    };
+    let p4 = s.tasks[cur].cr3;
+    drop(s);
+    for i in 0..pages {
+        let page = Page::containing_address(VirtAddr::new(addr + i * 4096));
+        if let Some(f) = crate::frame::mem::unmap_user_page(p4, page) {
+            crate::frame::mem::release_frame(f);
+        }
+    }
+    0
+}
+
+pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> u64 {
+    if addr % 4096 != 0 || len == 0 || prot & !7 != 0 {
+        return err(EINVAL);
+    }
+    let pages = len.div_ceil(4096);
+    let mut s = SCHED.lock();
+    let cur = match s.current {
+        Some(i) => i as usize,
+        None => return err(EINVAL),
+    };
+    let p4 = s.tasks[cur].cr3;
+    drop(s);
+    for i in 0..pages {
+        let page = Page::containing_address(VirtAddr::new(addr + i * 4096));
+        crate::frame::mem::mprotect_user_page(p4, page, prot);
+    }
+    0
 }
 
 pub fn sys_brk(new: u64) -> u64 {

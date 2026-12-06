@@ -237,6 +237,10 @@ fork клонирует текущую задачу: пользовательс�
 
 Ожидание стоит на await-очередях: у каждого пайпа свои FIFO-списки читателей и писателей (task id), у клавиатуры своя очередь; сканирования всей таблицы задач на пробуждении больше нет. Очередь валидирует запись перед отдачей: задача должна всё ещё ждать этот же объект, просроченные выбрасываются. Писатель тащит читателей из очереди, пока в буфере остаются данные, EOF будит всех разом. Тест `pipeq`: fork порождает двух читателей, оба висят на пустом пайпе, записи alpha и beta достаются строго по очереди - `pipeq: first got [alpha]`, `pipeq: second got [beta]`.
 
+## Виртуальная память
+
+Анонимный mmap (9), mprotect (10), munmap (11) над областью 0x6000_0000..+8 МБ с bump-аллокатором слотов в задаче (fork наследует). prot собирает флаги PTE напрямую: PRESENT+USER+NX, WRITABLE по PROT_WRITE, NX снимается по PROT_EXEC; munmap снимает лист и возвращает кадр в refcount-учёт, mprotect переписывает флаги листа с invlpg. Тест `memmap`: пишет и читает новую область, child после fork пытается писать в PROT_READ-страницу и умирает 139, munmap возвращает кадры: `memmap: base ok`, `memmap: rw ok`, `memmap: child ro code 139`, `memmap: munmap ok`.
+
 ## VFS и псевдо-ФС
 
 Дерево узлов обслуживает три бэкенда: FCFS-устройства (dev в узле, свой FAT и data_start у каждого), псевдо-файлы и загрузочный образ. Псевдо-бэкенд - трейт `PseudoFile` (generate/writable/accept) за трейт-объектом: содержимое рождается при чтении, записи уходят в accept. При загрузке ядро монтирует `/proc` (uptime, meminfo, version, tasks) и `/dev` (null, zero) в пустые каталоги: `fs: pseudo /proc (4 files)`, `fs: pseudo /dev (2 files)`. Тест `proctest` читает все четыре файла /proc, пишет в null и читает нули из zero: `proctest: uptime ok`, `proctest: meminfo ok`, `proctest: version ok`, `proctest: tasks ok`, `proctest: null ok`, `proctest: zero ok`.
