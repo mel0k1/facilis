@@ -69,6 +69,8 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
         Optional::None => {}
     }
     frame::mem::heap_init();
+    frame::mem::frames_bitmap_init();
+    frame::flush_global_tlb();
     log!("heap ready");
     frame::legacy::init();
     log!("timers ready");
@@ -82,8 +84,6 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     } else {
         log!("ata: no drive, only embedded programs");
     }
-    frame::mem::frames_bitmap_init();
-    frame::flush_global_tlb();
     proc::boot();
 }
 
