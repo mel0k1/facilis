@@ -72,6 +72,7 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     log!("heap ready");
     frame::legacy::init();
     log!("timers ready");
+    frame::smp::init();
     if frame::ata::init(0) {
         log!("ata ready");
         if fs::init() {

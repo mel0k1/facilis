@@ -1,0 +1,367 @@
+use core::sync::atomic::{AtomicU32, Ordering};
+use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame, Size4KiB};
+use x86_64::{PhysAddr, VirtAddr};
+use x86_64::registers::control::Cr3;
+
+use crate::frame::tables;
+use alloc::vec::Vec;
+
+static ONLINE: AtomicU32 = AtomicU32::new(0);
+
+core::arch::global_asm!(
+    ".intel_syntax noprefix",
+    ".section .text.smp_tramp",
+    ".global smp_tramp_start",
+    "smp_tramp_start:",
+    ".code16",
+    "xor eax, eax",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov sp, 0x7c00",
+    "cli",
+    "lgdt [0x8100]",
+    "mov eax, cr0",
+    "or eax, 1",
+    "mov cr0, eax",
+    ".byte 0xEA",
+    ".long tramp_pm32",
+    ".word 8",
+    "tramp_pm32:",
+    ".code32",
+    "mov ax, 16",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+    "mov eax, cr4",
+    "or eax, 0x20",
+    "mov cr4, eax",
+    "mov eax, [0x8108]",
+    "mov cr3, eax",
+    "mov ecx, 0xC0000080",
+    "rdmsr",
+    "or eax, 0x100",
+    "wrmsr",
+    "mov eax, cr0",
+    "or eax, 0x80000000",
+    "mov cr0, eax",
+    ".byte 0xEA",
+    ".long tramp_lm64",
+    ".word 8",
+    "tramp_lm64:",
+    ".code64",
+    "mov ax, 16",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov ax, 0",
+    "mov fs, ax",
+    "mov gs, ax",
+    "lidt [rip + tramp_idt_desc]",
+    "mov rsp, [rip + tramp_rsp_slot]",
+    "mov rdi, [rip + tramp_ap_slot]",
+    "mov rax, [rip + tramp_entry_slot]",
+    "call rax",
+    "tramp_halt:",
+    "cli",
+    "hlt",
+    "jmp tramp_halt",
+    ".balign 8",
+    "tramp_rsp_slot:",
+    ".quad 0",
+    "tramp_entry_slot:",
+    ".quad 0",
+    "tramp_ap_slot:",
+    ".quad 0",
+    "tramp_idt_desc:",
+    ".word 0",
+    ".quad 0",
+    ".global smp_tramp_end",
+    "smp_tramp_end:",
+);
+
+extern "C" {
+    static smp_tramp_start: u8;
+    static smp_tramp_end: u8;
+    static tramp_rsp_slot: u64;
+    static tramp_entry_slot: u64;
+    static tramp_ap_slot: u64;
+    static tramp_idt_desc: u8;
+}
+
+static mut AP_STACK: [u8; 16384] = [0; 16384];
+
+extern "sysv64" fn ap_main(_idx: u64) -> ! {
+    ONLINE.fetch_add(1, Ordering::SeqCst);
+    loop {
+        x86_64::instructions::interrupts::disable();
+        x86_64::instructions::hlt();
+    }
+}
+
+fn read8(phys: u64) -> u8 {
+    unsafe {
+        (tables::phys_to_virt(PhysAddr::new(phys)).as_u64() as *const u8).read_volatile()
+    }
+}
+
+fn read16(phys: u64) -> u16 {
+    let mut v = 0u16;
+    for i in 0..2 {
+        v |= (read8(phys + i) as u16) << (i * 8);
+    }
+    v
+}
+
+fn read32(phys: u64) -> u32 {
+    let mut v = 0u32;
+    for i in 0..4 {
+        v |= (read8(phys + i) as u32) << (i * 8);
+    }
+    v
+}
+
+fn read64(phys: u64) -> u64 {
+    let mut v = 0u64;
+    for i in 0..8 {
+        v |= (read8(phys + i) as u64) << (i * 8);
+    }
+    v
+}
+
+fn write32(phys: u64, val: u32) {
+    unsafe {
+        (tables::phys_to_virt(PhysAddr::new(phys)).as_u64() as *mut u32).write_volatile(val);
+    }
+}
+
+fn write64(phys: u64, val: u64) {
+    unsafe {
+        (tables::phys_to_virt(PhysAddr::new(phys)).as_u64() as *mut u64).write_volatile(val);
+    }
+}
+
+fn check_rsdp(a: u64) -> Option<u64> {
+    const SIG: [u8; 8] = *b"RSD PTR ";
+    for (i, b) in SIG.iter().enumerate() {
+        if read8(a + i as u64) != *b {
+            return None;
+        }
+    }
+    let mut sum = 0u8;
+    for i in 0..20 {
+        sum = sum.wrapping_add(read8(a + i));
+    }
+    if sum == 0 {
+        Some(a)
+    } else {
+        None
+    }
+}
+
+fn find_rsdp() -> Option<u64> {
+    let seg = read16(0x40E) as u64;
+    if seg != 0 {
+        let ebda = seg << 4;
+        let mut a = ebda;
+        while a + 20 < ebda + 1024 {
+            if let Some(p) = check_rsdp(a) {
+                return Some(p);
+            }
+            a += 16;
+        }
+    }
+    let mut a = 0xE0000;
+    while a + 20 < 0x100000 {
+        if let Some(p) = check_rsdp(a) {
+            return Some(p);
+        }
+        a += 16;
+    }
+    None
+}
+
+fn sig_at(phys: u64, sig: &[u8; 4]) -> bool {
+    for (i, b) in sig.iter().enumerate() {
+        if read8(phys + i as u64) != *b {
+            return false;
+        }
+    }
+    true
+}
+
+fn find_madt() -> Option<u64> {
+    let rsdp = find_rsdp()?;
+    let rev = read8(rsdp + 15);
+    if rev >= 2 {
+        let xsdt = read64(rsdp + 24);
+        if xsdt == 0 {
+            return None;
+        }
+        let len = read32(xsdt + 4) as u64;
+        if len < 36 {
+            return None;
+        }
+        let n = (len - 36) / 8;
+        for i in 0..n {
+            let t = read64(xsdt + 36 + i * 8);
+            if sig_at(t, b"APIC") {
+                return Some(t);
+            }
+        }
+    } else {
+        let rsdt = read32(rsdp + 16) as u64;
+        if rsdt == 0 {
+            return None;
+        }
+        let len = read32(rsdt + 4) as u64;
+        if len < 36 {
+            return None;
+        }
+        let n = (len - 36) / 4;
+        for i in 0..n {
+            let t = read32(rsdt + 36 + i * 4) as u64;
+            if sig_at(t, b"APIC") {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn madt_targets() -> Vec<u8> {
+    let mut out = Vec::new();
+    let madt = match find_madt() {
+        Some(t) => t,
+        None => return out,
+    };
+    let len = read32(madt + 4) as u64;
+    let mut off = 44u64;
+    while off + 2 <= len {
+        let ty = read8(madt + off);
+        let el = read8(madt + off + 1) as u64;
+        if el < 2 {
+            break;
+        }
+        if ty == 0 && el >= 8 && off + 8 <= len {
+            let apic_id = read8(madt + off + 3);
+            let flags = read32(madt + off + 4);
+            if flags & 1 != 0 {
+                out.push(apic_id);
+            }
+        }
+        off += el;
+    }
+    out
+}
+
+fn rdmsr_raw(msr: u32) -> u64 {
+    let hi: u32;
+    let lo: u32;
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+        );
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+fn lapic_base() -> u64 {
+    rdmsr_raw(0x1B) & 0xFFFFF000
+}
+
+fn spin_ms(ms: u64) {
+    let dl = crate::frame::legacy::uptime_ms() + ms;
+    while crate::frame::legacy::uptime_ms() < dl {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn init() {
+    let dbg = find_rsdp();
+    match dbg {
+        Some(p) => crate::log!("smp: rsdp at {:#x} rev {}", p, read8(p + 15)),
+        None => crate::log!("smp: rsdp NOT FOUND"),
+    }
+    let targets = madt_targets();
+    let total = targets.len() + 1;
+    if targets.is_empty() {
+        crate::log!("smp: aps=1 online=1");
+        return;
+    }
+    crate::log!("smp: madt targets {:?}", targets);
+    let base = lapic_base();
+    let bsp_id = (read32(base + 0x20) >> 24) & 0xFF;
+    let targets: Vec<u8> = targets.into_iter().filter(|t| *t != bsp_id as u8).collect();
+    if targets.is_empty() {
+        crate::log!("smp: aps={} online=1", total);
+        return;
+    }
+    let (start_v, end_v) = unsafe {
+        (
+            &smp_tramp_start as *const u8 as u64,
+            &smp_tramp_end as *const u8 as u64,
+        )
+    };
+    let size = end_v - start_v;
+    let mut i = 0u64;
+    while i < size {
+        let b = unsafe { ((start_v + i) as *const u8).read_volatile() };
+        unsafe {
+            (tables::phys_to_virt(PhysAddr::new(0x8000 + i)).as_u64() as *mut u8)
+                .write_volatile(b);
+        }
+        i += 1;
+    }
+    let (p4, _) = Cr3::read();
+    for i in 0..2 {
+        let v = VirtAddr::new(0x8000 + i * 4096);
+        let page = Page::containing_address(v);
+        let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(0x8000 + i * 4096));
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        crate::frame::mem::map_user_page_flags(p4, page, frame, flags);
+    }
+    let (rsp_slot, entry_slot, idt_desc, ap_slot) = unsafe {
+        (
+            &tramp_rsp_slot as *const u64 as u64,
+            &tramp_entry_slot as *const u64 as u64,
+            &tramp_idt_desc as *const u8 as u64,
+            &tramp_ap_slot as *const u64 as u64,
+        )
+    };
+    let slot_off = |sym: u64| -> u64 { 0x8000 + (sym - start_v) };
+    unsafe {
+        write64(
+            slot_off(rsp_slot),
+            core::ptr::addr_of!(AP_STACK) as u64 + 16384 - 16,
+        );
+    }
+    write64(slot_off(entry_slot), ap_main as u64);
+    write64(slot_off(ap_slot), 0);
+    write64(slot_off(idt_desc) + 2, crate::frame::idt_base());
+    write32(slot_off(idt_desc), crate::frame::idt_limit() as u32);
+    let (gb, gl) = crate::frame::kernel_gdt_desc();
+    write64(0x8100, (gb << 16) | gl as u64);
+    write32(0x8108, p4.start_address().as_u64() as u32);
+    for (i, t) in targets.iter().enumerate() {
+        write32(base + 0x310, (*t as u32) << 24);
+        write32(base + 0x300, 0x00004500);
+        spin_ms(10);
+        write32(base + 0x310, (*t as u32) << 24);
+        write32(base + 0x300, 0x00004600 | 0x80);
+        spin_ms(2);
+        if ONLINE.load(Ordering::Relaxed) as usize <= i {
+            write32(base + 0x310, (*t as u32) << 24);
+            write32(base + 0x300, 0x00004600 | 0x80);
+            spin_ms(10);
+        }
+    }
+    spin_ms(100);
+    let online = 1 + ONLINE.load(Ordering::Relaxed) as usize;
+    crate::log!("smp: aps={} online={}", total, online);
+}

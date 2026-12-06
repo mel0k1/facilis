@@ -7,9 +7,30 @@ pub mod lk;
 pub mod mem;
 pub mod rtc;
 pub mod serial;
+pub mod smp;
 pub mod stubs;
 pub mod tables;
 pub mod task;
+
+pub static GDT_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static GDT_LIMIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static IDT_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static IDT_LIMIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn kernel_gdt_desc() -> (u64, u64) {
+    (
+        GDT_BASE.load(core::sync::atomic::Ordering::Relaxed),
+        GDT_LIMIT.load(core::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub fn idt_base() -> u64 {
+    IDT_BASE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn idt_limit() -> u64 {
+    IDT_LIMIT.load(core::sync::atomic::Ordering::Relaxed)
+}
 pub use task::{fpu_init, fpu_load, fpu_save, fpu_snapshot};
 #[unsafe(no_mangle)]
 extern "sysv64" fn syscall_dispatch(
@@ -180,6 +201,14 @@ pub fn init_protection() {
     USER_SS_SEL.store(ud.0 | 3, Ordering::Relaxed);
     KCS_SEL.store(kc.0, Ordering::Relaxed);
     KSS_SEL.store(kd.0, Ordering::Relaxed);
+    let entries = unsafe { &*core::ptr::addr_of!(GDT) }.as_ref().unwrap().entries();
+    GDT_BASE.store(entries.as_ptr() as u64, Ordering::Relaxed);
+    GDT_LIMIT.store((entries.len() * core::mem::size_of::<u64>() - 1) as u64, Ordering::Relaxed);
+    IDT_BASE.store(core::ptr::addr_of!(IDT) as u64, Ordering::Relaxed);
+    IDT_LIMIT.store(
+        core::mem::size_of::<InterruptDescriptorTable>() as u64 - 1,
+        Ordering::Relaxed,
+    );
     let idt = unsafe { &mut *core::ptr::addr_of_mut!(IDT) };
     idt.breakpoint.set_handler_fn(breakpoint_handler);
     unsafe {
