@@ -1110,7 +1110,7 @@ pub fn fd_open_on(node: usize) -> bool {
         .any(|t| t.fds.iter().any(|e| matches!(e.kind, FdKind::File(n) if n == node)))
 }
 
-pub fn fd_count_on_data(start: u32) -> u32 {
+pub fn fd_count_on_data(dev: u8, start: u32) -> u32 {
     let s = SCHED.lock();
     s.tasks
         .iter()
@@ -1118,7 +1118,7 @@ pub fn fd_count_on_data(start: u32) -> u32 {
             t.fds
                 .iter()
                 .filter(|e| {
-                    matches!(e.kind, FdKind::File(n) if crate::fs::node_start(n) == Some(start))
+                    matches!(e.kind, FdKind::File(n) if crate::fs::node_start(n) == Some(start) && crate::fs::node_dev(n) == Some(dev))
                 })
                 .count() as u32
         })

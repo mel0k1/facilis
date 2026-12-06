@@ -72,9 +72,11 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     log!("heap ready");
     frame::legacy::init();
     log!("timers ready");
-    if frame::ata::init() {
+    if frame::ata::init(0) {
         log!("ata ready");
-        fs::init();
+        if fs::init() {
+            fs::mount_boot();
+        }
     } else {
         log!("ata: no drive, only embedded programs");
     }

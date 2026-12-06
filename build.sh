@@ -7,7 +7,7 @@ IMAGE=$ROOT/build/facilis.img
 (cd user && RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/link.ld" cargo build --release --target "$PWD/x86_64-facilis.json")
 mkdir -p simplex/embed
 rm -f simplex/embed/*
-for prog in init fetch hello clock shell gen sum fdump probe ls cat mkfile counter race zap zapkill cv cvwaiter noop pw lnk mux muxchild slots crash crashgp adv advchild heap smash err spin sigok iov fuzz forktest pipeq; do
+for prog in init fetch hello clock shell gen sum fdump probe ls cat mkfile counter race zap zapkill cv cvwaiter noop pw lnk mux muxchild slots crash crashgp adv advchild heap smash err spin sigok iov fuzz forktest pipeq mounttest; do
     cp user/target/x86_64-facilis/release/$prog simplex/embed/$prog
 done
 CW=$ROOT/user/target/x86_64-facilis/release/libvulgaris.a
@@ -32,4 +32,7 @@ img() {
     (cd tools/img && IMG_KERNEL="$KERNEL" IMG_KERNEL_MTIME="$(stat -c %Y "$KERNEL")" IMG_EMBED_DIR="$ROOT/simplex/embed" IMG_OUT="$IMAGE" cargo build --release)
 }
 img || (sleep 3 && img) || (sleep 5 && img)
+cargo build --release --quiet -p mkdata
+IMG_OUT="$ROOT/build/data.img" IMG_SEED="mount notes v1" "$ROOT/target/release/mkdata"
+IMG_OUT="$ROOT/build/extra.img" IMG_SEED="extra notes v2" "$ROOT/target/release/mkdata"
 ls -la "$IMAGE"

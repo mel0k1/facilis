@@ -192,6 +192,7 @@ pub fn init_protection() {
         idt[0x20].set_handler_addr(stub_addr(timer_stub));
         idt[0x21].set_handler_addr(stub_addr(keyboard_stub));
         idt[0x2e].set_handler_fn(ata_irq_handler);
+        idt[0x2f].set_handler_fn(ata2_irq_handler);
         idt[0x80]
             .set_handler_addr(stub_addr(syscall_stub))
             .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
@@ -200,7 +201,11 @@ pub fn init_protection() {
 }
 
 extern "x86-interrupt" fn ata_irq_handler(_frame: InterruptStackFrame) {
-    ata::irq_ack();
+    ata::irq_ack(0);
+}
+
+extern "x86-interrupt" fn ata2_irq_handler(_frame: InterruptStackFrame) {
+    ata::irq_ack(2);
 }
 
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {

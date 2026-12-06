@@ -67,14 +67,15 @@ const F_SIGACTION: u64 = FABI + 27;
 const F_KILL: u64 = FABI + 28;
 const F_SIGRETURN: u64 = FABI + 29;
 const F_FORK: u64 = FABI + 30;
+const F_MOUNT: u64 = FABI + 31;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.19.0";
+pub const VERSION: &str = "0.20.0";
 pub const LINUX_SYSCALLS: u64 = 26;
-pub const FACILIS_SYSCALLS: u64 = 32;
+pub const FACILIS_SYSCALLS: u64 = 33;
 
 struct NoPreempt;
 
@@ -173,6 +174,7 @@ pub extern "sysv64" fn syscall_dispatch(
         F_KILL => proc::sig_send(a1, a2),
         F_SIGRETURN => proc::sig_return(a1),
         F_FORK => proc::fork_current(),
+        F_MOUNT => sys_mount(a1, a2, a3),
         _ => ERR,
     };
     proc::signal_tail(saved_rsp, r)
@@ -513,6 +515,21 @@ fn sys_spawnex(ptr: u64, len: u64, a3: u64) -> u64 {
     proc::spawnex(&name, &args)
 }
 
+fn sys_mount(dev: u64, ptr: u64, len: u64) -> u64 {
+    if dev >= 3 || ptr == 0 || len == 0 || len > 64 {
+        return ERR;
+    }
+    let path = match mem::user_read(ptr, len as usize) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    if crate::fs::mount_dev(dev as usize, &path) {
+        0
+    } else {
+        ERR
+    }
+}
+
 fn sys_unlink(path_ptr: u64) -> u64 {
     let path = match user_path(path_ptr) {
         Some(p) => p,
@@ -529,7 +546,8 @@ fn sys_unlink(path_ptr: u64) -> u64 {
         Some(s) => s,
         None => return ERR,
     };
-    if proc::fd_count_on_data(start) > 0 {
+    let dev = crate::fs::node_dev(node).unwrap_or(0);
+    if proc::fd_count_on_data(dev, start) > 0 {
         if crate::fs::unlink_soft(node) {
             0
         } else {

@@ -44,6 +44,12 @@ pub fn eoi_ata() {
     }
 }
 
+pub fn eoi_ata2() {
+    unsafe {
+        (*core::ptr::addr_of_mut!(PICS)).notify_end_of_interrupt(0x2F);
+    }
+}
+
 pub fn uptime_ms() -> u64 {
     TICKS.load(Ordering::Relaxed) * 10
 }
