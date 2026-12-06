@@ -77,9 +77,13 @@ struct Pipe {
     buf: VecDeque<u8>,
     eof: bool,
     writers: u32,
+    rq: VecDeque<u64>,
+    wq: VecDeque<u64>,
 }
 
 static PIPES: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
+
+static KBQ: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
 
 struct Sem {
     count: i64,
@@ -466,6 +470,8 @@ pub fn pipe_create() -> u64 {
         buf: VecDeque::new(),
         eof: false,
         writers: 0,
+        rq: VecDeque::new(),
+        wq: VecDeque::new(),
     });
     ps.len() as u64
 }
@@ -761,6 +767,7 @@ pub fn block_for_key(ptr: u64, cap: u64) -> ! {
         t.io_cap = cap;
         t.io_done = 0;
         t.state = State::BlockedKey;
+        KBQ.lock().push_back(t.id);
     }
     drop(s);
     loop {
@@ -773,7 +780,22 @@ pub fn key_wake() {
         Some(g) => g,
         None => return,
     };
-    let idx = match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedKey) {
+    let id = loop {
+        let front = KBQ.lock().pop_front();
+        match front {
+            None => return,
+            Some(tid) => {
+                let ok = s
+                    .tasks
+                    .iter()
+                    .any(|t| t.id == tid && t.state == State::BlockedKey);
+                if ok {
+                    break tid;
+                }
+            }
+        }
+    };
+    let idx = match s.tasks.iter().position(|t| t.id == id) {
         Some(i) => i,
         None => return,
     };
@@ -921,27 +943,42 @@ pub fn fd_dup(fd: u64) -> u64 {
     new
 }
 
-fn wake_pipe_readers_locked(s: &mut Scheduler, h: u64) {
-    let idx = match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedPipeR(h)) {
-        Some(i) => i,
-        None => return,
-    };
-    let (ptr, cap, cr3, rsp) = {
-        let t = &s.tasks[idx];
-        (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
-    };
-    let data = {
-        let mut ps = PIPES.lock();
-        let p = &mut ps[(h - 1) as usize];
-        let n = p.buf.len().min(cap as usize);
-        p.buf.drain(..n).collect::<Vec<u8>>()
-    };
-    let res = crate::frame::mem::user_write_in(cr3, ptr, &data)
-        .map(|n| n as u64)
-        .unwrap_or(u64::MAX);
-    set_rax(rsp, res);
-    s.tasks[idx].state = State::Ready;
-    s.ready.push_back(idx as u64);
+fn pop_reader(s: &mut Scheduler, h: u64) -> Option<usize> {
+    loop {
+        let tid = {
+            let mut ps = PIPES.lock();
+            let p = &mut ps[(h - 1) as usize];
+            let tid = *p.rq.front()?;
+            p.rq.pop_front();
+            tid
+        };
+        let idx = s
+            .tasks
+            .iter()
+            .position(|t| t.id == tid && t.state == State::BlockedPipeR(h));
+        if idx.is_some() {
+            return idx;
+        }
+    }
+}
+
+fn pop_writer(s: &mut Scheduler, h: u64) -> Option<usize> {
+    loop {
+        let tid = {
+            let mut ps = PIPES.lock();
+            let p = &mut ps[(h - 1) as usize];
+            let tid = *p.wq.front()?;
+            p.wq.pop_front();
+            tid
+        };
+        let idx = s
+            .tasks
+            .iter()
+            .position(|t| t.id == tid && t.state == State::BlockedPipeW(h));
+        if idx.is_some() {
+            return idx;
+        }
+    }
 }
 
 pub fn sys_brk(new: u64) -> u64 {
@@ -984,15 +1021,23 @@ pub fn sys_brk(new: u64) -> u64 {
 }
 
 fn pipe_writer_gone_locked(s: &mut Scheduler, h: u64) {
-    {
+    let eof_now = {
         let mut ps = PIPES.lock();
         let p = &mut ps[(h - 1) as usize];
         p.writers = p.writers.saturating_sub(1);
         if p.writers == 0 {
             p.eof = true;
         }
+        p.eof && p.buf.is_empty()
+    };
+    if eof_now {
+        while let Some(idx) = pop_reader(s, h) {
+            let rsp = s.tasks[idx].saved_rsp;
+            set_rax(rsp, 0);
+            s.tasks[idx].state = State::Ready;
+            s.ready.push_back(idx as u64);
+        }
     }
-    wake_pipe_readers_locked(s, h);
 }
 
 pub fn fd_close(fd: u64) -> u64 {
@@ -1425,6 +1470,7 @@ pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
         t.io_cap = cap;
         t.io_done = 0;
         t.state = State::BlockedPipeR(h);
+        PIPES.lock()[(h - 1) as usize].rq.push_back(t.id);
     }
     drop(s);
     loop {
@@ -1464,6 +1510,7 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
             t.io_cap = len - wrote;
             t.io_done = wrote;
             t.state = State::BlockedPipeW(h);
+            PIPES.lock()[(h - 1) as usize].wq.push_back(t.id);
         }
         drop(s);
         loop {
@@ -1475,73 +1522,92 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
 
 fn complete_writer(h: u64) {
     let mut s = SCHED.lock();
-    let idx = match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedPipeW(h)) {
-        Some(i) => i,
-        None => return,
-    };
-    let (ptr, cap, done, cr3, rsp) = {
-        let t = &s.tasks[idx];
-        (t.io_ptr, t.io_cap, t.io_done, t.cr3, t.saved_rsp)
-    };
-    let wrote = {
-        let mut ps = PIPES.lock();
-        let p = &mut ps[(h - 1) as usize];
-        let free = (PIPE_CAP - p.buf.len()) as u64;
-        let m = free.min(cap);
-        if m == 0 {
-            0
-        } else {
-            match crate::frame::mem::user_read_in(cr3, ptr, m as usize) {
-                Some(data) => {
-                    let l = data.len() as u64;
-                    p.buf.extend(data);
-                    l
-                }
-                None => u64::MAX,
-            }
+    loop {
+        let space = (PIPE_CAP - PIPES.lock()[(h - 1) as usize].buf.len()) as u64;
+        if space == 0 {
+            return;
         }
-    };
-    if wrote == u64::MAX {
-        set_rax(rsp, u64::MAX);
-        s.tasks[idx].state = State::Ready;
-        s.ready.push_back(idx as u64);
-    } else if wrote > 0 {
-        let total = done + wrote;
-        if wrote >= cap {
-            set_rax(rsp, total);
+        let idx = match pop_writer(&mut s, h) {
+            Some(i) => i,
+            None => return,
+        };
+        let (ptr, cap, done, cr3, rsp) = {
+            let t = &s.tasks[idx];
+            (t.io_ptr, t.io_cap, t.io_done, t.cr3, t.saved_rsp)
+        };
+        let wrote = {
+            let mut ps = PIPES.lock();
+            let p = &mut ps[(h - 1) as usize];
+            let free = (PIPE_CAP - p.buf.len()) as u64;
+            let m = free.min(cap);
+            if m == 0 {
+                0
+            } else {
+                match crate::frame::mem::user_read_in(cr3, ptr, m as usize) {
+                    Some(data) => {
+                        let l = data.len() as u64;
+                        p.buf.extend(data);
+                        l
+                    }
+                    None => u64::MAX,
+                }
+            }
+        };
+        if wrote == u64::MAX {
+            set_rax(rsp, u64::MAX);
             s.tasks[idx].state = State::Ready;
             s.ready.push_back(idx as u64);
+        } else if wrote == 0 {
+            PIPES.lock()[(h - 1) as usize].wq.push_front(s.tasks[idx].id);
+            return;
         } else {
-            let t = &mut s.tasks[idx];
-            t.io_ptr += wrote;
-            t.io_cap -= wrote;
-            t.io_done = total;
+            let total = done + wrote;
+            if wrote >= cap {
+                set_rax(rsp, total);
+                s.tasks[idx].state = State::Ready;
+                s.ready.push_back(idx as u64);
+            } else {
+                {
+                    let t = &mut s.tasks[idx];
+                    t.io_ptr += wrote;
+                    t.io_cap -= wrote;
+                    t.io_done = total;
+                }
+                PIPES.lock()[(h - 1) as usize].wq.push_front(s.tasks[idx].id);
+                return;
+            }
         }
     }
 }
 
 fn deliver_reader(h: u64) {
     let mut s = SCHED.lock();
-    let idx = match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedPipeR(h)) {
-        Some(i) => i,
-        None => return,
-    };
-    let (ptr, cap, cr3, rsp) = {
-        let t = &s.tasks[idx];
-        (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
-    };
-    let data = {
-        let mut ps = PIPES.lock();
-        let p = &mut ps[(h - 1) as usize];
-        let n = p.buf.len().min(cap as usize);
-        p.buf.drain(..n).collect::<Vec<u8>>()
-    };
-    let res = crate::frame::mem::user_write_in(cr3, ptr, &data)
-        .map(|n| n as u64)
-        .unwrap_or(u64::MAX);
-    set_rax(rsp, res);
-    s.tasks[idx].state = State::Ready;
-    s.ready.push_back(idx as u64);
+    loop {
+        let has = PIPES.lock()[(h - 1) as usize].buf.len();
+        if has == 0 {
+            return;
+        }
+        let idx = match pop_reader(&mut s, h) {
+            Some(i) => i,
+            None => return,
+        };
+        let (ptr, cap, cr3, rsp) = {
+            let t = &s.tasks[idx];
+            (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
+        };
+        let data = {
+            let mut ps = PIPES.lock();
+            let p = &mut ps[(h - 1) as usize];
+            let n = p.buf.len().min(cap as usize);
+            p.buf.drain(..n).collect::<Vec<u8>>()
+        };
+        let res = crate::frame::mem::user_write_in(cr3, ptr, &data)
+            .map(|n| n as u64)
+            .unwrap_or(u64::MAX);
+        set_rax(rsp, res);
+        s.tasks[idx].state = State::Ready;
+        s.ready.push_back(idx as u64);
+    }
 }
 
 pub fn yield_now() {
