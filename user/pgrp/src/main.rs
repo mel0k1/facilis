@@ -2,25 +2,24 @@
 #![no_main]
 
 use vulgaris::{
-    exit, fork, getpgid, putnum, puts, setsid, sleep, tcgetpgrp, tcsetpgrp, wait,
+    exit, fork, getpgid, getpid, putnum, puts, setpgid, sleep, tcgetpgrp, tcsetpgrp, wait,
 };
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let child = fork();
     if child == 0 {
-        let sid = setsid();
-        if sid == u64::MAX {
-            puts("pgrp: fail setsid\n");
+        if setpgid(0, 0) != 0 {
+            puts("pgrp: fail setpgid\n");
             exit(2)
         }
-        let pg = getpgid(0);
-        if pg != sid {
+        let my = getpgid(0);
+        if my != getpid() {
             puts("pgrp: fail grp\n");
             exit(2)
         }
-        puts("pgrp: child sid ");
-        putnum(sid);
+        puts("pgrp: child pg ");
+        putnum(my);
         puts("\n");
         puts("pgrp: child grp ok\n");
         exit(0)

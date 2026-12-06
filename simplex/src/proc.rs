@@ -169,10 +169,11 @@ pub fn sys_setsid() -> u64 {
 
 pub fn sys_tcsetpgrp(pgid: u64) -> u64 {
     let mut s = SCHED.lock();
-    let ok = s
-        .tasks
-        .iter()
-        .any(|t| t.pgid == pgid && !matches!(t.state, State::Done(_)));
+    let cur_sid = match s.current {
+        Some(i) => s.tasks[i as usize].sid,
+        None => return u64::MAX,
+    };
+    let ok = s.tasks.iter().any(|t| t.pgid == pgid && t.sid == cur_sid);
     drop(s);
     if !ok {
         return err(ESRCH);
