@@ -1,0 +1,11 @@
+[package]
+name = "facilis-ttin"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ttin"
+path = "src/main.rs"
+
+[dependencies]
+vulgaris = { path = "../vulgaris" }

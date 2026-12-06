@@ -965,6 +965,23 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
     };
     match entry.kind {
         FdKind::Keyboard if entry.rights & FD_READ != 0 => {
+            let bg_group = {
+                let mut s = SCHED.lock();
+                let id = match s.current {
+                    Some(i) => i,
+                    None => return err(EBADF),
+                };
+                let t = &mut s.tasks[id as usize];
+                if t.pgid != TERM.load(Ordering::Relaxed) {
+                    t.pending |= 1u64 << 21;
+                    true
+                } else {
+                    false
+                }
+            };
+            if bg_group {
+                return err(EIO);
+            }
             match frame::keyboard::take(cap as usize) {
                 Some(data) => crate::frame::mem::user_write(ptr, &data)
                     .map(|n| n as u64)

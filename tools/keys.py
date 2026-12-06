@@ -26,6 +26,8 @@ try:
 except socket.timeout:
     pass
 time.sleep(6)
+type_keys(s, list("ttin") + ["ret"])
+time.sleep(6)
 type_keys(s, list("pgrp") + ["ret"])
 time.sleep(6)
 type_keys(s, list("memmap") + ["ret"])
