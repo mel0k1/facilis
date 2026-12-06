@@ -1,0 +1,11 @@
+[package]
+name = "facilis-wpfork"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "wpfork"
+path = "src/main.rs"
+
+[dependencies]
+vulgaris = { path = "../vulgaris" }

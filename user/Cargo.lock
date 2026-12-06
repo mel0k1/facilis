@@ -262,6 +262,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-wpfork"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-zap"
 version = "0.1.0"
 dependencies = [

@@ -549,9 +549,18 @@ pub fn user_write_in(
         let page_off = addr & 0xFFF;
         let n = (4096 - page_off).min((bytes.len() - done) as u64);
         let v = VirtAddr::try_new(addr).ok()?;
-        let (phys, flags) = tables::translate_at(p4, v)?;
+        let (mut phys, flags) = tables::translate_at(p4, v)?;
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
             return None;
+        }
+        if flags.contains(PageTableFlags::BIT_9) {
+            if !cow_resolve_at(p4, v.as_u64()) {
+                return None;
+            }
+            match tables::translate_at(p4, v) {
+                Some((np, _)) => phys = np,
+                None => return None,
+            }
         }
         let p = tables::phys_to_virt(phys).as_u64() as *mut u8;
         unsafe {
@@ -662,8 +671,13 @@ pub fn fork_space(p4: PhysFrame<Size4KiB>) -> Option<PhysFrame<Size4KiB>> {
 
 pub fn cow_resolve(virt: u64) -> bool {
     let (cur, _) = Cr3::read();
+    cow_resolve_at(cur, virt)
+}
+
+pub fn cow_resolve_at(p4: PhysFrame<Size4KiB>, virt: u64) -> bool {
+    let (cur, _) = Cr3::read();
     let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt));
-    let t4 = tables::ptable(cur.start_address());
+    let t4 = tables::ptable(p4.start_address());
     let e4 = &t4[page.p4_index()];
     if !present(e4) {
         return false;
@@ -707,6 +721,8 @@ pub fn cow_resolve(virt: u64) -> bool {
         e1.set_flags(new_flags);
     }
     drop(fa);
-    x86_64::instructions::tlb::flush(page.start_address());
+    if cur.start_address() == p4.start_address() {
+        x86_64::instructions::tlb::flush(page.start_address());
+    }
     true
 }
