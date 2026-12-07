@@ -378,6 +378,7 @@ pub struct Scheduler {
     free_slots: Vec<usize>,
     current: [Option<u64>; 2],
     local: [VecDeque<u64>; 2],
+    pending_free: Vec<usize>,
     next_id: u64,
 }
 
@@ -388,12 +389,14 @@ static SCHED: lk::Lk<Scheduler> = lk::Lk::new(
         free_slots: Vec::new(),
         current: [None, None],
         local: [VecDeque::new(), VecDeque::new()],
+        pending_free: Vec::new(),
         next_id: 0,
     },
     "SCHED",
 );
 
 static CURRENT_ID: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static GRAVEYARD: spin::Mutex<Vec<(Box<[u8]>, Box<[u8]>)>> = spin::Mutex::new(Vec::new());
 
 pub fn current_id_raw() -> u64 {
     CURRENT_ID[crate::frame::cpu_id()].load(Ordering::Relaxed)
@@ -474,6 +477,16 @@ pub fn schedule_switch() {
     loop {
         let chosen = {
             let mut s = SCHED.lock();
+            let mut i = 0;
+            while i < s.pending_free.len() {
+                let sl = s.pending_free[i];
+                if !s.current.iter().any(|c| *c == Some(sl as u64)) {
+                    s.free_slots.push(sl);
+                    s.pending_free.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
             let cur_ready = match s.current[cpu_id()] {
                 Some(c) if s.tasks[c as usize].state == State::Ready => Some(c as usize),
                 _ => None,
@@ -685,7 +698,12 @@ fn place_task(t: Task, s: &mut Scheduler) -> usize {
             s.local[0].retain(|&x| x != slot as u64);
             s.local[1].retain(|&x| x != slot as u64);
             s.ready.retain(|&x| x != slot as u64);
-            s.tasks[slot] = t;
+            let old = core::mem::replace(&mut s.tasks[slot], t);
+            let mut gy = GRAVEYARD.lock();
+            gy.push((old._kstack, old.fpu));
+            while gy.len() > 4 {
+                gy.remove(0);
+            }
             slot
         }
         None => {
@@ -701,7 +719,12 @@ fn place_task(t: Task, s: &mut Scheduler) -> usize {
                     s.local[0].retain(|&x| x != i as u64);
                     s.local[1].retain(|&x| x != i as u64);
                     s.ready.retain(|&x| x != i as u64);
-                    s.tasks[i] = t;
+                    let old = core::mem::replace(&mut s.tasks[i], t);
+                    let mut gy = GRAVEYARD.lock();
+                    gy.push((old._kstack, old.fpu));
+                    while gy.len() > 4 {
+                        gy.remove(0);
+                    }
                     i
                 }
                 None => {
@@ -947,7 +970,11 @@ pub fn wait(target: u64, current: u64) -> Result<u64, u64> {
                 return Err(err(ECHILD));
             }
             s.tasks[slot].reaped = true;
-            s.free_slots.push(slot);
+            if s.current.iter().any(|c| *c == Some(slot as u64)) {
+                s.pending_free.push(slot);
+            } else {
+                s.free_slots.push(slot);
+            }
             Ok(code)
         }
         _ => {
@@ -2162,7 +2189,11 @@ pub fn exit_current(code: u64) -> ! {
         }
         if woken > 0 && !s.tasks[cur as usize].reaped {
             s.tasks[cur as usize].reaped = true;
-            s.free_slots.push(cur as usize);
+            if s.current.iter().any(|c| *c == Some(cur as u64)) {
+                s.pending_free.push(cur as usize);
+            } else {
+                s.free_slots.push(cur as usize);
+            }
         }
         (file_nodes, s.tasks[cur as usize].cr3)
     };

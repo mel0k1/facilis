@@ -390,6 +390,10 @@ pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
         halt("fault hook returned");
     }
     let (p4, _) = x86_64::registers::control::Cr3::read();
+    for w in 0..16u64 {
+        let v = unsafe { ctx_read(saved_rsp, 16 + w) };
+        emerg_hex(if w < 10 { b'0' + w as u8 } else { b'A' + (w - 10) as u8 }, v);
+    }
     emerg_hex(b'F', rip);
     emerg_hex(b'C', cr2);
     emerg_hex(b'P', p4.start_address().as_u64());
