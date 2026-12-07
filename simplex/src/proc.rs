@@ -546,6 +546,16 @@ pub fn schedule_switch() {
             }
             None => {
                 let mut s = SCHED.lock();
+                let mut i = 0;
+                while i < s.pending_free.len() {
+                    let sl = s.pending_free[i];
+                    if !s.current.iter().any(|c| *c == Some(sl as u64)) {
+                        s.free_slots.push(sl);
+                        s.pending_free.remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
                 let alive = s.tasks.iter().any(|t| !matches!(t.state, State::Done(_)));
                 if !alive {
                     if s.tasks.is_empty() {
@@ -567,6 +577,7 @@ pub fn schedule_switch() {
                 s.current[cpu_id()] = None;
                 CURRENT_ID[cpu_id()].store(u64::MAX, Ordering::Relaxed);
                 let rsp = ftask::idle_rsp(cpu_id());
+                frame::set_kernel_stack(VirtAddr::new(rsp));
                 drop(s);
                 crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
                 if !prev_fpu.is_null() {
