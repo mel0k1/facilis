@@ -390,6 +390,11 @@ pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
         halt("fault hook returned");
     }
     let (p4, _) = x86_64::registers::control::Cr3::read();
+    emerg_hex(b'F', rip);
+    emerg_hex(b'C', cr2);
+    emerg_hex(b'P', p4.start_address().as_u64());
+    emerg_hex(b'E', err);
+    emerg_ctx();
     log!(
         "page fault at {:#x} cr2 {:#x} cr3 {:#x}",
         rip,
@@ -401,8 +406,34 @@ pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
     halt("page fault");
 }
 
+fn uart_raw(b: u8) {
+    unsafe { x86_64::instructions::port::Port::<u8>::new(0x3F8).write(b) };
+}
+
+fn emerg_hex(tag: u8, v: u64) {
+    uart_raw(b'[');
+    uart_raw(tag);
+    uart_raw(b' ');
+    for i in (0..64).rev().step_by(4) {
+        let d = ((v >> i) & 0xF) as u8;
+        uart_raw(if d < 10 { b'0' + d } else { b'a' + d - 10 });
+    }
+    uart_raw(b']');
+    uart_raw(b' ');
+}
+
+fn emerg_ctx() {
+    let c = crate::frame::smp::cpu_id() as u64;
+    emerg_hex(b'K', c);
+}
+
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn gp_dispatch(saved_rsp: u64) {
+    let rip0 = unsafe { ctx_read(saved_rsp, 15) };
+    let err0 = unsafe { ctx_read(saved_rsp, 14) };
+    emerg_hex(b'G', rip0);
+    emerg_hex(b'E', err0);
+    emerg_ctx();
     unsafe { shift_err_frame(saved_rsp) };
     let cs = unsafe { ctx_read(saved_rsp, 16) } as u16;
     let rip = unsafe { ctx_read(saved_rsp, 15) };
