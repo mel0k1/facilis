@@ -17,13 +17,6 @@ pub static GDT_LIMIT: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 pub static IDT_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static IDT_LIMIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-pub fn kernel_gdt_desc() -> (u64, u64) {
-    (
-        GDT_BASE.load(core::sync::atomic::Ordering::Relaxed),
-        GDT_LIMIT.load(core::sync::atomic::Ordering::Relaxed),
-    )
-}
-
 pub fn idt_base() -> u64 {
     IDT_BASE.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -56,18 +49,24 @@ extern "sysv64" fn keyboard_dispatch(saved_rsp: u64) {
     crate::proc::keyboard_irq(saved_rsp)
 }
 
+#[unsafe(no_mangle)]
+extern "sysv64" fn ap_timer_dispatch(saved_rsp: u64) {
+    crate::frame::smp::ap_tick(saved_rsp)
+}
+
 use crate::log;
 use core::sync::atomic::{AtomicU16, Ordering};
 use x86_64::instructions::interrupts;
 use x86_64::instructions::segmentation::{CS, DS, ES, FS, GS, SS, Segment};
 use x86_64::instructions::tables::load_tss;
 use x86_64::registers::control::{Cr2, Cr4, Cr4Flags, Efer, EferFlags};
-use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable};
+use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
 
 #[repr(align(16))]
+#[allow(dead_code)]
 struct AlignedStack<const N: usize>([u8; N]);
 
 static mut TSS: TaskStateSegment = TaskStateSegment::new();
@@ -79,6 +78,7 @@ static USER_CS_SEL: AtomicU16 = AtomicU16::new(0);
 static USER_SS_SEL: AtomicU16 = AtomicU16::new(0);
 static KCS_SEL: AtomicU16 = AtomicU16::new(0);
 static KSS_SEL: AtomicU16 = AtomicU16::new(0);
+static TSS_SEL: AtomicU16 = AtomicU16::new(0);
 
 pub fn user_cs() -> u16 {
     USER_CS_SEL.load(Ordering::Relaxed)
@@ -155,6 +155,7 @@ unsafe extern "C" {
     fn pf_stub();
     fn gp_stub();
     fn ud_stub();
+    fn ap_timer_stub();
 }
 
 pub fn init_protection() {
@@ -201,6 +202,7 @@ pub fn init_protection() {
     USER_SS_SEL.store(ud.0 | 3, Ordering::Relaxed);
     KCS_SEL.store(kc.0, Ordering::Relaxed);
     KSS_SEL.store(kd.0, Ordering::Relaxed);
+    TSS_SEL.store(ts.0, Ordering::Relaxed);
     let entries = unsafe { &*core::ptr::addr_of!(GDT) }.as_ref().unwrap().entries();
     GDT_BASE.store(entries.as_ptr() as u64, Ordering::Relaxed);
     GDT_LIMIT.store((entries.len() * core::mem::size_of::<u64>() - 1) as u64, Ordering::Relaxed);
@@ -220,6 +222,8 @@ pub fn init_protection() {
         idt.invalid_opcode.set_handler_addr(stub_addr(ud_stub));
         idt[0x20].set_handler_addr(stub_addr(timer_stub));
         idt[0x21].set_handler_addr(stub_addr(keyboard_stub));
+        idt[0x50].set_handler_addr(stub_addr(ap_timer_stub));
+        idt[0x51].set_handler_addr(stub_addr(ap_timer_stub));
         idt[0x2e].set_handler_fn(ata_irq_handler);
         idt[0x2f].set_handler_fn(ata2_irq_handler);
         idt[0x80]
@@ -227,6 +231,26 @@ pub fn init_protection() {
             .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
         (&*core::ptr::addr_of!(IDT)).load();
     };
+}
+
+pub fn ap_restore_tables() {
+    unsafe {
+        (&*core::ptr::addr_of!(GDT))
+            .as_ref()
+            .unwrap()
+            .load();
+        Cr4::write(Cr4::read() | Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
+        let tss_desc = GDT_BASE.load(Ordering::Relaxed)
+            + ((TSS_SEL.load(Ordering::Relaxed) >> 3) as u64) * 8;
+        let p = tss_desc as *mut u64;
+        let v = p.read_volatile();
+        p.write_volatile(v & !(1u64 << 41));
+        load_tss(SegmentSelector::new(
+            TSS_SEL.load(Ordering::Relaxed) >> 3,
+            x86_64::PrivilegeLevel::Ring0,
+        ));
+    }
+    fpu_init();
 }
 
 extern "x86-interrupt" fn ata_irq_handler(_frame: InterruptStackFrame) {
@@ -341,7 +365,11 @@ pub extern "sysv64" fn gp_dispatch(saved_rsp: u64) {
         }
         halt("fault hook returned");
     }
-    log!("general protection fault at {:#x}", rip);
+    log!(
+        "general protection fault at {:#x} err {:#x}",
+        rip,
+        unsafe { ctx_read(saved_rsp, 14) }
+    );
     halt("general protection fault");
 }
 

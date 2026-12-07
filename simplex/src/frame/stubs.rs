@@ -304,25 +304,67 @@ core::arch::global_asm!(
     "lea rax, [rip + FPU_SCRATCH]",
     "fxsave [rax]",
     "ret",
+    ".global ap_timer_stub",
+    "ap_timer_stub:",
+    "push rax",
+    "lea rax, [rip + FPU_SCRATCH_AP]",
+    "fxsave [rax]",
+    "pop rax",
+    "push rax",
+    "push rbx",
+    "push rcx",
+    "push rdx",
+    "push rsi",
+    "push rdi",
+    "push rbp",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov rdi, rsp",
+    "mov rbp, rsp",
+    "and rsp, -16",
+    "call ap_timer_dispatch",
+    "mov rsp, rbp",
+    "lea r10, [rip + FPU_SCRATCH_AP]",
+    "fxrstor [r10]",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rbp",
+    "pop rdi",
+    "pop rsi",
+    "pop rdx",
+    "pop rcx",
+    "pop rbx",
+    "pop rax",
+    "iretq",
 );
 
 #[repr(align(16))]
+#[allow(dead_code)]
 pub struct FpuArea(pub [u8; 512]);
 
 #[unsafe(no_mangle)]
 pub static mut FPU_SCRATCH: FpuArea = FpuArea([0; 512]);
+
+#[unsafe(no_mangle)]
+pub static mut FPU_SCRATCH_AP: FpuArea = FpuArea([0; 512]);
 
 pub fn scratch_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(FPU_SCRATCH) as *mut u8
 }
 
 unsafe extern "C" {
-    pub fn syscall_stub();
-    pub fn timer_stub();
-    pub fn keyboard_stub();
-    pub fn pf_stub();
-    pub fn gp_stub();
-    pub fn ud_stub();
     pub fn idle_loop();
     pub fn restore_task(rsp: u64);
     pub fn init_fp();

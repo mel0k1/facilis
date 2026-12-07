@@ -28,6 +28,17 @@ pub fn channel(dev: usize) -> usize {
 }
 
 static IRQ_FLAG: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static CH_BUSY: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+fn chan_lock(dev: usize) {
+    while CH_BUSY[channel(dev)].swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+}
+
+fn chan_unlock(dev: usize) {
+    CH_BUSY[channel(dev)].store(false, Ordering::Release);
+}
 
 pub fn irq_ack(dev: usize) {
     let c = channel(dev);
@@ -174,6 +185,13 @@ pub fn read_sectors(dev: usize, lba: u64, count: u32, out: &mut [u8]) -> bool {
     if dev >= MAX_DEVICES || out.len() < count as usize * 512 {
         return false;
     }
+    chan_lock(dev);
+    let ok = read_sectors_locked(dev, lba, count, out);
+    chan_unlock(dev);
+    ok
+}
+
+fn read_sectors_locked(dev: usize, lba: u64, count: u32, out: &mut [u8]) -> bool {
     if !setup(dev, lba, count) {
         return false;
     }
@@ -198,6 +216,13 @@ pub fn write_sectors(dev: usize, lba: u64, count: u32, data: &[u8]) -> bool {
     if dev >= MAX_DEVICES || data.len() < count as usize * 512 {
         return false;
     }
+    chan_lock(dev);
+    let ok = write_sectors_locked(dev, lba, count, data);
+    chan_unlock(dev);
+    ok
+}
+
+fn write_sectors_locked(dev: usize, lba: u64, count: u32, data: &[u8]) -> bool {
     if !setup(dev, lba, count) {
         return false;
     }

@@ -7,6 +7,7 @@ use crate::frame::tables;
 use alloc::vec::Vec;
 
 static ONLINE: AtomicU32 = AtomicU32::new(0);
+static AP_TICKS: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(
     ".intel_syntax noprefix",
@@ -29,7 +30,7 @@ core::arch::global_asm!(
     "tramp_far1:",
     ".byte 0x66, 0xEA",
     ".long tramp_pm32",
-    ".word 8",
+    ".word 24",
     "tramp_pm32:",
     ".code32",
     "mov word ptr [0x9000], 3",
@@ -59,7 +60,7 @@ core::arch::global_asm!(
     "tramp_far2:",
     ".byte 0xEA",
     ".long tramp_lm64",
-    ".word 24",
+    ".word 8",
     "tramp_lm64:",
     ".code64",
     "mov word ptr [0x9000], 7",
@@ -109,17 +110,30 @@ extern "C" {
     static tramp_far2: u8;
 }
 
-static mut AP_STACK: [u8; 16384] = [0; 16384];
 
 extern "sysv64" fn ap_main(_idx: u64) -> ! {
     // no log here: the serial lock's atomics crash the AP's first kernel run
     unsafe {
         core::ptr::write_volatile(core::ptr::addr_of!(ONLINE) as *mut u32, 1);
     }
+    crate::frame::ap_restore_tables();
+    let base = lapic_base();
+    write32(base + 0xF0, 0x151); // APIC enable (bit 8) | spurious vector 0x51
+    write32(base + 0x3E0, 0x3); // timer divide by 16
+    write32(base + 0x320, 0x20050); // LVT timer: vector 0x50, periodic (bit 17)
+    write32(base + 0x380, 625_000); // initial count, ~10ms at QEMU's 1GHz LAPIC bus
     loop {
-        x86_64::instructions::interrupts::disable();
+        x86_64::instructions::interrupts::enable();
         x86_64::instructions::hlt();
+        if AP_TICKS.load(Ordering::Relaxed) & 0xF == 0 {
+            crate::fs::cache_flush_aged(crate::frame::legacy::uptime_ms());
+        }
     }
+}
+
+pub fn ap_tick(_saved_rsp: u64) {
+    write32(lapic_base() + 0xB0, 0); // LAPIC EOI
+    AP_TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
 fn read8(phys: u64) -> u8 {
@@ -392,11 +406,10 @@ pub fn init() {
         (tables::phys_to_virt(PhysAddr::new(slot_off(idt_desc))).as_u64() as *mut u16)
             .write_volatile(lim);
     }
-    // trampoline GDT: null, code32 (sel 8), data (sel 16), code64 (sel 24)
     write64(0x8400, 0);
-    write64(0x8408, 0x00CF9A000000FFFF);
-    write64(0x8410, 0x00CF92000000FFFF);
-    write64(0x8418, 0x00AF9A000000FFFF);
+    write64(0x8408, 0x00AF9A000000FFFF);
+    write64(0x8410, 0x00CF93000000FFFF);
+    write64(0x8418, 0x00CF9A000000FFFF);
     unsafe {
         (tables::phys_to_virt(PhysAddr::new(0x8420)).as_u64() as *mut u16)
             .write_volatile(0x1F);
@@ -421,4 +434,11 @@ pub fn init() {
     spin_ms(100);
     let online = 1 + unsafe { (core::ptr::addr_of!(ONLINE) as *const u32).read_volatile() } as usize;
     crate::log!("smp: aps={} online={}", total, online);
+    if online > 1 {
+        spin_ms(40);
+        let t = AP_TICKS.load(Ordering::Relaxed);
+        if t > 0 {
+            crate::log!("smp: ap worker ticks={}", t);
+        }
+    }
 }
