@@ -25,6 +25,7 @@ pub fn idt_limit() -> u64 {
     IDT_LIMIT.load(core::sync::atomic::Ordering::Relaxed)
 }
 pub use task::{fpu_init, fpu_load, fpu_save, fpu_snapshot};
+pub use smp::cpu_id;
 #[unsafe(no_mangle)]
 extern "sysv64" fn syscall_dispatch(
     num: u64,
@@ -60,7 +61,8 @@ use x86_64::instructions::interrupts;
 use x86_64::instructions::segmentation::{CS, DS, ES, FS, GS, SS, Segment};
 use x86_64::instructions::tables::load_tss;
 use x86_64::registers::control::{Cr2, Cr4, Cr4Flags, Efer, EferFlags};
-use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
+use x86_64::structures::gdt::{Descriptor, SegmentSelector};
+use x86_64::structures::DescriptorTablePointer;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 use x86_64::structures::tss::TaskStateSegment;
 use x86_64::VirtAddr;
@@ -70,15 +72,18 @@ use x86_64::VirtAddr;
 struct AlignedStack<const N: usize>([u8; N]);
 
 static mut TSS: TaskStateSegment = TaskStateSegment::new();
+static mut AP_TSS: TaskStateSegment = TaskStateSegment::new();
 static mut DOUBLE_FAULT_STACK: AlignedStack<8192> = AlignedStack([0; 8192]);
 static mut BOOT_STACK: AlignedStack<65536> = AlignedStack([0; 65536]);
-static mut GDT: Option<GlobalDescriptorTable> = None;
+static mut AP_KSTACK: AlignedStack<65536> = AlignedStack([0; 65536]);
+static mut GDT_TABLE: [u64; 16] = [0; 16];
 static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 static USER_CS_SEL: AtomicU16 = AtomicU16::new(0);
 static USER_SS_SEL: AtomicU16 = AtomicU16::new(0);
 static KCS_SEL: AtomicU16 = AtomicU16::new(0);
 static KSS_SEL: AtomicU16 = AtomicU16::new(0);
 static TSS_SEL: AtomicU16 = AtomicU16::new(0);
+static AP_TSS_SEL: AtomicU16 = AtomicU16::new(0);
 
 pub fn user_cs() -> u16 {
     USER_CS_SEL.load(Ordering::Relaxed)
@@ -97,8 +102,13 @@ pub fn kernel_ss() -> u16 {
 }
 
 pub fn set_kernel_stack(top: VirtAddr) {
+    let tss = if crate::frame::smp::cpu_id() == 0 {
+        core::ptr::addr_of_mut!(TSS)
+    } else {
+        core::ptr::addr_of_mut!(AP_TSS)
+    };
     unsafe {
-        (*core::ptr::addr_of_mut!(TSS)).privilege_stack_table[0] = top;
+        (*tss).privilege_stack_table[0] = top;
     }
 }
 
@@ -172,40 +182,59 @@ pub fn init_protection() {
             VirtAddr::from_ptr(&*core::ptr::addr_of!(BOOT_STACK)) + 65536;
         (*core::ptr::addr_of_mut!(TSS)).interrupt_stack_table[0] =
             VirtAddr::from_ptr(&*core::ptr::addr_of!(DOUBLE_FAULT_STACK)) + 8192;
+        (*core::ptr::addr_of_mut!(AP_TSS)).privilege_stack_table[0] =
+            VirtAddr::from_ptr(&*core::ptr::addr_of!(AP_KSTACK)) + 65536;
+        (*core::ptr::addr_of_mut!(AP_TSS)).interrupt_stack_table[0] =
+            VirtAddr::from_ptr(&*core::ptr::addr_of!(DOUBLE_FAULT_STACK)) + 8192;
     }
+    let (ts_lo, ts_hi) = unsafe {
+        match Descriptor::tss_segment(&*core::ptr::addr_of!(TSS)) {
+            Descriptor::SystemSegment(l, h) => (l, h),
+            _ => (0, 0),
+        }
+    };
+    let (tsa_lo, tsa_hi) = unsafe {
+        match Descriptor::tss_segment(&*core::ptr::addr_of!(AP_TSS)) {
+            Descriptor::SystemSegment(l, h) => (l, h),
+            _ => (0, 0),
+        }
+    };
+    let table: [u64; 9] = [
+        0,
+        0x00AF9A000000FFFF,
+        0x00CF92000000FFFF,
+        0x00AFFA000000FFFF,
+        0x00CFF2000000FFFF,
+        ts_lo,
+        ts_hi,
+        tsa_lo,
+        tsa_hi,
+    ];
     unsafe {
-        core::ptr::write(
-            core::ptr::addr_of_mut!(GDT),
-            Some(GlobalDescriptorTable::new()),
+        core::ptr::copy_nonoverlapping(
+            table.as_ptr(),
+            core::ptr::addr_of_mut!(GDT_TABLE).cast::<u64>(),
+            table.len(),
         );
     }
-    let gdt = unsafe { (&mut *core::ptr::addr_of_mut!(GDT)).as_mut().unwrap() };
-    let kc = gdt.append(Descriptor::kernel_code_segment());
-    let kd = gdt.append(Descriptor::kernel_data_segment());
-    let uc = gdt.append(Descriptor::user_code_segment());
-    let ud = gdt.append(Descriptor::user_data_segment());
-    let ts = unsafe { gdt.append(Descriptor::tss_segment(&*core::ptr::addr_of!(TSS))) };
+    gdt_reload();
     unsafe {
-        (&*core::ptr::addr_of!(GDT))
-            .as_ref()
-            .unwrap()
-            .load();
-        CS::set_reg(kc);
-        SS::set_reg(kd);
-        DS::set_reg(kd);
-        ES::set_reg(kd);
-        FS::set_reg(kd);
-        GS::set_reg(kd);
-        load_tss(ts);
+        CS::set_reg(SegmentSelector::new(1, x86_64::PrivilegeLevel::Ring0));
+        SS::set_reg(SegmentSelector::new(2, x86_64::PrivilegeLevel::Ring0));
+        DS::set_reg(SegmentSelector::new(2, x86_64::PrivilegeLevel::Ring0));
+        ES::set_reg(SegmentSelector::new(2, x86_64::PrivilegeLevel::Ring0));
+        FS::set_reg(SegmentSelector::new(2, x86_64::PrivilegeLevel::Ring0));
+        GS::set_reg(SegmentSelector::new(2, x86_64::PrivilegeLevel::Ring0));
+        load_tss(SegmentSelector::new(5, x86_64::PrivilegeLevel::Ring0));
     }
-    USER_CS_SEL.store(uc.0 | 3, Ordering::Relaxed);
-    USER_SS_SEL.store(ud.0 | 3, Ordering::Relaxed);
-    KCS_SEL.store(kc.0, Ordering::Relaxed);
-    KSS_SEL.store(kd.0, Ordering::Relaxed);
-    TSS_SEL.store(ts.0, Ordering::Relaxed);
-    let entries = unsafe { &*core::ptr::addr_of!(GDT) }.as_ref().unwrap().entries();
-    GDT_BASE.store(entries.as_ptr() as u64, Ordering::Relaxed);
-    GDT_LIMIT.store((entries.len() * core::mem::size_of::<u64>() - 1) as u64, Ordering::Relaxed);
+    USER_CS_SEL.store(0x18 | 3, Ordering::Relaxed);
+    USER_SS_SEL.store(0x20 | 3, Ordering::Relaxed);
+    KCS_SEL.store(0x08, Ordering::Relaxed);
+    KSS_SEL.store(0x10, Ordering::Relaxed);
+    TSS_SEL.store(0x28, Ordering::Relaxed);
+    AP_TSS_SEL.store(0x38, Ordering::Relaxed);
+    GDT_BASE.store(core::ptr::addr_of!(GDT_TABLE) as u64, Ordering::Relaxed);
+    GDT_LIMIT.store((9 * core::mem::size_of::<u64>() - 1) as u64, Ordering::Relaxed);
     IDT_BASE.store(core::ptr::addr_of!(IDT) as u64, Ordering::Relaxed);
     IDT_LIMIT.store(
         core::mem::size_of::<InterruptDescriptorTable>() as u64 - 1,
@@ -233,12 +262,31 @@ pub fn init_protection() {
     };
 }
 
+pub fn switch_to_ap_stack() -> ! {
+    let top = core::ptr::addr_of!(AP_KSTACK) as u64 + 65536;
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "xor ebp, ebp",
+            "call {cont}",
+            top = in(reg) top,
+            cont = in(reg) crate::frame::smp::ap_worker as usize,
+            options(noreturn)
+        )
+    }
+}
+
+pub fn gdt_reload() {
+    let ptr = DescriptorTablePointer {
+        base: VirtAddr::new(core::ptr::addr_of!(GDT_TABLE) as u64),
+        limit: (9 * core::mem::size_of::<u64>() - 1) as u16,
+    };
+    unsafe { x86_64::instructions::tables::lgdt(&ptr) };
+}
+
 pub fn ap_restore_tables() {
     unsafe {
-        (&*core::ptr::addr_of!(GDT))
-            .as_ref()
-            .unwrap()
-            .load();
+        gdt_reload();
         Cr4::write(Cr4::read() | Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
         let tss_desc = GDT_BASE.load(Ordering::Relaxed)
             + ((TSS_SEL.load(Ordering::Relaxed) >> 3) as u64) * 8;

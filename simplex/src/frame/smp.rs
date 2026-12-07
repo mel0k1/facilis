@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
 use x86_64::registers::control::Cr3;
@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 static ONLINE: AtomicU32 = AtomicU32::new(0);
 static AP_TICKS: AtomicU32 = AtomicU32::new(0);
+static BSP_ID: AtomicU8 = AtomicU8::new(0);
 
 core::arch::global_asm!(
     ".intel_syntax noprefix",
@@ -117,6 +118,10 @@ extern "sysv64" fn ap_main(_idx: u64) -> ! {
         core::ptr::write_volatile(core::ptr::addr_of!(ONLINE) as *mut u32, 1);
     }
     crate::frame::ap_restore_tables();
+    crate::frame::switch_to_ap_stack();
+}
+
+pub extern "sysv64" fn ap_worker() -> ! {
     let base = lapic_base();
     write32(base + 0xF0, 0x151); // APIC enable (bit 8) | spurious vector 0x51
     write32(base + 0x3E0, 0x3); // timer divide by 16
@@ -126,14 +131,19 @@ extern "sysv64" fn ap_main(_idx: u64) -> ! {
         x86_64::instructions::interrupts::enable();
         x86_64::instructions::hlt();
         if AP_TICKS.load(Ordering::Relaxed) & 0xF == 0 {
-            crate::fs::cache_flush_aged(crate::frame::legacy::uptime_ms());
+            core::hint::spin_loop();
         }
     }
 }
 
 pub fn ap_tick(_saved_rsp: u64) {
-    write32(lapic_base() + 0xB0, 0); // LAPIC EOI
+    write32(lapic_base() + 0xB0, 0);
     AP_TICKS.fetch_add(1, Ordering::Relaxed);
+    crate::proc::wake_sleepers(crate::frame::legacy::uptime_ms());
+    crate::proc::record_saved(_saved_rsp);
+    if crate::proc::can_preempt() {
+        crate::proc::schedule_switch();
+    }
 }
 
 fn read8(phys: u64) -> u8 {
@@ -306,6 +316,15 @@ fn rdmsr_raw(msr: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
+pub fn cpu_id() -> usize {
+    let id = (read32(lapic_base() + 0x20) >> 24) as u8;
+    if id == BSP_ID.load(Ordering::Relaxed) {
+        0
+    } else {
+        1
+    }
+}
+
 fn lapic_base() -> u64 {
     rdmsr_raw(0x1B) & 0xFFFFF000
 }
@@ -327,6 +346,7 @@ pub fn init() {
     crate::log!("smp: madt targets {:?}", targets);
     let base = lapic_base();
     let bsp_id = (read32(base + 0x20) >> 24) & 0xFF;
+    BSP_ID.store(bsp_id as u8, Ordering::Relaxed);
     let targets: Vec<u8> = targets.into_iter().filter(|t| *t != bsp_id as u8).collect();
     let total = targets.len() + 1;
     if targets.is_empty() {

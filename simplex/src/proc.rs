@@ -10,6 +10,7 @@ use crate::frame::lk;
 use crate::frame::mem::{alloc_frame, AddressSpace};
 use crate::frame::task::{self as ftask, FPU_AREA, IMAGE_SIZE};
 use crate::frame;
+use crate::frame::cpu_id;
 use crate::log;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -119,7 +120,7 @@ static TERM: AtomicU64 = AtomicU64::new(1);
 
 pub fn sys_setpgid(pid: u64, pgid: u64) -> u64 {
     let mut s = SCHED.lock();
-    let cur = match s.current {
+    let cur = match s.current[cpu_id()] {
         Some(i) => s.tasks[i as usize].id,
         None => return err(EINVAL),
     };
@@ -218,7 +219,7 @@ fn open_proc_status(pid: u64) -> u64 {
         None => return err(ENOENT),
     };
     let mut s = SCHED.lock();
-    let id = match s.current {
+    let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return err(EBADF),
     };
@@ -238,7 +239,7 @@ pub fn fifo_open_reset(h: u64) {
 
 pub fn has_pending_blocker() -> bool {
     let s = SCHED.lock();
-    match s.current {
+    match s.current[cpu_id()] {
         Some(i) => {
             let t = &s.tasks[i as usize];
             let cont = 1u64 << SIGCONT;
@@ -250,7 +251,7 @@ pub fn has_pending_blocker() -> bool {
 
 pub fn sys_getppid() -> u64 {
     let s = SCHED.lock();
-    match s.current {
+    match s.current[cpu_id()] {
         Some(i) => s.tasks[i as usize].ppid,
         None => 0,
     }
@@ -280,7 +281,7 @@ pub fn sys_umount(ptr: u64, len: u64) -> u64 {
 
 pub fn sys_getpgid(pid: u64) -> u64 {
     let mut s = SCHED.lock();
-    let cur = match s.current {
+    let cur = match s.current[cpu_id()] {
         Some(i) => s.tasks[i as usize].id,
         None => return u64::MAX,
     };
@@ -293,7 +294,7 @@ pub fn sys_getpgid(pid: u64) -> u64 {
 
 pub fn sys_setsid() -> u64 {
     let mut s = SCHED.lock();
-    let cur = match s.current {
+    let cur = match s.current[cpu_id()] {
         Some(i) => i as usize,
         None => return u64::MAX,
     };
@@ -308,7 +309,7 @@ pub fn sys_setsid() -> u64 {
 
 pub fn sys_tcsetpgrp(pgid: u64) -> u64 {
     let mut s = SCHED.lock();
-    let cur_sid = match s.current {
+    let cur_sid = match s.current[cpu_id()] {
         Some(i) => s.tasks[i as usize].sid,
         None => return u64::MAX,
     };
@@ -375,7 +376,8 @@ pub struct Scheduler {
     tasks: Vec<Task>,
     ready: VecDeque<u64>,
     free_slots: Vec<usize>,
-    current: Option<u64>,
+    current: [Option<u64>; 2],
+    local: [VecDeque<u64>; 2],
     next_id: u64,
 }
 
@@ -384,16 +386,17 @@ static SCHED: lk::Lk<Scheduler> = lk::Lk::new(
         tasks: Vec::new(),
         ready: VecDeque::new(),
         free_slots: Vec::new(),
-        current: None,
+        current: [None, None],
+        local: [VecDeque::new(), VecDeque::new()],
         next_id: 0,
     },
     "SCHED",
 );
 
-static CURRENT_ID: AtomicU64 = AtomicU64::new(0);
+static CURRENT_ID: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 pub fn current_id_raw() -> u64 {
-    CURRENT_ID.load(Ordering::Relaxed)
+    CURRENT_ID[crate::frame::cpu_id()].load(Ordering::Relaxed)
 }
 
 pub fn state_name(s: &State) -> &'static str {
@@ -423,7 +426,7 @@ fn state_payload(s: &State) -> u64 {
 
 pub fn task_dump_raw(holder: u64) {
     SCHED.peek(|s| {
-        let cur = match s.current {
+        let cur = match s.current[cpu_id()] {
             Some(c) => c as u64,
             None => u64::MAX,
         };
@@ -454,14 +457,14 @@ fn set_rax(rsp: u64, val: u64) {
 
 pub fn record_saved(rsp: u64) {
     let mut s = SCHED.lock();
-    if let Some(c) = s.current {
+    if let Some(c) = s.current[cpu_id()] {
         s.tasks[c as usize].saved_rsp = rsp;
     }
 }
 
 pub fn current_id() -> u64 {
     let s = SCHED.lock();
-    match s.current {
+    match s.current[cpu_id()] {
         Some(c) => s.tasks[c as usize].id,
         None => u64::MAX,
     }
@@ -471,29 +474,46 @@ pub fn schedule_switch() {
     loop {
         let chosen = {
             let mut s = SCHED.lock();
-            let next = match s.ready.pop_front() {
-                Some(id) => Some(id as usize),
-                None => match s.current {
-                    Some(c) if s.tasks[c as usize].state == State::Ready => Some(c as usize),
-                    _ => None,
-                },
+            let cur_ready = match s.current[cpu_id()] {
+                Some(c) if s.tasks[c as usize].state == State::Ready => Some(c as usize),
+                _ => None,
+            };
+            let other = 1 - cpu_id();
+            let next = 'pick: {
+                while let Some(id) = s.local[cpu_id()].pop_front() {
+                    if s.tasks[id as usize].state == State::Ready {
+                        break 'pick Some(id as usize);
+                    }
+                }
+                while let Some(id) = s.ready.pop_front() {
+                    if s.tasks[id as usize].state == State::Ready {
+                        break 'pick Some(id as usize);
+                    }
+                }
+                while let Some(id) = s.local[other].pop_front() {
+                    if s.tasks[id as usize].state == State::Ready {
+                        break 'pick Some(id as usize);
+                    }
+                }
+                cur_ready
             };
             match next {
                 None => None,
                 Some(idx) => {
-                    if let Some(c) = s.current {
+                    if let Some(c) = s.current[cpu_id()] {
                         if c != idx as u64 && s.tasks[c as usize].state == State::Ready {
-                            s.ready.push_back(c);
+                            s.local[cpu_id()].push_back(c);
                         }
                     }
-                    let prev_fpu = s.current.map(|c| s.tasks[c as usize].fpu.as_ptr() as *mut u8);
+                    let prev_fpu = s.current[cpu_id()].map(|c| s.tasks[c as usize].fpu.as_ptr() as *mut u8);
                     let next_fpu = s.tasks[idx].fpu.as_ptr() as *mut u8;
-                    let same_task = s.current == Some(idx as u64);
-                    s.current = Some(idx as u64);
-                    CURRENT_ID.store(s.tasks[idx].id, Ordering::Relaxed);
+                    let same_task = s.current[cpu_id()] == Some(idx as u64);
+                    s.current[cpu_id()] = Some(idx as u64);
+                    CURRENT_ID[cpu_id()].store(s.tasks[idx].id, Ordering::Relaxed);
                     let t = &mut s.tasks[idx];
                     frame::set_kernel_stack(VirtAddr::new(t.kstack_top));
                     frame::mem::switch_cr3(t.cr3);
+                    x86_64::instructions::interrupts::disable();
                     Some((prev_fpu, next_fpu, same_task, t.saved_rsp))
                 }
             }
@@ -522,18 +542,18 @@ pub fn schedule_switch() {
                     drop(s);
                     frame::halt("no runnable tasks, halting");
                 }
-                if s.current.is_none() {
+                if s.current[cpu_id()].is_none() {
                     drop(s);
                     crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
                     return;
                 }
-                let prev_fpu = match s.current {
+                let prev_fpu = match s.current[cpu_id()] {
                     Some(c) => s.tasks[c as usize].fpu.as_ptr() as *mut u8,
                     None => core::ptr::null_mut(),
                 };
-                s.current = None;
-                CURRENT_ID.store(u64::MAX, Ordering::Relaxed);
-                let rsp = ftask::idle_rsp();
+                s.current[cpu_id()] = None;
+                CURRENT_ID[cpu_id()].store(u64::MAX, Ordering::Relaxed);
+                let rsp = ftask::idle_rsp(cpu_id());
                 drop(s);
                 crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
                 if !prev_fpu.is_null() {
@@ -662,6 +682,9 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
 fn place_task(t: Task, s: &mut Scheduler) -> usize {
     match s.free_slots.pop() {
         Some(slot) => {
+            s.local[0].retain(|&x| x != slot as u64);
+            s.local[1].retain(|&x| x != slot as u64);
+            s.ready.retain(|&x| x != slot as u64);
             s.tasks[slot] = t;
             slot
         }
@@ -675,6 +698,9 @@ fn place_task(t: Task, s: &mut Scheduler) -> usize {
             };
             match slot {
                 Some(i) => {
+                    s.local[0].retain(|&x| x != i as u64);
+                    s.local[1].retain(|&x| x != i as u64);
+                    s.ready.retain(|&x| x != i as u64);
                     s.tasks[i] = t;
                     i
                 }
@@ -693,7 +719,7 @@ fn push_task(blob: &[u8]) -> u64 {
     s.next_id += 1;
     let mut t = create_task(blob, &[], &[]);
     t.id = id;
-    match s.current {
+    match s.current[cpu_id()] {
         Some(c) => {
             t.pgid = s.tasks[c as usize].pgid;
             t.sid = s.tasks[c as usize].sid;
@@ -762,7 +788,7 @@ pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -
     let sig = if kind == 0 { SIGSEGV } else { SIGILL };
     let (handler, tramp) = {
         let mut s = SCHED.lock();
-        let id = match s.current {
+        let id = match s.current[cpu_id()] {
             Some(i) => i,
             None => return false,
         };
@@ -881,7 +907,7 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
     let mut t = create_task(&blob_data, &argv, &env);
     t.id = id;
     let mut s = SCHED.lock();
-    match s.current {
+    match s.current[cpu_id()] {
         Some(c) => {
             t.pgid = s.tasks[c as usize].pgid;
             t.sid = s.tasks[c as usize].sid;
@@ -939,7 +965,7 @@ pub fn wait(target: u64, current: u64) -> Result<u64, u64> {
 
 pub fn fork_current() -> u64 {
     let mut s = SCHED.lock();
-    let cur = match s.current {
+    let cur = match s.current[cpu_id()] {
         Some(i) => i as usize,
         None => return err(EAGAIN),
     };
@@ -1016,7 +1042,7 @@ pub fn can_preempt() -> bool {
         Some(g) => g,
         None => return false,
     };
-    match s.current {
+    match s.current[cpu_id()] {
         Some(i) => !s.tasks[i as usize].no_preempt,
         None => true,
     }
@@ -1024,7 +1050,7 @@ pub fn can_preempt() -> bool {
 
 pub fn set_no_preempt(on: bool) {
     let mut s = SCHED.lock();
-    if let Some(i) = s.current {
+    if let Some(i) = s.current[cpu_id()] {
         s.tasks[i as usize].no_preempt = on;
     }
 }
@@ -1048,7 +1074,7 @@ pub fn wake_sleepers(now: u64) {
 pub fn sleep_for(ms: u64) -> ! {
     let deadline = frame::legacy::uptime_ms() + ms;
     let mut s = SCHED.lock();
-    let id = s.current.expect("sleep outside task");
+    let id = s.current[cpu_id()].expect("sleep outside task");
     s.tasks[id as usize].state = State::Sleeping(deadline);
     drop(s);
     loop {
@@ -1058,7 +1084,7 @@ pub fn sleep_for(ms: u64) -> ! {
 
 pub fn block_for_key(ptr: u64, cap: u64) -> ! {
     let mut s = SCHED.lock();
-    let id = s.current.expect("read outside task");
+    let id = s.current[cpu_id()].expect("read outside task");
     {
         let t = &mut s.tasks[id as usize];
         t.io_ptr = ptr;
@@ -1115,7 +1141,7 @@ pub fn key_wake() {
 pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
     let entry = {
         let s = SCHED.lock();
-        let id = match s.current {
+        let id = match s.current[cpu_id()] {
             Some(i) => i,
             None => return err(EBADF),
         };
@@ -1128,7 +1154,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
         FdKind::Keyboard if entry.rights & FD_READ != 0 => {
             let bg_group = {
                 let mut s = SCHED.lock();
-                let id = match s.current {
+                let id = match s.current[cpu_id()] {
                     Some(i) => i,
                     None => return err(EBADF),
                 };
@@ -1162,7 +1188,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
                 .unwrap_or(u64::MAX);
             if res != u64::MAX {
                 let mut s = SCHED.lock();
-                let id = match s.current {
+                let id = match s.current[cpu_id()] {
                     Some(i) => i,
                     None => return res,
                 };
@@ -1178,7 +1204,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
 pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
     let entry = {
         let s = SCHED.lock();
-        let id = match s.current {
+        let id = match s.current[cpu_id()] {
             Some(i) => i,
             None => return err(EBADF),
         };
@@ -1208,7 +1234,7 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
                 return err(EIO);
             }
             let mut s = SCHED.lock();
-            let id = match s.current {
+            let id = match s.current[cpu_id()] {
                 Some(i) => i,
                 None => return n,
             };
@@ -1222,7 +1248,7 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
 
 pub fn fd_info(fd: u64) -> u64 {
     let s = SCHED.lock();
-    let id = match s.current {
+    let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return u64::MAX,
     };
@@ -1240,7 +1266,7 @@ pub fn fd_info(fd: u64) -> u64 {
 
 pub fn fd_dup(fd: u64) -> u64 {
     let mut s = SCHED.lock();
-    let id = match s.current {
+    let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return err(EBADF),
     };
@@ -1302,7 +1328,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
     }
     let pages = len.div_ceil(4096);
     let mut s = SCHED.lock();
-    let cur = match s.current {
+    let cur = match s.current[cpu_id()] {
         Some(i) => i as usize,
         None => return err(EINVAL),
     };
@@ -1378,7 +1404,7 @@ pub fn sys_munmap(addr: u64, len: u64) -> u64 {
     }
     let pages = len.div_ceil(4096);
     let mut s = SCHED.lock();
-    let cur = match s.current {
+    let cur = match s.current[cpu_id()] {
         Some(i) => i as usize,
         None => return err(EINVAL),
     };
@@ -1399,7 +1425,7 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> u64 {
     }
     let pages = len.div_ceil(4096);
     let mut s = SCHED.lock();
-    let cur = match s.current {
+    let cur = match s.current[cpu_id()] {
         Some(i) => i as usize,
         None => return err(EINVAL),
     };
@@ -1414,7 +1440,7 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> u64 {
 
 pub fn sys_brk(new: u64) -> u64 {
     let mut s = SCHED.lock();
-    let id = match s.current {
+    let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return err(EINVAL),
     };
@@ -1474,7 +1500,7 @@ fn pipe_writer_gone_locked(s: &mut Scheduler, h: u64) {
 pub fn fd_close(fd: u64) -> u64 {
     let closed_node = {
         let mut s = SCHED.lock();
-        let id = match s.current {
+        let id = match s.current[cpu_id()] {
             Some(i) => i,
             None => return err(EBADF),
         };
@@ -1542,7 +1568,7 @@ pub fn fd_open(path: &[u8], flags: u64) -> u64 {
         return err(EBADF);
     }
     let mut s = SCHED.lock();
-    let id = match s.current {
+    let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return err(EBADF),
     };
@@ -1576,7 +1602,7 @@ pub fn fd_count_on_data(dev: u8, start: u32) -> u32 {
 pub fn pread_fd(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
     let entry = {
         let s = SCHED.lock();
-        let id = match s.current {
+        let id = match s.current[cpu_id()] {
             Some(i) => i,
             None => return err(EBADF),
         };
@@ -1605,7 +1631,7 @@ pub fn pread_fd(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
 pub fn pwrite_fd(fd: u64, ptr: u64, len: u64, offset: u64) -> u64 {
     let entry = {
         let s = SCHED.lock();
-        let id = match s.current {
+        let id = match s.current[cpu_id()] {
             Some(i) => i,
             None => return err(EBADF),
         };
@@ -1629,7 +1655,7 @@ pub fn pwrite_fd(fd: u64, ptr: u64, len: u64, offset: u64) -> u64 {
 
 pub fn fd_seek(fd: u64, off: u64, whence: u64) -> u64 {
     let mut s = SCHED.lock();
-    let id = match s.current {
+    let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return err(EBADF),
     };
@@ -1658,7 +1684,7 @@ pub fn pipe_pair() -> Option<(u64, u64)> {
         return None;
     }
     let mut s = SCHED.lock();
-    let id = s.current?;
+    let id = s.current[cpu_id()]?;
     let rd = s.tasks[id as usize].alloc_fd();
     s.tasks[id as usize].fds[rd as usize] =
         FdEntry { kind: FdKind::Pipe(h), rights: FD_READ, offset: 0 };
@@ -1701,7 +1727,7 @@ pub fn mutex_lock(h: u64) -> u64 {
         }
     }
     let mut s = SCHED.lock();
-    let id = s.current.expect("mutex_lock outside task");
+    let id = s.current[cpu_id()].expect("mutex_lock outside task");
     s.tasks[id as usize].state = State::BlockedMutex(h);
     drop(s);
     loop {
@@ -1802,7 +1828,7 @@ pub fn sem_wait(h: u64) -> u64 {
         }
     }
     let mut s = SCHED.lock();
-    let id = s.current.expect("sem_wait outside task");
+    let id = s.current[cpu_id()].expect("sem_wait outside task");
     s.tasks[id as usize].state = State::BlockedSem(h);
     drop(s);
     loop {
@@ -1846,7 +1872,7 @@ pub fn cv_wait(hcv: u64, hsem: u64) -> u64 {
         return err(EINVAL);
     }
     let mut s = SCHED.lock();
-    let id = s.current.expect("cv_wait outside task");
+    let id = s.current[cpu_id()].expect("cv_wait outside task");
     match (0..s.tasks.len()).find(|&i| s.tasks[i].state == State::BlockedSem(hsem)) {
         Some(idx) => {
             set_rax(s.tasks[idx].saved_rsp, 0);
@@ -1923,7 +1949,7 @@ pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
         return 0;
     }
     let mut s = SCHED.lock();
-    let id = s.current.expect("read outside task");
+    let id = s.current[cpu_id()].expect("read outside task");
     {
         let t = &mut s.tasks[id as usize];
         t.io_ptr = ptr;
@@ -1966,7 +1992,7 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
     deliver_reader(h);
     if wrote < len {
         let mut s = SCHED.lock();
-        let id = s.current.expect("write outside task");
+        let id = s.current[cpu_id()].expect("write outside task");
         {
             let t = &mut s.tasks[id as usize];
             t.io_ptr = ptr + wrote;
@@ -2075,7 +2101,7 @@ fn deliver_reader(h: u64) {
 
 pub fn yield_now() {
     let s = SCHED.lock();
-    let id = s.current.expect("yield outside task");
+    let id = s.current[cpu_id()].expect("yield outside task");
     let rsp = s.tasks[id as usize].saved_rsp;
     set_rax(rsp, 0);
     drop(s);
@@ -2084,7 +2110,7 @@ pub fn yield_now() {
 
 fn stop_current() -> ! {
     let mut s = SCHED.lock();
-    let cur = s.current.expect("no current task");
+    let cur = s.current[cpu_id()].expect("no current task");
     s.tasks[cur as usize].state = State::Stopped;
     drop(s);
     loop {
@@ -2095,7 +2121,7 @@ fn stop_current() -> ! {
 pub fn exit_current(code: u64) -> ! {
     let (file_nodes, dead_cr3) = {
         let mut s = SCHED.lock();
-        let cur = s.current.expect("no current task");
+        let cur = s.current[cpu_id()].expect("no current task");
         let pid = s.tasks[cur as usize].id;
         let file_nodes: Vec<usize> = s.tasks[cur as usize]
             .fds
@@ -2168,7 +2194,7 @@ pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64, flags: u64) -> u64 {
         return err(EINVAL);
     }
     let mut s = SCHED.lock();
-    let id = match s.current {
+    let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return err(ESRCH),
     };
@@ -2258,7 +2284,7 @@ fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64, value: u64) -> bool
 pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
     let (sig, value, handler, tramp) = {
         let mut s = SCHED.lock();
-        let id = match s.current {
+        let id = match s.current[cpu_id()] {
             Some(i) => i,
             None => return ret,
         };
@@ -2303,7 +2329,7 @@ pub fn sig_return(uctx: u64) -> u64 {
         None => return err(EFAULT),
     };
     let mut s = SCHED.lock();
-    let id = match s.current {
+    let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return err(ESRCH),
     };

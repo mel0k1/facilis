@@ -253,6 +253,9 @@ fn cache_write(dev: u8, lba: u64, data: &[u8; 512]) -> bool {
 }
 
 pub fn cache_flush_aged(now: u64) {
+    if !x86_64::instructions::interrupts::are_enabled() {
+        return;
+    }
     let mut cache = CACHE.lock();
     for i in 0..cache.len() {
         if cache[i].used && cache[i].dirty && now.saturating_sub(cache[i].dirty_ms) >= FLUSH_AGE_MS {

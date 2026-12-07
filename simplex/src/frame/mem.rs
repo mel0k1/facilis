@@ -171,6 +171,7 @@ impl Frames {
         if self.mode != AllocMode::Bitmap {
             return;
         }
+
         let idx = (frame.start_address().as_u64() / 4096) as usize;
         let w = idx / 64;
         let bit = idx % 64;

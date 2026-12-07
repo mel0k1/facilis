@@ -11,10 +11,10 @@ pub const FPU_AREA: usize = 512;
 #[repr(align(16))]
 struct IdleStack([u8; IDLE_STACK_SIZE]);
 
-static mut IDLE_STACK: IdleStack = IdleStack([0; IDLE_STACK_SIZE]);
+static mut IDLE_STACK: [IdleStack; 2] = [IdleStack([0; IDLE_STACK_SIZE]), IdleStack([0; IDLE_STACK_SIZE])];
 
-pub fn idle_rsp() -> u64 {
-    let top = core::ptr::addr_of_mut!(IDLE_STACK) as *mut u8 as u64 + IDLE_STACK_SIZE as u64;
+pub fn idle_rsp(cpu: usize) -> u64 {
+    let top = unsafe { core::ptr::addr_of_mut!(IDLE_STACK[cpu]) } as *mut u8 as u64 + IDLE_STACK_SIZE as u64;
     let mut vals = [0u64; 20];
     vals[15] = stubs::idle_loop as usize as u64;
     vals[16] = kernel_cs() as u64;
