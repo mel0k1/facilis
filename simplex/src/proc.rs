@@ -21,7 +21,6 @@ pub const USER_HEAP_BASE: u64 = 0x5000_0000;
 pub const USER_HEAP_MAX: u64 = USER_HEAP_BASE + 2 * 1024 * 1024;
 pub const MMAP_BASE: u64 = 0x6000_0000;
 pub const MMAP_MAX: u64 = MMAP_BASE + 8 * 1024 * 1024;
-const USER_ENTRY_RSP: u64 = USER_STACK_TOP - 8;
 const KSTACK_SIZE: usize = 65536;
 const PIPE_CAP: usize = 4096;
 const FD_READ: u8 = 1;
@@ -112,11 +111,9 @@ pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
 pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
-pub const EEXIST: i64 = 17;
 pub const EBUSY: i64 = 16;
 pub const EINVAL: i64 = 22;
 pub const ESPIPE: i64 = 29;
-pub const EPIPE: i64 = 32;
 
 static TERM: AtomicU64 = AtomicU64::new(1);
 
@@ -1561,13 +1558,6 @@ pub fn fd_open(path: &[u8], flags: u64) -> u64 {
     fd
 }
 
-pub fn fd_open_on(node: usize) -> bool {
-    let s = SCHED.lock();
-    s.tasks
-        .iter()
-        .any(|t| t.fds.iter().any(|e| matches!(e.kind, FdKind::File(n) if n == node)))
-}
-
 pub fn fd_count_on_data(dev: u8, start: u32) -> u32 {
     let s = SCHED.lock();
     s.tasks
@@ -2165,9 +2155,6 @@ pub fn exit_current(code: u64) -> ! {
 
 pub const SIGINT: u64 = 2;
 pub const SIGKILL: u64 = 9;
-pub const SIGUSR1: u64 = 10;
-pub const SIGUSR2: u64 = 12;
-pub const SIGTERM: u64 = 15;
 pub const SIGCONT: u64 = 18;
 pub const SIGSTOP: u64 = 19;
 pub const SIGTSTP: u64 = 20;

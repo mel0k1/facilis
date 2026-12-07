@@ -284,10 +284,6 @@ pub fn alloc_frame() -> Option<PhysFrame<Size4KiB>> {
     FRAMES.lock().alloc()
 }
 
-pub fn free_frame(frame: PhysFrame<Size4KiB>) {
-    FRAMES.lock().release(frame)
-}
-
 pub fn frame_stats() -> (u64, u64) {
     let f = FRAMES.lock();
     (f.total_frames, f.free_frames)
@@ -639,11 +635,6 @@ pub fn user_write_in(
         done += n as usize;
     }
     Some(done)
-}
-
-pub fn tables_dump(virt: VirtAddr) {
-    let (p4, _) = Cr3::read();
-    tables::walk_dump(p4, virt);
 }
 
 pub fn switch_cr3(f: PhysFrame<Size4KiB>) {

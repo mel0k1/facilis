@@ -16,7 +16,6 @@ pub const KIND_PSEUDO: u8 = 3;
 pub const KIND_FIFO: u8 = 4;
 const TOMBSTONE: u8 = 0xFF;
 const EOC: u32 = 0xFFFF_FFFF;
-const FAT_ENTRIES: usize = 8192;
 const ENTRIES_PER_SECTOR: usize = 128;
 const DIR_ENTRIES_PER_CLUSTER: usize = 17;
 const MAX_DEPTH: usize = 8;
@@ -24,7 +23,6 @@ const CACHE_SLOTS: usize = 128;
 
 pub const MODE_RDONLY: u64 = 0;
 pub const MODE_WRONLY: u64 = 1;
-pub const MODE_RDWR: u64 = 2;
 pub const O_CREAT: u64 = 0x40;
 pub const R_READ: u8 = 1;
 pub const R_WRITE: u8 = 2;

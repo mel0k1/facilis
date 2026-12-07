@@ -29,10 +29,6 @@ impl<T> Lk<T> {
         }
     }
 
-    pub fn id(&self) -> &'static str {
-        self.id
-    }
-
     pub fn lock(&self) -> Lg<'_, T> {
         let if_was = IRQ_SAFE && interrupts::are_enabled();
         if IRQ_SAFE {
