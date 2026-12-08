@@ -819,6 +819,30 @@ pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -
     if kind == 0 && err & 2 != 0 && crate::frame::mem::cow_resolve(cr2) {
         return true;
     }
+    {
+        let mut s = SCHED.lock();
+        let c = s.current[cpu_id()];
+        let (tid, tcr3, tsaved, tstate) = match c {
+            Some(i) => {
+                let t = &s.tasks[i as usize];
+                (
+                    t.id,
+                    t.cr3.start_address().as_u64(),
+                    t.saved_rsp,
+                    state_name(&t.state).as_bytes()[0] as u64,
+                )
+            }
+            None => (0, 0, 0, 0),
+        };
+        let actual_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+        crate::frame::emerg_hex(b'S', c.map(|i| i as u64).unwrap_or(u64::MAX));
+        crate::frame::emerg_hex(b'I', tid);
+        crate::frame::emerg_hex(b'V', tsaved);
+        crate::frame::emerg_hex(b'J', tcr3);
+        crate::frame::emerg_hex(b'A', actual_cr3);
+        crate::frame::emerg_hex(b'T', tstate);
+        let _ = tid;
+    }
     let sig = if kind == 0 { SIGSEGV } else { SIGILL };
     let (handler, tramp) = {
         let mut s = SCHED.lock();
