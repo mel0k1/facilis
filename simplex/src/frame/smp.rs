@@ -325,6 +325,10 @@ fn rdmsr_raw(msr: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
+pub fn lapic_id_raw() -> u8 {
+    (read32(lapic_base() + 0x20) >> 24) as u8
+}
+
 pub fn cpu_id() -> usize {
     let id = (read32(lapic_base() + 0x20) >> 24) as u8;
     if id == BSP_ID.load(Ordering::Relaxed) {

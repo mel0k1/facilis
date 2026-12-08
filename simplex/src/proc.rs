@@ -2467,6 +2467,8 @@ pub fn tick_probe(tag: u8, saved_rsp: u64) {
     crate::frame::modem_raw(tag);
     crate::frame::modem_raw(b']');
     crate::frame::modem_raw(b'0' + cpu as u8);
+    let lapic_id = crate::frame::smp::lapic_id_raw();
+    crate::frame::modem_raw(b'0' + lapic_id);
     crate::frame::modem_raw(b' ');
     crate::frame::modem_hex(saved_rsp);
     crate::frame::modem_hex(rip);
