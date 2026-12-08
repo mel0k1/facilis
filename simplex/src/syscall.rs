@@ -115,6 +115,7 @@ pub extern "sysv64" fn syscall_dispatch(
     saved_rsp: u64,
 ) -> u64 {
     proc::record_saved(saved_rsp);
+    crate::log!("sys {} pid {}", num, crate::proc::current_id());
     let _guard = NoPreempt::new();
     let r = match num {
         SYS_READ => sys_read(a1, a2, a3),

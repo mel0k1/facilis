@@ -27,6 +27,12 @@ pub fn idle_rsp(cpu: usize) -> u64 {
 }
 
 pub fn activate(rsp: u64) -> ! {
+    let rip = unsafe { super::ctx_read(rsp, 15) };
+    let cs = unsafe { super::ctx_read(rsp, 16) } as u16;
+    if rip == 0 || cs == 0 || cs > 0x2f {
+        crate::log!("act BAD rsp={:#x} rip={:#x} cs={:#x}", rsp, rip, cs);
+    }
+    crate::log!("act go rsp={:#x} rip={:#x}", rsp, rip);
     unsafe { stubs::restore_task(rsp) };
     loop {
         core::hint::spin_loop();

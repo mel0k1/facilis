@@ -459,6 +459,12 @@ fn set_rax(rsp: u64, val: u64) {
 }
 
 pub fn record_saved(rsp: u64) {
+    // A tick that fired on a non-task stack (idle/boot) must never
+    // stamp its throwaway ctx into a task slot, even if it blocked on
+    // the lock long enough for the scheduler to move on meanwhile.
+    if (rsp >> 48) != 0xffff {
+        return;
+    }
     let mut s = SCHED.lock();
     if let Some(c) = s.current[cpu_id()] {
         s.tasks[c as usize].saved_rsp = rsp;
@@ -470,6 +476,13 @@ pub fn current_id() -> u64 {
     match s.current[cpu_id()] {
         Some(c) => s.tasks[c as usize].id,
         None => u64::MAX,
+    }
+}
+
+pub fn peek_current(cpu: usize) -> Option<u64> {
+    match SCHED.try_lock() {
+        Some(s) => s.current[cpu],
+        None => Some(u64::MAX),
     }
 }
 
@@ -523,6 +536,20 @@ pub fn schedule_switch() {
                     let same_task = s.current[cpu_id()] == Some(idx as u64);
                     s.current[cpu_id()] = Some(idx as u64);
                     CURRENT_ID[cpu_id()].store(s.tasks[idx].id, Ordering::Relaxed);
+                    if idx == 0 {
+                        let r = frame::ctx_read_pub(s.tasks[0].saved_rsp, 15);
+                        let ur = frame::ctx_read_pub(s.tasks[0].saved_rsp, 18);
+                        let us = frame::ctx_read_pub(s.tasks[0].saved_rsp, 19);
+                        let fl = frame::ctx_read_pub(s.tasks[0].saved_rsp, 17);
+                        crate::log!(
+                            "pick s0 rip={:#x} usr_rsp={:#x} ss={:#x} fl={:#x} st={}",
+                            r,
+                            ur,
+                            us,
+                            fl,
+                            state_name(&s.tasks[0].state)
+                        );
+                    }
                     let t = &mut s.tasks[idx];
                     frame::set_kernel_stack(VirtAddr::new(t.kstack_top));
                     frame::mem::switch_cr3(t.cr3);
@@ -704,7 +731,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
 }
 
 fn place_task(t: Task, s: &mut Scheduler) -> usize {
-    match s.free_slots.pop() {
+    let chosen = match s.free_slots.pop() {
         Some(slot) => {
             s.local[0].retain(|&x| x != slot as u64);
             s.local[1].retain(|&x| x != slot as u64);
@@ -744,7 +771,16 @@ fn place_task(t: Task, s: &mut Scheduler) -> usize {
                 }
             }
         }
+    };
+    if chosen == 0 {
+        crate::log!(
+            "place s0 id={} rsp={:#x} cr3={:#x}",
+            s.tasks[0].id,
+            s.tasks[0].saved_rsp,
+            s.tasks[0].cr3.start_address().as_u64()
+        );
     }
+    chosen
 }
 
 fn push_task(blob: &[u8]) -> u64 {
@@ -2225,6 +2261,9 @@ pub fn exit_current(code: u64) -> ! {
         }
         if woken > 0 && !s.tasks[cur as usize].reaped {
             s.tasks[cur as usize].reaped = true;
+            if cur == 0 {
+                crate::log!("reap s0 exit pid={}", s.tasks[cur as usize].id);
+            }
             if s.current.iter().any(|c| *c == Some(cur as u64)) {
                 s.pending_free.push(cur as usize);
             } else {

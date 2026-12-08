@@ -102,6 +102,14 @@ pub fn kernel_ss() -> u16 {
 }
 
 pub fn set_kernel_stack(top: VirtAddr) {
+    if (top.as_u64() >> 48) != 0xffff {
+        crate::log!(
+            "setks NONK cpu={} cur={:?} top={:#x}",
+            crate::frame::smp::cpu_id(),
+            crate::proc::peek_current(crate::frame::smp::cpu_id()),
+            top.as_u64()
+        );
+    }
     let tss = if crate::frame::smp::cpu_id() == 0 {
         core::ptr::addr_of_mut!(TSS)
     } else {
@@ -313,6 +321,10 @@ extern "x86-interrupt" fn ata2_irq_handler(_frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
     log!("breakpoint at {:#x}", frame.instruction_pointer.as_u64());
+}
+
+pub fn ctx_read_pub(rsp: u64, idx: u64) -> u64 {
+    unsafe { ctx_read(rsp, idx) }
 }
 
 unsafe fn ctx_read(rsp: u64, idx: u64) -> u64 {

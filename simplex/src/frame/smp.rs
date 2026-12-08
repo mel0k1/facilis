@@ -139,6 +139,14 @@ pub extern "sysv64" fn ap_worker() -> ! {
 pub fn ap_tick(_saved_rsp: u64) {
     write32(lapic_base() + 0xB0, 0);
     AP_TICKS.fetch_add(1, Ordering::Relaxed);
+    if (_saved_rsp >> 48) != 0xffff {
+        // The tick fired while priv[0] pointed at a non-task stack
+        // (idle/boot). There is no task ctx to save or hand to the
+        // scheduler: recording it would corrupt a task slot, and
+        // scheduling from it would resurrect a stale frame.
+        crate::proc::wake_sleepers(crate::frame::legacy::uptime_ms());
+        return;
+    }
     crate::proc::wake_sleepers(crate::frame::legacy::uptime_ms());
     crate::proc::record_saved(_saved_rsp);
     if crate::proc::can_preempt() {
