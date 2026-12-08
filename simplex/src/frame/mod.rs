@@ -165,6 +165,7 @@ unsafe extern "C" {
     fn pf_stub();
     fn gp_stub();
     fn ud_stub();
+    fn de_stub();
     fn ap_timer_stub();
 }
 
@@ -249,6 +250,7 @@ pub fn init_protection() {
         idt.page_fault.set_handler_addr(stub_addr(pf_stub));
         idt.general_protection_fault.set_handler_addr(stub_addr(gp_stub));
         idt.invalid_opcode.set_handler_addr(stub_addr(ud_stub));
+        idt.divide_error.set_handler_addr(stub_addr(de_stub));
         idt[0x20].set_handler_addr(stub_addr(timer_stub));
         idt[0x21].set_handler_addr(stub_addr(keyboard_stub));
         idt[0x50].set_handler_addr(stub_addr(ap_timer_stub));
@@ -469,6 +471,21 @@ pub extern "sysv64" fn ud_dispatch(saved_rsp: u64) {
     }
     log!("undefined instruction at {:#x}", rip);
     halt("undefined instruction");
+}
+
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn de_dispatch(saved_rsp: u64) {
+    let cs = unsafe { ctx_read(saved_rsp, 16) } as u16;
+    let rip = unsafe { ctx_read(saved_rsp, 15) };
+    if cs == user_cs() {
+        log!("user divide error at {:#x}", rip);
+        if fault_hook(1, 0, 0, rip, saved_rsp) {
+            return;
+        }
+        halt("fault hook returned");
+    }
+    log!("kernel divide error at {:#x}", rip);
+    halt("kernel divide error");
 }
 
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, _err: u64) -> ! {

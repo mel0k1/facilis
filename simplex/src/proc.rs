@@ -799,6 +799,7 @@ pub fn fault_kill(kind: u64, cr2: u64, rip: u64) -> ! {
     let pid = current_id();
     let (code, what) = match kind {
         0 => (139u64, "user page fault"),
+        1 => (136u64, "divide error"),
         2 => (132u64, "undefined instruction"),
         _ => (135u64, "general protection fault"),
     };
