@@ -5,6 +5,13 @@ use super::stubs;
 use super::{ctx_load, kernel_cs, kernel_ss};
 
 pub const IMAGE_SIZE: u64 = 20 * 8;
+/// Frames pushed by interrupts/syscalls from ring3 land at
+/// [kstack_top-160, kstack_top). A freshly built task ctx also sat
+/// exactly there, so a tick landing between the pick and the first
+/// iretq overwrote the handoff context with its own kernel frame and
+/// the scheduler resumed the kernel instead of starting the task.
+/// Keep the ctx below that landing zone.
+pub const INT_GUARD: u64 = 1024;
 const IDLE_STACK_SIZE: usize = 65536;
 pub const FPU_AREA: usize = 512;
 
@@ -21,7 +28,7 @@ pub fn idle_rsp(cpu: usize) -> u64 {
     vals[17] = 0x202;
     vals[18] = top - 16;
     vals[19] = kernel_ss() as u64;
-    let base = top - IMAGE_SIZE;
+    let base = top - IMAGE_SIZE - INT_GUARD;
     ctx_load(base, &vals);
     base
 }

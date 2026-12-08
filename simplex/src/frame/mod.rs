@@ -428,6 +428,26 @@ fn uart_raw(b: u8) {
     unsafe { x86_64::instructions::port::Port::<u8>::new(0x3F8).write(b) };
 }
 
+pub fn modem_raw(b: u8) {
+    uart_raw(b);
+}
+
+pub fn modem_hex(v: u64) {
+    for i in (0..64).step_by(8).rev() {
+        let byte = ((v >> i) & 0xFF) as u8;
+        let hi = byte >> 4;
+        uart_raw(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 });
+        let lo = byte & 0xF;
+        uart_raw(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
+    }
+    uart_raw(b' ');
+}
+
+pub fn modem_nl() {
+    uart_raw(b'\r');
+    uart_raw(b'\n');
+}
+
 pub fn emerg_hex(tag: u8, v: u64) {
     uart_raw(b'[');
     uart_raw(tag);

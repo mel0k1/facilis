@@ -465,6 +465,8 @@ pub fn record_saved(rsp: u64) {
     if (rsp >> 48) != 0xffff {
         return;
     }
+    crate::frame::modem_raw(b'~');
+    crate::frame::modem_hex(rsp);
     let mut s = SCHED.lock();
     if let Some(c) = s.current[cpu_id()] {
         s.tasks[c as usize].saved_rsp = rsp;
@@ -537,16 +539,15 @@ pub fn schedule_switch() {
                     s.current[cpu_id()] = Some(idx as u64);
                     CURRENT_ID[cpu_id()].store(s.tasks[idx].id, Ordering::Relaxed);
                     if idx == 0 {
-                        let r = frame::ctx_read_pub(s.tasks[0].saved_rsp, 15);
-                        let ur = frame::ctx_read_pub(s.tasks[0].saved_rsp, 18);
-                        let us = frame::ctx_read_pub(s.tasks[0].saved_rsp, 19);
-                        let fl = frame::ctx_read_pub(s.tasks[0].saved_rsp, 17);
+                        let b = s.tasks[0].saved_rsp;
+                        let q = |i: u64| frame::ctx_read_pub(b, i);
                         crate::log!(
-                            "pick s0 rip={:#x} usr_rsp={:#x} ss={:#x} fl={:#x} st={}",
-                            r,
-                            ur,
-                            us,
-                            fl,
+                            "pick s0 cpu={} b={:#x} [{}..{}]: {:#x} {:#x} {:#x} {:#x} | {:#x} {:#x} {:#x} {:#x} | {:#x} {:#x} {:#x} {:#x} st={}",
+                            crate::frame::smp::cpu_id(),
+                            b, 12, 19,
+                            q(12), q(13), q(14), q(15),
+                            q(16), q(17), q(18), q(19),
+                            q(20), q(21), q(22), q(23),
                             state_name(&s.tasks[0].state)
                         );
                     }
@@ -690,14 +691,14 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
     let snap = frame::fpu_snapshot();
     fpu.copy_from_slice(&snap);
     let kstack_top = kbox.as_ptr() as u64 + KSTACK_SIZE as u64;
-    let saved_rsp = kstack_top - IMAGE_SIZE;
+    let saved_rsp = kstack_top - IMAGE_SIZE - ftask::INT_GUARD;
     let mut vals: [u64; 20] = [0; 20];
     vals[9] = argv.len() as u64;
     vals[10] = argvp;
     vals[11] = envp;
     vals[15] = entry;
     vals[16] = frame::user_cs() as u64;
-    vals[17] = 0x202;
+    vals[17] = 0x2002; // IF=0 experiment
     vals[18] = sp;
     vals[19] = frame::user_ss() as u64;
     frame::ctx_load(saved_rsp, &vals);
@@ -1099,7 +1100,7 @@ pub fn fork_current() -> u64 {
     let mut fpu = ftask::aligned_box(FPU_AREA, 16);
     fpu.copy_from_slice(&fpu_src);
     let kstack_top = kbox.as_ptr() as u64 + KSTACK_SIZE as u64;
-    let saved_rsp = kstack_top - IMAGE_SIZE;
+    let saved_rsp = kstack_top - IMAGE_SIZE - ftask::INT_GUARD;
     let mut vals = snap;
     vals[14] = 0;
     frame::ctx_load(saved_rsp, &vals);
@@ -2450,7 +2451,32 @@ pub fn sig_return(uctx: u64) -> u64 {
     u64::from_le_bytes(data[112..120].try_into().unwrap_or([0; 8]))
 }
 
-pub extern "sysv64" fn timer_tick(saved_rsp: u64) {    frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+pub static TICK_PROBE_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub fn tick_probe(tag: u8, saved_rsp: u64) {
+    let n = TICK_PROBE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n >= 40 {
+        return;
+    }
+    let cpu = crate::frame::smp::cpu_id();
+    let cur = SCHED.try_lock().map(|s| s.current[cpu]).unwrap_or(Some(u64::MAX));
+    let fl = frame::ctx_read_pub(saved_rsp, 17);
+    let rip = frame::ctx_read_pub(saved_rsp, 15);
+    let cs = frame::ctx_read_pub(saved_rsp, 16) as u16;
+    crate::frame::modem_raw(b'[');
+    crate::frame::modem_raw(tag);
+    crate::frame::modem_raw(b']');
+    crate::frame::modem_raw(b'0' + cpu as u8);
+    crate::frame::modem_raw(b' ');
+    crate::frame::modem_hex(saved_rsp);
+    crate::frame::modem_hex(rip);
+    crate::frame::modem_hex(fl as u64);
+    crate::frame::modem_nl();
+}
+
+pub extern "sysv64" fn timer_tick(saved_rsp: u64) {
+    tick_probe(b'B', saved_rsp);
+    frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     frame::legacy::eoi_timer();
     wake_sleepers(frame::legacy::uptime_ms());
     record_saved(saved_rsp);
