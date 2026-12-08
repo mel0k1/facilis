@@ -289,12 +289,12 @@ pub fn ap_restore_tables() {
         gdt_reload();
         Cr4::write(Cr4::read() | Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
         let tss_desc = GDT_BASE.load(Ordering::Relaxed)
-            + ((TSS_SEL.load(Ordering::Relaxed) >> 3) as u64) * 8;
+            + ((AP_TSS_SEL.load(Ordering::Relaxed) >> 3) as u64) * 8;
         let p = tss_desc as *mut u64;
         let v = p.read_volatile();
         p.write_volatile(v & !(1u64 << 41));
         load_tss(SegmentSelector::new(
-            TSS_SEL.load(Ordering::Relaxed) >> 3,
+            AP_TSS_SEL.load(Ordering::Relaxed) >> 3,
             x86_64::PrivilegeLevel::Ring0,
         ));
     }
