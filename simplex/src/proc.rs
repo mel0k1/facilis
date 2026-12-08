@@ -465,8 +465,6 @@ pub fn record_saved(rsp: u64) {
     if (rsp >> 48) != 0xffff {
         return;
     }
-    crate::frame::modem_raw(b'~');
-    crate::frame::modem_hex(rsp);
     let mut s = SCHED.lock();
     if let Some(c) = s.current[cpu_id()] {
         s.tasks[c as usize].saved_rsp = rsp;
@@ -507,19 +505,29 @@ pub fn schedule_switch() {
                 _ => None,
             };
             let other = 1 - cpu_id();
+            // A slot handed to a CPU must not be runnable anywhere else:
+            // skip candidates that are current on some CPU (a wake path
+            // can push a task to ready while it is still current on the
+            // other CPU), and drop stale queue copies of the winner.
             let next = 'pick: {
                 while let Some(id) = s.local[cpu_id()].pop_front() {
-                    if s.tasks[id as usize].state == State::Ready {
+                    if s.tasks[id as usize].state == State::Ready
+                        && !s.current.iter().any(|c| *c == Some(id))
+                    {
                         break 'pick Some(id as usize);
                     }
                 }
                 while let Some(id) = s.ready.pop_front() {
-                    if s.tasks[id as usize].state == State::Ready {
+                    if s.tasks[id as usize].state == State::Ready
+                        && !s.current.iter().any(|c| *c == Some(id))
+                    {
                         break 'pick Some(id as usize);
                     }
                 }
                 while let Some(id) = s.local[other].pop_front() {
-                    if s.tasks[id as usize].state == State::Ready {
+                    if s.tasks[id as usize].state == State::Ready
+                        && !s.current.iter().any(|c| *c == Some(id))
+                    {
                         break 'pick Some(id as usize);
                     }
                 }
@@ -537,20 +545,10 @@ pub fn schedule_switch() {
                     let next_fpu = s.tasks[idx].fpu.as_ptr() as *mut u8;
                     let same_task = s.current[cpu_id()] == Some(idx as u64);
                     s.current[cpu_id()] = Some(idx as u64);
+                    s.ready.retain(|&x| x != idx as u64);
+                    s.local[0].retain(|&x| x != idx as u64);
+                    s.local[1].retain(|&x| x != idx as u64);
                     CURRENT_ID[cpu_id()].store(s.tasks[idx].id, Ordering::Relaxed);
-                    if idx == 0 {
-                        let b = s.tasks[0].saved_rsp;
-                        let q = |i: u64| frame::ctx_read_pub(b, i);
-                        crate::log!(
-                            "pick s0 cpu={} b={:#x} [{}..{}]: {:#x} {:#x} {:#x} {:#x} | {:#x} {:#x} {:#x} {:#x} | {:#x} {:#x} {:#x} {:#x} st={}",
-                            crate::frame::smp::cpu_id(),
-                            b, 12, 19,
-                            q(12), q(13), q(14), q(15),
-                            q(16), q(17), q(18), q(19),
-                            q(20), q(21), q(22), q(23),
-                            state_name(&s.tasks[0].state)
-                        );
-                    }
                     let t = &mut s.tasks[idx];
                     frame::set_kernel_stack(VirtAddr::new(t.kstack_top));
                     frame::mem::switch_cr3(t.cr3);
@@ -698,7 +696,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
     vals[11] = envp;
     vals[15] = entry;
     vals[16] = frame::user_cs() as u64;
-    vals[17] = 0x2002; // IF=0 experiment
+    vals[17] = 0x202;
     vals[18] = sp;
     vals[19] = frame::user_ss() as u64;
     frame::ctx_load(saved_rsp, &vals);
@@ -773,14 +771,6 @@ fn place_task(t: Task, s: &mut Scheduler) -> usize {
             }
         }
     };
-    if chosen == 0 {
-        crate::log!(
-            "place s0 id={} rsp={:#x} cr3={:#x}",
-            s.tasks[0].id,
-            s.tasks[0].saved_rsp,
-            s.tasks[0].cr3.start_address().as_u64()
-        );
-    }
     chosen
 }
 
@@ -803,6 +793,8 @@ fn push_task(blob: &[u8]) -> u64 {
     }
     let slot = place_task(t, &mut s);
     s.ready.push_back(slot as u64);
+    crate::frame::modem_raw(b'Q');
+    crate::frame::modem_nl();
     id
 }
 
@@ -958,6 +950,8 @@ pub fn spawn_in(name: &[u8], handle: u64, mode: u64) -> u64 {
 }
 
 pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
+    crate::frame::modem_raw(b'S');
+    crate::frame::modem_nl();
     if mode > 2 {
         return 0;
     }
@@ -1024,6 +1018,8 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
     }
     let slot = place_task(t, &mut s);
     s.ready.push_back(slot as u64);
+    crate::frame::modem_raw(b'Q');
+    crate::frame::modem_nl();
     id
 }
 
@@ -2451,33 +2447,7 @@ pub fn sig_return(uctx: u64) -> u64 {
     u64::from_le_bytes(data[112..120].try_into().unwrap_or([0; 8]))
 }
 
-pub static TICK_PROBE_N: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-pub fn tick_probe(tag: u8, saved_rsp: u64) {
-    let n = TICK_PROBE_N.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if n >= 40 {
-        return;
-    }
-    let cpu = crate::frame::smp::cpu_id();
-    let cur = SCHED.try_lock().map(|s| s.current[cpu]).unwrap_or(Some(u64::MAX));
-    let fl = frame::ctx_read_pub(saved_rsp, 17);
-    let rip = frame::ctx_read_pub(saved_rsp, 15);
-    let cs = frame::ctx_read_pub(saved_rsp, 16) as u16;
-    crate::frame::modem_raw(b'[');
-    crate::frame::modem_raw(tag);
-    crate::frame::modem_raw(b']');
-    crate::frame::modem_raw(b'0' + cpu as u8);
-    let lapic_id = crate::frame::smp::lapic_id_raw();
-    crate::frame::modem_raw(b'0' + lapic_id);
-    crate::frame::modem_raw(b' ');
-    crate::frame::modem_hex(saved_rsp);
-    crate::frame::modem_hex(rip);
-    crate::frame::modem_hex(fl as u64);
-    crate::frame::modem_nl();
-}
-
 pub extern "sysv64" fn timer_tick(saved_rsp: u64) {
-    tick_probe(b'B', saved_rsp);
     frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     frame::legacy::eoi_timer();
     wake_sleepers(frame::legacy::uptime_ms());

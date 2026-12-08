@@ -83,7 +83,7 @@ static USER_SS_SEL: AtomicU16 = AtomicU16::new(0);
 static KCS_SEL: AtomicU16 = AtomicU16::new(0);
 static KSS_SEL: AtomicU16 = AtomicU16::new(0);
 static TSS_SEL: AtomicU16 = AtomicU16::new(0);
-static AP_TSS_SEL: AtomicU16 = AtomicU16::new(0);
+pub static AP_TSS_SEL: AtomicU16 = AtomicU16::new(0);
 
 pub fn user_cs() -> u16 {
     USER_CS_SEL.load(Ordering::Relaxed)
@@ -102,14 +102,6 @@ pub fn kernel_ss() -> u16 {
 }
 
 pub fn set_kernel_stack(top: VirtAddr) {
-    if (top.as_u64() >> 48) != 0xffff {
-        crate::log!(
-            "setks NONK cpu={} cur={:?} top={:#x}",
-            crate::frame::smp::cpu_id(),
-            crate::proc::peek_current(crate::frame::smp::cpu_id()),
-            top.as_u64()
-        );
-    }
     let tss = if crate::frame::smp::cpu_id() == 0 {
         core::ptr::addr_of_mut!(TSS)
     } else {

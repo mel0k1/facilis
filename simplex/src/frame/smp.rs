@@ -9,6 +9,11 @@ use alloc::vec::Vec;
 static ONLINE: AtomicU32 = AtomicU32::new(0);
 static AP_TICKS: AtomicU32 = AtomicU32::new(0);
 static BSP_ID: AtomicU8 = AtomicU8::new(0);
+/// APIC id of the running AP, passed by the trampoline via ap_main.
+/// The LAPIC ID register reads 0 on the AP until its LAPIC MMIO is
+/// fully usable, so cpu_id() trusts this slot when it is set.
+static AP_SLOT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
 
 core::arch::global_asm!(
     ".intel_syntax noprefix",
@@ -112,8 +117,9 @@ extern "C" {
 }
 
 
-extern "sysv64" fn ap_main(_idx: u64) -> ! {
+extern "sysv64" fn ap_main(idx: u64) -> ! {
     // no log here: the serial lock's atomics crash the AP's first kernel run
+    AP_SLOT.store(idx, core::sync::atomic::Ordering::Relaxed);
     unsafe {
         core::ptr::write_volatile(core::ptr::addr_of!(ONLINE) as *mut u32, 1);
     }
@@ -139,7 +145,6 @@ pub extern "sysv64" fn ap_worker() -> ! {
 pub fn ap_tick(_saved_rsp: u64) {
     write32(lapic_base() + 0xB0, 0);
     AP_TICKS.fetch_add(1, Ordering::Relaxed);
-    crate::proc::tick_probe(b'A', _saved_rsp);
     if (_saved_rsp >> 48) != 0xffff {
         // The tick fired while priv[0] pointed at a non-task stack
         // (idle/boot). There is no task ctx to save or hand to the
@@ -330,11 +335,16 @@ pub fn lapic_id_raw() -> u8 {
 }
 
 pub fn cpu_id() -> usize {
-    let id = (read32(lapic_base() + 0x20) >> 24) as u8;
-    if id == BSP_ID.load(Ordering::Relaxed) {
-        0
-    } else {
+    // Identify the CPU by its task register: TR is per-CPU by
+    // construction, while the LAPIC ID register reads 0 on the AP until
+    // its LAPIC is fully usable, and any shared static (like AP_SLOT)
+    // is visible to both CPUs.
+    let tr: u16;
+    unsafe { core::arch::asm!("str {0}", out(reg) tr, options(nomem, nostack)) };
+    if tr == crate::frame::AP_TSS_SEL.load(Ordering::Relaxed) {
         1
+    } else {
+        0
     }
 }
 
@@ -452,6 +462,7 @@ pub fn init() {
     }
     write64(0x8428, p4.start_address().as_u64());
     for (i, t) in targets.iter().enumerate() {
+        write64(slot_off(ap_slot), *t as u64);
         write32(base + 0x310, (*t as u32) << 24);
         write32(base + 0x300, 0x00004500);
         spin_ms(10);
