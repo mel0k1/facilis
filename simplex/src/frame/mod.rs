@@ -414,7 +414,7 @@ fn uart_raw(b: u8) {
     unsafe { x86_64::instructions::port::Port::<u8>::new(0x3F8).write(b) };
 }
 
-fn emerg_hex(tag: u8, v: u64) {
+pub fn emerg_hex(tag: u8, v: u64) {
     uart_raw(b'[');
     uart_raw(tag);
     uart_raw(b' ');

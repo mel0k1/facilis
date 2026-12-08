@@ -90,6 +90,8 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     if let Some(loc) = info.location() {
+        crate::frame::emerg_hex(b'L', loc.line() as u64);
+        crate::frame::emerg_hex(b'M', loc.column() as u64);
         log!("panic at {}:{}:{}", loc.file(), loc.line(), loc.column());
     }
     let msg = info.message();
