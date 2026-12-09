@@ -138,6 +138,10 @@ pub fn irq() -> u8 {
     1
 }
 
+pub fn has_data() -> bool {
+    !BUF.lock().is_empty()
+}
+
 pub fn take(cap: usize) -> Option<Vec<u8>> {
     let mut buf = BUF.lock();
     if buf.is_empty() {
