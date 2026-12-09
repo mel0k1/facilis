@@ -126,6 +126,9 @@ pub extern "sysv64" fn syscall_dispatch(
     let _guard = NoPreempt::new();
     crate::frame::modem_raw(b'N');
     crate::frame::modem_nl();
+    if num == 60 {
+        proc::sched_dump();
+    }
     let r = match num {
         SYS_READ => sys_read(a1, a2, a3),
         SYS_WRITE => sys_write(a1, a2, a3),
@@ -217,6 +220,9 @@ pub extern "sysv64" fn syscall_dispatch(
         F_UMOUNT => proc::sys_umount(a1, a2),
         _ => ERR,
     };
+    if num == 60 {
+        proc::sched_dump();
+    }
     proc::signal_tail(saved_rsp, r)
 }
 

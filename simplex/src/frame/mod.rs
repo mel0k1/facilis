@@ -421,23 +421,23 @@ fn uart_raw(b: u8) {
 }
 
 pub fn modem_raw(b: u8) {
-    uart_raw(b);
+    // Use the 16550 driver (waits for THR): raw port writes drop bytes
+    // whenever the transmitter is busy, which silently loses markers.
+    crate::frame::serial::write_bytes(&[b]);
 }
 
 pub fn modem_hex(v: u64) {
-    for i in (0..64).step_by(8).rev() {
-        let byte = ((v >> i) & 0xFF) as u8;
-        let hi = byte >> 4;
-        uart_raw(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 });
-        let lo = byte & 0xF;
-        uart_raw(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
+    let mut buf = [0u8; 16];
+    for i in 0..16 {
+        let nib = ((v >> (60 - i * 4)) & 0xF) as u8;
+        buf[i] = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
     }
-    uart_raw(b' ');
+    crate::frame::serial::write_bytes(&buf);
+    crate::frame::serial::write_bytes(b" ");
 }
 
 pub fn modem_nl() {
-    uart_raw(b'\r');
-    uart_raw(b'\n');
+    crate::frame::serial::write_bytes(b"\r\n");
 }
 
 pub fn emerg_hex(tag: u8, v: u64) {

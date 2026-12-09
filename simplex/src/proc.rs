@@ -1151,6 +1151,40 @@ pub fn set_no_preempt(on: bool) {
     }
 }
 
+// temporary diag: dump scheduler state to the modem line
+pub fn sched_dump() {
+    crate::frame::modem_raw(b'B');
+    crate::frame::modem_nl();
+    let s = SCHED.lock();
+    crate::frame::modem_raw(b'A');
+    crate::frame::modem_nl();
+    crate::frame::modem_raw(b'W');
+    let cur = s.current[0].unwrap_or(9999);
+    let cur1 = s.current[1].unwrap_or(9999);
+    crate::frame::modem_hex((s.ready.len() as u64) << 40 | (cur as u64) << 20 | (cur1 as u64) & 0xFFFFF);
+    crate::frame::modem_nl();
+    for t in &s.tasks {
+        let (code, who): (u64, u64) = match t.state {
+            State::Ready => (0, 0),
+            State::BlockedOn(w) => (1, w),
+            State::BlockedKey => (2, 0),
+            State::BlockedPipeR(w) => (3, w),
+            State::BlockedPipeW(w) => (4, w),
+            State::BlockedSem(w) => (5, w),
+            State::BlockedMutex(w) => (6, w),
+            State::BlockedCv(w) => (7, w),
+            State::Sleeping(u) => (8, u),
+            State::Stopped => (9, 0),
+            State::Done(e) => (10, e),
+        };
+        crate::frame::modem_raw(b'X');
+        crate::frame::modem_hex(t.id);
+        crate::frame::modem_raw(b' ');
+        crate::frame::modem_hex((code << 56) | who);
+        crate::frame::modem_nl();
+    }
+}
+
 pub fn wake_sleepers(now: u64) {
     let mut s = match SCHED.try_lock() {
         Some(g) => g,
@@ -2431,7 +2465,11 @@ pub fn sig_return(uctx: u64) -> u64 {
         Some(d) => d,
         None => return err(EFAULT),
     };
+    crate::frame::modem_raw(b'V');
+    crate::frame::modem_nl();
     let mut s = SCHED.lock();
+    crate::frame::modem_raw(b'U');
+    crate::frame::modem_nl();
     let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return err(ESRCH),
@@ -2444,6 +2482,8 @@ pub fn sig_return(uctx: u64) -> u64 {
         vals[i] = u64::from_le_bytes(v);
     }
     frame::ctx_load(rsp, &vals);
+    crate::frame::modem_raw(b'T');
+    crate::frame::modem_nl();
     u64::from_le_bytes(data[112..120].try_into().unwrap_or([0; 8]))
 }
 
