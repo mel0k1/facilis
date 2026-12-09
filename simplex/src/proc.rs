@@ -623,11 +623,7 @@ fn programs_blob(name: &[u8]) -> Option<&'static [u8]> {
 }
 
 fn load_blob(name: &[u8]) -> Option<Vec<u8>> {
-    crate::frame::modem_raw(b'L');
-    crate::frame::modem_nl();
     if let Some(b) = crate::fs::load(name) {
-    crate::frame::modem_raw(b'M');
-    crate::frame::modem_nl();
         return Some(b);
     }
     if name == b"init" {
@@ -637,8 +633,6 @@ fn load_blob(name: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
-    crate::frame::modem_raw(b'C');
-    crate::frame::modem_nl();
     let space = AddressSpace::new();
     let entry = elf::load(blob, &space).expect("bad elf");
     for i in 1..=USER_STACK_PAGES {
@@ -706,8 +700,6 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
     vals[18] = sp;
     vals[19] = frame::user_ss() as u64;
     frame::ctx_load(saved_rsp, &vals);
-    crate::frame::modem_raw(b'D');
-    crate::frame::modem_nl();
     Task {
         id: 0,
         state: State::Ready,
@@ -799,14 +791,8 @@ fn push_task(blob: &[u8]) -> u64 {
             t.sid = id;
         }
     }
-    crate::frame::modem_raw(b'P');
-    crate::frame::modem_nl();
     let slot = place_task(t, &mut s);
-    crate::frame::modem_raw(b'O');
-    crate::frame::modem_nl();
     s.ready.push_back(slot as u64);
-    crate::frame::modem_raw(b'Q');
-    crate::frame::modem_nl();
     id
 }
 
@@ -962,8 +948,6 @@ pub fn spawn_in(name: &[u8], handle: u64, mode: u64) -> u64 {
 }
 
 pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
-    crate::frame::modem_raw(b'S');
-    crate::frame::modem_nl();
     if mode > 2 {
         return 0;
     }
@@ -1008,8 +992,6 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
     };
     let mut t = create_task(&blob_data, &argv, &env);
     t.id = id;
-    crate::frame::modem_raw(b'J');
-    crate::frame::modem_nl();
     let mut s = SCHED.lock();
     match s.current[cpu_id()] {
         Some(c) => {
@@ -1032,8 +1014,6 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
     }
     let slot = place_task(t, &mut s);
     s.ready.push_back(slot as u64);
-    crate::frame::modem_raw(b'Q');
-    crate::frame::modem_nl();
     id
 }
 
@@ -1165,40 +1145,6 @@ pub fn set_no_preempt(on: bool) {
     }
 }
 
-// temporary diag: dump scheduler state to the modem line
-pub fn sched_dump() {
-    crate::frame::modem_raw(b'B');
-    crate::frame::modem_nl();
-    let s = SCHED.lock();
-    crate::frame::modem_raw(b'A');
-    crate::frame::modem_nl();
-    crate::frame::modem_raw(b'W');
-    let cur = s.current[0].unwrap_or(9999);
-    let cur1 = s.current[1].unwrap_or(9999);
-    crate::frame::modem_hex((s.ready.len() as u64) << 40 | (cur as u64) << 20 | (cur1 as u64) & 0xFFFFF);
-    crate::frame::modem_nl();
-    for t in &s.tasks {
-        let (code, who): (u64, u64) = match t.state {
-            State::Ready => (0, 0),
-            State::BlockedOn(w) => (1, w),
-            State::BlockedKey => (2, 0),
-            State::BlockedPipeR(w) => (3, w),
-            State::BlockedPipeW(w) => (4, w),
-            State::BlockedSem(w) => (5, w),
-            State::BlockedMutex(w) => (6, w),
-            State::BlockedCv(w) => (7, w),
-            State::Sleeping(u) => (8, u),
-            State::Stopped => (9, 0),
-            State::Done(e) => (10, e),
-        };
-        crate::frame::modem_raw(b'X');
-        crate::frame::modem_hex(t.id);
-        crate::frame::modem_raw(b' ');
-        crate::frame::modem_hex((code << 56) | who);
-        crate::frame::modem_nl();
-    }
-}
-
 pub fn wake_sleepers(now: u64) {
     let mut s = match SCHED.try_lock() {
         Some(g) => g,
@@ -1252,11 +1198,7 @@ pub fn block_for_key(ptr: u64, cap: u64) -> ! {
 pub fn key_wake() {
     let mut s = match SCHED.try_lock() {
         Some(g) => g,
-        None => {
-            crate::frame::modem_raw(b'K');
-            crate::frame::modem_nl();
-            return;
-        }
+        None => return,
     };
     let id = loop {
         let front = KBQ.lock().pop_front();
@@ -2489,11 +2431,7 @@ pub fn sig_return(uctx: u64) -> u64 {
         Some(d) => d,
         None => return err(EFAULT),
     };
-    crate::frame::modem_raw(b'V');
-    crate::frame::modem_nl();
     let mut s = SCHED.lock();
-    crate::frame::modem_raw(b'U');
-    crate::frame::modem_nl();
     let id = match s.current[cpu_id()] {
         Some(i) => i,
         None => return err(ESRCH),
@@ -2506,18 +2444,11 @@ pub fn sig_return(uctx: u64) -> u64 {
         vals[i] = u64::from_le_bytes(v);
     }
     frame::ctx_load(rsp, &vals);
-    crate::frame::modem_raw(b'T');
-    crate::frame::modem_nl();
     u64::from_le_bytes(data[112..120].try_into().unwrap_or([0; 8]))
 }
 
 pub extern "sysv64" fn timer_tick(saved_rsp: u64) {
-    let tk = frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if tk & 0x3F == 0 {
-        crate::frame::modem_raw(b'T');
-        crate::frame::modem_hex(tk);
-        crate::frame::modem_nl();
-    }
+    frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     frame::legacy::eoi_timer();
     wake_sleepers(frame::legacy::uptime_ms());
     record_saved(saved_rsp);
@@ -2528,9 +2459,6 @@ pub extern "sysv64" fn timer_tick(saved_rsp: u64) {
 
 pub extern "sysv64" fn keyboard_irq(saved_rsp: u64) {
     let ev = frame::keyboard::irq();
-    crate::frame::modem_raw(b'I');
-    crate::frame::modem_hex(ev as u64);
-    crate::frame::modem_nl();
     frame::legacy::eoi_keyboard();
     match ev {
         1 => key_wake(),

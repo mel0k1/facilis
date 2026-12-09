@@ -114,21 +114,8 @@ pub extern "sysv64" fn syscall_dispatch(
     a6: u64,
     saved_rsp: u64,
 ) -> u64 {
-    crate::frame::modem_raw(b'Y');
-    crate::frame::modem_hex(num);
-    crate::frame::modem_nl();
     proc::record_saved(saved_rsp);
-    crate::frame::modem_raw(b'R');
-    crate::frame::modem_nl();
-    crate::log!("sys {} pid {}", num, crate::proc::current_id());
-    crate::frame::modem_raw(b'G');
-    crate::frame::modem_nl();
     let _guard = NoPreempt::new();
-    crate::frame::modem_raw(b'N');
-    crate::frame::modem_nl();
-    if num == 60 {
-        proc::sched_dump();
-    }
     let r = match num {
         SYS_READ => sys_read(a1, a2, a3),
         SYS_WRITE => sys_write(a1, a2, a3),
@@ -220,9 +207,6 @@ pub extern "sysv64" fn syscall_dispatch(
         F_UMOUNT => proc::sys_umount(a1, a2),
         _ => ERR,
     };
-    if num == 60 {
-        proc::sched_dump();
-    }
     proc::signal_tail(saved_rsp, r)
 }
 
@@ -567,8 +551,6 @@ fn sys_rmdir(path_ptr: u64) -> u64 {
 }
 
 fn sys_spawnex(ptr: u64, len: u64, a3: u64) -> u64 {
-    crate::frame::modem_raw(b'E');
-    crate::frame::modem_nl();
     if ptr == 0 || len == 0 || len > 64 {
         return 0;
     }

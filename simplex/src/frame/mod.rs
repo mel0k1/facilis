@@ -459,17 +459,12 @@ fn emerg_ctx() {
 
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn gp_dispatch(saved_rsp: u64) {
-    let rip0 = unsafe { ctx_read(saved_rsp, 15) };
-    let err0 = unsafe { ctx_read(saved_rsp, 14) };
-    emerg_hex(b'G', rip0);
-    emerg_hex(b'E', err0);
-    emerg_ctx();
     unsafe { shift_err_frame(saved_rsp) };
     let cs = unsafe { ctx_read(saved_rsp, 16) } as u16;
     let rip = unsafe { ctx_read(saved_rsp, 15) };
     if cs == user_cs() {
         log!("user general protection fault at {:#x}", rip);
-        if fault_hook(1, 0, 0, rip, saved_rsp) {
+        if fault_hook(3, 0, 0, rip, saved_rsp) {
             return;
         }
         halt("fault hook returned");
