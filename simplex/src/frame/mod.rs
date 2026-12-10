@@ -25,7 +25,7 @@ pub fn idt_limit() -> u64 {
     IDT_LIMIT.load(core::sync::atomic::Ordering::Relaxed)
 }
 pub use task::{fpu_init, fpu_load, fpu_save, fpu_snapshot};
-pub use smp::cpu_id;
+pub use smp::{cpu_id, pu_id};
 #[unsafe(no_mangle)]
 extern "sysv64" fn syscall_dispatch(
     num: u64,

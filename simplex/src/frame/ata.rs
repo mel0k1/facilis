@@ -30,14 +30,21 @@ pub fn channel(dev: usize) -> usize {
 static IRQ_FLAG: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static CH_BUSY: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
+static NP_WAS: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
 fn chan_lock(dev: usize) {
-    while CH_BUSY[channel(dev)].swap(true, Ordering::Acquire) {
+    let c = channel(dev);
+    NP_WAS[c].store(crate::proc::no_preempt_get(), Ordering::Relaxed);
+    crate::proc::set_no_preempt(true);
+    while CH_BUSY[c].swap(true, Ordering::Acquire) {
         core::hint::spin_loop();
     }
 }
 
 fn chan_unlock(dev: usize) {
-    CH_BUSY[channel(dev)].store(false, Ordering::Release);
+    let c = channel(dev);
+    CH_BUSY[c].store(false, Ordering::Release);
+    crate::proc::set_no_preempt(NP_WAS[c].load(Ordering::Relaxed));
 }
 
 pub fn irq_ack(dev: usize) {

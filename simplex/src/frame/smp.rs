@@ -348,6 +348,16 @@ pub fn cpu_id() -> usize {
     }
 }
 
+pub fn pu_id() -> usize {
+    let tr: u16;
+    unsafe { core::arch::asm!("str {0}", out(reg) tr, options(nomem, nostack)) };
+    if tr == crate::frame::AP_TSS_SEL.load(Ordering::Relaxed) {
+        AP_SLOT.load(Ordering::Relaxed) as usize
+    } else {
+        0
+    }
+}
+
 fn lapic_base() -> u64 {
     rdmsr_raw(0x1B) & 0xFFFFF000
 }

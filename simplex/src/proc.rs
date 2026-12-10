@@ -10,7 +10,7 @@ use crate::frame::lk;
 use crate::frame::mem::{alloc_frame, AddressSpace};
 use crate::frame::task::{self as ftask, FPU_AREA, IMAGE_SIZE};
 use crate::frame;
-use crate::frame::cpu_id;
+use crate::frame::{cpu_id, pu_id};
 use crate::log;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -504,31 +504,67 @@ pub fn schedule_switch() {
                 Some(c) if s.tasks[c as usize].state == State::Ready => Some(c as usize),
                 _ => None,
             };
+            let mut i = 0;
+            while i < s.tasks.len() {
+                if s.tasks[i].state == State::Ready
+                    && !s.current.iter().any(|c| *c == Some(i as u64))
+                    && !s.ready.contains(&(i as u64))
+                    && !s.local[0].contains(&(i as u64))
+                    && !s.local[1].contains(&(i as u64))
+                {
+                    s.ready.push_back(i as u64);
+                }
+                i += 1;
+            }
             let other = 1 - cpu_id();
             // A slot handed to a CPU must not be runnable anywhere else:
             // skip candidates that are current on some CPU (a wake path
             // can push a task to ready while it is still current on the
             // other CPU), and drop stale queue copies of the winner.
             let next = 'pick: {
-                while let Some(id) = s.local[cpu_id()].pop_front() {
-                    if s.tasks[id as usize].state == State::Ready
-                        && !s.current.iter().any(|c| *c == Some(id))
-                    {
-                        break 'pick Some(id as usize);
+                let mut n = s.local[cpu_id()].len();
+                while n > 0 {
+                    n -= 1;
+                    match s.local[cpu_id()].pop_front() {
+                        Some(id) => {
+                            if s.tasks[id as usize].state == State::Ready
+                                && !s.current.iter().any(|c| *c == Some(id))
+                            {
+                                break 'pick Some(id as usize);
+                            }
+                            s.local[cpu_id()].push_back(id);
+                        }
+                        None => break,
                     }
                 }
-                while let Some(id) = s.ready.pop_front() {
-                    if s.tasks[id as usize].state == State::Ready
-                        && !s.current.iter().any(|c| *c == Some(id))
-                    {
-                        break 'pick Some(id as usize);
+                let mut n = s.ready.len();
+                while n > 0 {
+                    n -= 1;
+                    match s.ready.pop_front() {
+                        Some(id) => {
+                            if s.tasks[id as usize].state == State::Ready
+                                && !s.current.iter().any(|c| *c == Some(id))
+                            {
+                                break 'pick Some(id as usize);
+                            }
+                            s.ready.push_back(id);
+                        }
+                        None => break,
                     }
                 }
-                while let Some(id) = s.local[other].pop_front() {
-                    if s.tasks[id as usize].state == State::Ready
-                        && !s.current.iter().any(|c| *c == Some(id))
-                    {
-                        break 'pick Some(id as usize);
+                let mut n = s.local[other].len();
+                while n > 0 {
+                    n -= 1;
+                    match s.local[other].pop_front() {
+                        Some(id) => {
+                            if s.tasks[id as usize].state == State::Ready
+                                && !s.current.iter().any(|c| *c == Some(id))
+                            {
+                                break 'pick Some(id as usize);
+                            }
+                            s.local[other].push_back(id);
+                        }
+                        None => break,
                     }
                 }
                 cur_ready
@@ -847,34 +883,10 @@ pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -
     if kind == 0 && err & 2 != 0 && crate::frame::mem::cow_resolve(cr2) {
         return true;
     }
-    {
-        let mut s = SCHED.lock();
-        let c = s.current[cpu_id()];
-        let (tid, tcr3, tsaved, tstate) = match c {
-            Some(i) => {
-                let t = &s.tasks[i as usize];
-                (
-                    t.id,
-                    t.cr3.start_address().as_u64(),
-                    t.saved_rsp,
-                    state_name(&t.state).as_bytes()[0] as u64,
-                )
-            }
-            None => (0, 0, 0, 0),
-        };
-        let actual_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
-        crate::frame::emerg_hex(b'S', c.map(|i| i as u64).unwrap_or(u64::MAX));
-        crate::frame::emerg_hex(b'I', tid);
-        crate::frame::emerg_hex(b'V', tsaved);
-        crate::frame::emerg_hex(b'J', tcr3);
-        crate::frame::emerg_hex(b'A', actual_cr3);
-        crate::frame::emerg_hex(b'T', tstate);
-        let _ = tid;
-    }
     let sig = if kind == 0 { SIGSEGV } else { SIGILL };
     let (handler, tramp) = {
         let mut s = SCHED.lock();
-        let id = match s.current[cpu_id()] {
+        let id = match s.current[pu_id()] {
             Some(i) => i,
             None => return false,
         };
@@ -1142,6 +1154,14 @@ pub fn set_no_preempt(on: bool) {
     let mut s = SCHED.lock();
     if let Some(i) = s.current[cpu_id()] {
         s.tasks[i as usize].no_preempt = on;
+    }
+}
+
+pub fn no_preempt_get() -> bool {
+    let s = SCHED.lock();
+    match s.current[cpu_id()] {
+        Some(i) => s.tasks[i as usize].no_preempt,
+        None => false,
     }
 }
 
