@@ -396,6 +396,14 @@ static SCHED: lk::Lk<Scheduler> = lk::Lk::new(
 );
 
 static CURRENT_ID: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+// Task dispatches per CPU: incremented whenever a CPU switches onto a
+// different task, read at halt to prove both cores really ran work.
+static PICKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+// schedule_switch entries per CPU (the diagnostic twin of PICKS).
+static ATTEMPTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+// Current phase of schedule_switch per CPU: 0 idle, 1 entered, 2 locked
+// picking, 3 picked, 4 switching away, 5 returning idle, 6 activating idle.
+static PHASE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static GRAVEYARD: spin::Mutex<Vec<(Box<[u8]>, Box<[u8]>)>> = spin::Mutex::new(Vec::new());
 
 pub fn current_id_raw() -> u64 {
@@ -440,6 +448,16 @@ pub fn task_dump_raw(holder: u64) {
             cur,
             holder
         );
+        log!(
+            "sched stats picks cpu0={} cpu1={} tries cpu0={} cpu1={} ap={} phase cpu0={} cpu1={}",
+            PICKS[0].load(Ordering::Relaxed),
+            PICKS[1].load(Ordering::Relaxed),
+            ATTEMPTS[0].load(Ordering::Relaxed),
+            ATTEMPTS[1].load(Ordering::Relaxed),
+            crate::frame::smp::ap_ticks(),
+            PHASE[0].load(Ordering::Relaxed),
+            PHASE[1].load(Ordering::Relaxed)
+        );
         for (i, t) in s.tasks.iter().enumerate() {
             log!(
                 "slot {} task {} {} {} {} rsp={:#x}",
@@ -479,6 +497,10 @@ pub fn current_id() -> u64 {
     }
 }
 
+pub fn task_count() -> u64 {
+    SCHED.peek(|s| s.tasks.len() as u64)
+}
+
 pub fn peek_current(cpu: usize) -> Option<u64> {
     match SCHED.try_lock() {
         Some(s) => s.current[cpu],
@@ -487,7 +509,10 @@ pub fn peek_current(cpu: usize) -> Option<u64> {
 }
 
 pub fn schedule_switch() {
+    ATTEMPTS[cpu_id().min(1)].fetch_add(1, Ordering::Relaxed);
+    PHASE[cpu_id().min(1)].store(1, Ordering::Relaxed);
     loop {
+        PHASE[cpu_id().min(1)].store(2, Ordering::Relaxed);
         let chosen = {
             let mut s = SCHED.lock();
             let mut i = 0;
@@ -510,25 +535,52 @@ pub fn schedule_switch() {
             // can push a task to ready while it is still current on the
             // other CPU), and drop stale queue copies of the winner.
             let next = 'pick: {
-                while let Some(id) = s.local[cpu_id()].pop_front() {
-                    if s.tasks[id as usize].state == State::Ready
-                        && !s.current.iter().any(|c| *c == Some(id))
-                    {
-                        break 'pick Some(id as usize);
+                // Rotate instead of pop-discard: a non-pickable entry (e.g.
+                // a stale ready copy of a task that is current elsewhere)
+                // must survive the scan, or it can be lost forever.
+                let mut n = s.local[cpu_id()].len();
+                while n > 0 {
+                    n -= 1;
+                    match s.local[cpu_id()].pop_front() {
+                        Some(id) => {
+                            if s.tasks[id as usize].state == State::Ready
+                                && !s.current.iter().any(|c| *c == Some(id))
+                            {
+                                break 'pick Some(id as usize);
+                            }
+                            s.local[cpu_id()].push_back(id);
+                        }
+                        None => break,
                     }
                 }
-                while let Some(id) = s.ready.pop_front() {
-                    if s.tasks[id as usize].state == State::Ready
-                        && !s.current.iter().any(|c| *c == Some(id))
-                    {
-                        break 'pick Some(id as usize);
+                let mut n = s.ready.len();
+                while n > 0 {
+                    n -= 1;
+                    match s.ready.pop_front() {
+                        Some(id) => {
+                            if s.tasks[id as usize].state == State::Ready
+                                && !s.current.iter().any(|c| *c == Some(id))
+                            {
+                                break 'pick Some(id as usize);
+                            }
+                            s.ready.push_back(id);
+                        }
+                        None => break,
                     }
                 }
-                while let Some(id) = s.local[other].pop_front() {
-                    if s.tasks[id as usize].state == State::Ready
-                        && !s.current.iter().any(|c| *c == Some(id))
-                    {
-                        break 'pick Some(id as usize);
+                let mut n = s.local[other].len();
+                while n > 0 {
+                    n -= 1;
+                    match s.local[other].pop_front() {
+                        Some(id) => {
+                            if s.tasks[id as usize].state == State::Ready
+                                && !s.current.iter().any(|c| *c == Some(id))
+                            {
+                                break 'pick Some(id as usize);
+                            }
+                            s.local[other].push_back(id);
+                        }
+                        None => break,
                     }
                 }
                 cur_ready
@@ -549,14 +601,19 @@ pub fn schedule_switch() {
                     s.local[0].retain(|&x| x != idx as u64);
                     s.local[1].retain(|&x| x != idx as u64);
                     CURRENT_ID[cpu_id()].store(s.tasks[idx].id, Ordering::Relaxed);
+                    if !same_task {
+                        PICKS[cpu_id().min(1)].fetch_add(1, Ordering::Relaxed);
+                    }
                     let t = &mut s.tasks[idx];
                     frame::set_kernel_stack(VirtAddr::new(t.kstack_top));
                     frame::mem::switch_cr3(t.cr3);
                     x86_64::instructions::interrupts::disable();
+                    PHASE[cpu_id().min(1)].store(3, Ordering::Relaxed);
                     Some((prev_fpu, next_fpu, same_task, t.saved_rsp))
                 }
             }
         };
+        PHASE[cpu_id().min(1)].store(4, Ordering::Relaxed);
         match chosen {
             Some((prev_fpu, next_fpu, same_task, rsp)) => {
                 match prev_fpu {
@@ -582,6 +639,19 @@ pub fn schedule_switch() {
                         i += 1;
                     }
                 }
+                // Orphan reaper: a Ready task that is neither current on any
+                // CPU nor queued anywhere can never be picked again. Re-queue
+                // strays so a lost wakeup cannot strand runnable work.
+                for idx in 0..s.tasks.len() {
+                    if s.tasks[idx].state == State::Ready
+                        && !s.current.iter().any(|c| *c == Some(idx as u64))
+                        && !s.ready.contains(&(idx as u64))
+                        && !s.local[0].contains(&(idx as u64))
+                        && !s.local[1].contains(&(idx as u64))
+                    {
+                        s.ready.push_back(idx as u64);
+                    }
+                }
                 let alive = s.tasks.iter().any(|t| !matches!(t.state, State::Done(_)));
                 if !alive {
                     if s.tasks.is_empty() {
@@ -589,11 +659,21 @@ pub fn schedule_switch() {
                         return;
                     }
                     drop(s);
+                    crate::log!(
+                        "smp: picks cpu0={} cpu1={} tries0={} tries1={} ap={}",
+                        PICKS[0].load(Ordering::Relaxed),
+                        PICKS[1].load(Ordering::Relaxed),
+                        ATTEMPTS[0].load(Ordering::Relaxed),
+                        ATTEMPTS[1].load(Ordering::Relaxed),
+                        crate::frame::smp::ap_ticks()
+                    );
                     frame::halt("no runnable tasks, halting");
                 }
                 if s.current[cpu_id()].is_none() {
+                    PHASE[cpu_id().min(1)].store(5, Ordering::Relaxed);
                     drop(s);
                     crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
+                    PHASE[cpu_id().min(1)].store(0, Ordering::Relaxed);
                     return;
                 }
                 let prev_fpu = match s.current[cpu_id()] {
@@ -609,6 +689,7 @@ pub fn schedule_switch() {
                 if !prev_fpu.is_null() {
                     frame::fpu_save(prev_fpu);
                 }
+                PHASE[cpu_id().min(1)].store(6, Ordering::Relaxed);
                 ftask::activate(rsp);
             }
         }
