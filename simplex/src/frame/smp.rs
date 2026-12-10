@@ -8,10 +8,6 @@ use alloc::vec::Vec;
 
 static ONLINE: AtomicU32 = AtomicU32::new(0);
 static AP_TICKS: AtomicU32 = AtomicU32::new(0);
-
-pub fn ap_ticks() -> u64 {
-    AP_TICKS.load(Ordering::Relaxed) as u64
-}
 static BSP_ID: AtomicU8 = AtomicU8::new(0);
 /// APIC id of the running AP, passed by the trampoline via ap_main.
 /// The LAPIC ID register reads 0 on the AP until its LAPIC MMIO is
@@ -148,25 +144,13 @@ pub extern "sysv64" fn ap_worker() -> ! {
 
 pub fn ap_tick(_saved_rsp: u64) {
     write32(lapic_base() + 0xB0, 0);
-    let t = AP_TICKS.fetch_add(1, Ordering::Relaxed);
-    if t == 1 {
-        crate::log!(
-            "ap tick rsp={:#x} hi={}",
-            _saved_rsp,
-            (_saved_rsp >> 48) == 0xffff
-        );
-    }
+    AP_TICKS.fetch_add(1, Ordering::Relaxed);
     if (_saved_rsp >> 48) != 0xffff {
         // The tick fired while priv[0] pointed at a non-task stack
         // (idle/boot). There is no task ctx to save or hand to the
         // scheduler: recording it would corrupt a task slot, and
         // scheduling from it would resurrect a stale frame.
         crate::proc::wake_sleepers(crate::frame::legacy::uptime_ms());
-        // Pick up work only once there are tasks to run: during early boot
-        // (fs init, ATA reads) the BSP must proceed undisturbed.
-        if crate::proc::task_count() > 0 {
-            crate::proc::schedule_switch();
-        }
         return;
     }
     crate::proc::wake_sleepers(crate::frame::legacy::uptime_ms());

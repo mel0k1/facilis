@@ -13,7 +13,6 @@ pub struct Lk<T> {
     busy: AtomicBool,
     id: &'static str,
     holder: AtomicU64,
-    holder_cpu: AtomicU64,
     since: AtomicU64,
     worst: AtomicU64,
 }
@@ -25,7 +24,6 @@ impl<T> Lk<T> {
             busy: AtomicBool::new(false),
             id,
             holder: AtomicU64::new(0),
-            holder_cpu: AtomicU64::new(u64::MAX),
             since: AtomicU64::new(0),
             worst: AtomicU64::new(0),
         }
@@ -45,7 +43,6 @@ impl<T> Lk<T> {
             core::hint::spin_loop();
         }
         self.holder.store(crate::proc::current_id_raw(), Ordering::Relaxed);
-        self.holder_cpu.store(crate::frame::smp::cpu_id() as u64, Ordering::Relaxed);
         self.since.store(crate::frame::legacy::uptime_ms(), Ordering::Relaxed);
         self.worst.fetch_max(spins, Ordering::Relaxed);
         Lg { l: self, if_was }
@@ -74,11 +71,10 @@ impl<T> Lk<T> {
 
     fn dump(&self, spins: u64) {
         crate::log!(
-            "lk: {} stuck spins={} holder=task {} cpu={} since {}ms now {}ms",
+            "lk: {} stuck spins={} holder=task {} since {}ms now {}ms",
             self.id,
             spins,
             self.holder.load(Ordering::Relaxed),
-            self.holder_cpu.load(Ordering::Relaxed),
             self.since.load(Ordering::Relaxed),
             crate::frame::legacy::uptime_ms()
         );
