@@ -1465,21 +1465,27 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
         Some(i) => i as usize,
         None => return err(EINVAL),
     };
+    let mut shared_flag = false;
     let base = if addr == 0 {
         let b = s.tasks[cur].mmap_next;
+        match b.checked_add(pages * 4096) {
+            Some(e) if e <= MMAP_MAX => {}
+            _ => return err(ENOMEM),
+        }
         s.tasks[cur].mmap_next = b + pages * 4096;
         b
     } else {
-        if addr < MMAP_BASE || addr % 4096 != 0 || addr + pages * 4096 > MMAP_MAX {
+        if addr < MMAP_BASE || addr % 4096 != 0 {
             return err(EINVAL);
+        }
+        match addr.checked_add(pages * 4096) {
+            Some(e) if e <= MMAP_MAX => {}
+            _ => return err(EINVAL),
         }
         addr
     };
-    if base + pages * 4096 > MMAP_MAX {
-        return err(ENOMEM);
-    }
     if flags & 1 != 0 {
-        s.tasks[cur].shared.push((base, base + pages * 4096));
+        shared_flag = true;
     }
     let file_node = if fd != 0 {
         match s.tasks[cur].fds.get(fd as usize) {
@@ -1526,6 +1532,12 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
             if crate::frame::mem::user_write(base + i * 4096, &buf[..n]).is_none() {
                 return err(EFAULT);
             }
+        }
+    }
+    if shared_flag {
+        let mut s = SCHED.lock();
+        if let Some(c) = s.current[cpu_id()] {
+            s.tasks[c as usize].shared.push((base, base + pages * 4096));
         }
     }
     base
@@ -1706,14 +1718,25 @@ pub fn fd_open(path: &[u8], flags: u64) -> u64 {
         None => return err(EBADF),
     };
     let fd = s.tasks[id as usize].alloc_fd();
-    s.tasks[id as usize].fds[fd as usize] = if fifo {
+    if fifo {
+        let mode = flags & 3;
+        let r = match mode {
+            crate::fs::MODE_RDONLY => FD_READ,
+            crate::fs::MODE_WRONLY => FD_WRITE,
+            _ => FD_READ | FD_WRITE,
+        };
         if flags & crate::fs::MODE_WRONLY != 0 || flags & 3 == 2 {
             fifo_open_reset(fifo_h);
         }
-        FdEntry { kind: FdKind::Pipe(fifo_h), rights: FD_READ | FD_WRITE, offset: 0 }
+        if r & FD_WRITE != 0 {
+            PIPES.lock()[(fifo_h - 1) as usize].writers += 1;
+        }
+        s.tasks[id as usize].fds[fd as usize] =
+            FdEntry { kind: FdKind::Pipe(fifo_h), rights: r, offset: 0 };
     } else {
-        FdEntry { kind: FdKind::File(node), rights, offset: 0 }
-    };
+        s.tasks[id as usize].fds[fd as usize] =
+            FdEntry { kind: FdKind::File(node), rights, offset: 0 };
+    }
     fd
 }
 
