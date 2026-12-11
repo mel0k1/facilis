@@ -31,6 +31,9 @@ pub fn load(blob: &[u8], space: &AddressSpace) -> Result<u64, ()> {
         return Err(());
     }
     let etype = u16le(blob, 16);
+    if etype != 2 && etype != 3 {
+        return Err(());
+    }
     if u16le(blob, 18) != 62 {
         return Err(());
     }
@@ -45,6 +48,9 @@ pub fn load(blob: &[u8], space: &AddressSpace) -> Result<u64, ()> {
         return Err(());
     }
     let base = if etype == 3 { USER_BASE } else { 0 };
+    let kimg = ((crate::kernel_run as usize as u64) >> 21) & 0x1FF;
+    let klo = kimg * 0x20_0000;
+    let khi = klo + 0x20_0000;
     for i in 0..phnum {
         let off = phoff + i * phentsize;
         if off + 56 > blob.len() {
@@ -60,6 +66,11 @@ pub fn load(blob: &[u8], space: &AddressSpace) -> Result<u64, ()> {
         let memsz = u64le(blob, off + 40);
         let end = vaddr.checked_add(memsz).ok_or(())?;
         if vaddr < USER_BASE || end > USER_TOP {
+            return Err(());
+        }
+        let page_lo = vaddr & !0xFFF;
+        let page_hi = (end + 0xFFF) & !0xFFF;
+        if page_lo < khi && page_hi > klo {
             return Err(());
         }
         map_segment(blob, foff, vaddr, filesz, memsz, pflags & 1 != 0, space)?;
