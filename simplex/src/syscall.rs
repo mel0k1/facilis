@@ -86,8 +86,8 @@ const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
 pub const VERSION: &str = "0.33.5";
-pub const LINUX_SYSCALLS: u64 = 26;
-pub const FACILIS_SYSCALLS: u64 = 40;
+pub const LINUX_SYSCALLS: u64 = 30;
+pub const FACILIS_SYSCALLS: u64 = 39;
 
 struct NoPreempt;
 
