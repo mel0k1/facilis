@@ -1,0 +1,11 @@
+[package]
+name = "facilis-sigmask"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vulgaris = { path = "../vulgaris" }
+
+[[bin]]
+name = "sigmask"
+path = "src/main.rs"

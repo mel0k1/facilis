@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.5, 69 syscall: 30 с Linux-номерами и 39 своих с базой 4096.
+ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.6, 71 syscall: 32 с Linux-номерами и 39 своих с базой 4096.
 
 ## Слои
 
@@ -19,12 +19,12 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | --- | --- |
 | планировщик | вытесняющий, тик 10 мс, 64 слота задач с переиспользованием, локальные очереди на каждый CPU, idle через hlt |
 | процессы | fork с copy-on-write (PTE bit 9, refcount на кадрах), spawn-семейство с argv/envp и перенаправлением концов пайпа, зомби до wait, монотонные pid |
-| память | bitmap-аллокатор кадров с refcount, адресное пространство на задачу, brk, mmap, mprotect, munmap, MAP_SHARED и MAP_PRIVATE, mmap файлов с чтением постранично |
+| память | bitmap-аллокатор кадров с refcount, адресное пространство на задачу, brk, mmap с VMA-трекером и повторным использованием дыр, mprotect со сплитом регионов, munmap частями, MAP_SHARED и MAP_PRIVATE, mmap файлов с чтением постранично |
 | файлы | FCFSv3: суперблок, FAT-цепочки, каталоги по 17 записей, hard links, rename, rmtree, unlink tombstone с мягким удалением при открытых fd |
 | монтирование | до трёх устройств, mount поверх непустого каталога с тенью и возвратом при umount, EBUSY на открытых fd |
 | кэш | write-back, 128 секторов, LRU, сброс по возрасту из idle, статистика через cachestat |
 | пайпы | буфер 4096 байт, FIFO-очереди ждущих, счётчик писателей с eof, named FIFO через mknod S_IFIFO |
-| сигналы | sigaction, kill, sigreturn, SA_RESTART с отмоткой RIP на int 0x80, rt-сигналы 32-63 со значением, SIGSTOP и SIGCONT, ^C как SIGINT, фолты ring 3 как SIGSEGV и SIGILL |
+| сигналы | sigaction, kill, sigreturn, SA_RESTART с отмоткой RIP на int 0x80, rt-сигналы 32-63 со значением, sigprocmask с маской на время хендлера, sigaltstack, wait с WNOHANG, SIGSTOP и SIGCONT, ^C как SIGINT, фолты ring 3 как SIGSEGV и SIGILL |
 | tty | группы процессов и сессии, setpgid, getpgid, setsid, tcsetpgrp, tcgetpgrp, SIGTTIN на чтение из фоновой группы |
 | псевдо-ФС | /proc: uptime, meminfo, version, tasks, /proc/<pid> с живым статусом; /dev: null, zero |
 | синхронизация | семафоры, рекурсивные мьютексы с владением по pid, condition variables |
@@ -51,6 +51,7 @@ Linux-блок, номера совпадают с x86_64 Linux:
 | 10 | mprotect | addr, len, prot |
 | 11 | munmap | addr, len |
 | 12 | brk | new break |
+| 14 | rt_sigprocmask | how, newset, oldset, sigsetsize |
 | 17 | pread64 | fd, buf, count, offset |
 | 18 | pwrite64 | fd, buf, count, offset |
 | 19 | readv | fd, iovec, count |
@@ -67,6 +68,7 @@ Linux-блок, номера совпадают с x86_64 Linux:
 | 86 | link | old, new |
 | 87 | unlink | path |
 | 110 | getppid | - |
+| 131 | sigaltstack | ss, old ss |
 | 133 | mknod | path, mode |
 | 186 | gettid | - |
 | 228 | clock_gettime | clk, timespec |
@@ -146,7 +148,7 @@ user/           юзерленд (target x86_64-facilis)
   fetch/        псевдо-neofetch с маскотом
   прочее/       утилиты ФС (ls, cat, mkfile, lnk, pw, zap), синхронизация
                 (race, cv, mux), fork-тесты (forktest, wpfork, shm),
-                сигналы (rt, stp, sigrestart, ttin, pgrp), mmap (memmap, mmapf),
+                сигналы (rt, stp, sigrestart, sigmask, ttin, pgrp), mmap (memmap, mmapf),
                 C-тесты (cworld, cstdio, csig, csgv, cill), краши (crash, crashgp)
 tools/          img (сборщик образа), mkdata (генератор дисков), keys.py (ввод для CI)
 build.sh        сборка всего и образа

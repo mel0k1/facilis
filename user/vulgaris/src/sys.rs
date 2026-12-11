@@ -835,3 +835,40 @@ pub fn kill(pid: u64, sig: u64) -> u64 {
 pub fn sigqueue(pid: u64, sig: u64, value: u64) -> u64 {
     sys3(F_SIGQUEUE, pid, sig, value)
 }
+
+pub const SIGUSR2: u64 = 12;
+pub const SIG_BLOCK: u64 = 0;
+pub const SIG_UNBLOCK: u64 = 1;
+pub const SIG_SETMASK: u64 = 2;
+pub const SS_ONSTACK: u32 = 1;
+pub const SS_DISABLE: u32 = 2;
+
+pub fn sigprocmask(how: u64, set: u64) -> u64 {
+    let mut oldset = 0u64;
+    let mut newset = set.to_le_bytes();
+    sys6(
+        14,
+        how,
+        &mut newset as *mut _ as u64,
+        &mut oldset as *mut u64 as u64,
+        8,
+        0,
+        0,
+    );
+    oldset
+}
+
+pub fn sigaltstack(sp: u64, size: u64) -> u64 {
+    sigaltstack_old(sp, size, core::ptr::null_mut())
+}
+
+pub fn sigaltstack_old(sp: u64, size: u64, old: *mut [u8; 24]) -> u64 {
+    let mut buf = [0u8; 24];
+    buf[0..8].copy_from_slice(&sp.to_le_bytes());
+    buf[16..24].copy_from_slice(&size.to_le_bytes());
+    sys3(131, &mut buf as *mut _ as u64, old as u64, 0)
+}
+
+pub fn wait_nohang(pid: u64) -> u64 {
+    sys3(F_WAIT, pid, 1, 0)
+}

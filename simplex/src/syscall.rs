@@ -37,6 +37,8 @@ const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
 const SYS_GETPPID: u64 = 110;
 const SYS_MKNOD: u64 = 133;
+const SYS_SIGPROCMASK: u64 = 14;
+const SYS_SIGALTSTACK: u64 = 131;
 const AT_FDCWD: u64 = (-100i64) as u64;
 
 const F_SPAWN: u64 = FABI;
@@ -83,8 +85,8 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.33.5";
-pub const LINUX_SYSCALLS: u64 = 30;
+pub const VERSION: &str = "0.33.6";
+pub const LINUX_SYSCALLS: u64 = 32;
 pub const FACILIS_SYSCALLS: u64 = 39;
 
 struct NoPreempt;
@@ -148,6 +150,8 @@ pub extern "sysv64" fn syscall_dispatch(
         SYS_OPENAT => sys_openat(a1, a2, a3, a4),
         SYS_GETPPID => proc::sys_getppid(),
         SYS_MKNOD => sys_mknod(a1, a2),
+        SYS_SIGPROCMASK => proc::sig_procmask(a1, a2, a3),
+        SYS_SIGALTSTACK => proc::sig_altstack(a1, a2),
         F_SPAWN => sys_spawn(a1, a2),
         F_SPAWNE => sys_spawnex(a1, a2, a3),
         F_SPAWNIN => {
@@ -155,7 +159,7 @@ pub extern "sysv64" fn syscall_dispatch(
             let mode = a3 >> 32;
             sys_spawnin(a1, a2, handle, mode)
         }
-        F_WAIT => sys_wait(a1),
+        F_WAIT => sys_wait(a1, a2),
         F_INFO => sys_info(a1, a2),
         F_CLOCK => sys_clock(a1, a2),
         F_SLEEP => {
@@ -319,12 +323,12 @@ fn sys_spawnin(ptr: u64, len: u64, handle: u64, mode: u64) -> u64 {
     }
 }
 
-fn sys_wait(target: u64) -> u64 {
+fn sys_wait(target: u64, opts: u64) -> u64 {
     let current = proc::current_id();
     if current == u64::MAX {
         return ERR;
     }
-    match proc::wait(target, current) {
+    match proc::wait(target, current, opts & 1 != 0) {
         Ok(code) => code,
         Err(code) => code,
     }

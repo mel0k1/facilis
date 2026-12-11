@@ -419,6 +419,12 @@ pub struct Task {
     handlers: [u64; 64],
     sigflags: [u64; 64],
     sigtramp: u64,
+    sigmask: u64,
+    sigold: u64,
+    insig: bool,
+    alt_sp: u64,
+    alt_size: u64,
+    alt_on: bool,
 }
 
 pub const SA_RESTART: u64 = 1;
@@ -818,6 +824,12 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         handlers: [0; 64],
         sigflags: [0; 64],
         sigtramp: 0,
+        sigmask: 0,
+        sigold: 0,
+        insig: false,
+        alt_sp: 0,
+        alt_size: 0,
+        alt_on: false,
     }
 }
 
@@ -940,16 +952,15 @@ pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -
         return true;
     }
     let sig = if kind == 0 { SIGSEGV } else { SIGILL };
-    let (handler, tramp) = {
+    let handler = {
         let mut s = SCHED.lock();
         let id = match s.current[pu_id()] {
             Some(i) => i,
             None => return false,
         };
-        let t = &s.tasks[id as usize];
-        (t.handlers[sig as usize], t.sigtramp)
+        s.tasks[id as usize].handlers[sig as usize]
     };
-    if handler != 0 && deliver_ctx(saved_rsp, sig, handler, tramp, 0) {
+    if handler != 0 && raise_ctx(saved_rsp, sig, handler, 0) {
         return true;
     }
     fault_kill(kind, cr2, rip)
@@ -968,6 +979,13 @@ fn wake_sig_locked(s: &mut Scheduler, slot: usize, sig: u64) {
             | State::BlockedOn(_)
     );
     if !blocked {
+        return;
+    }
+    if s.tasks[slot].sigmask & (1u64 << sig) != 0
+        && sig != SIGCONT
+        && sig != SIGKILL
+        && sig != SIGSTOP
+    {
         return;
     }
     let restartable = !matches!(s.tasks[slot].state, State::BlockedPipeW(_));
@@ -1085,7 +1103,7 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
     id
 }
 
-pub fn wait(target: u64, current: u64) -> Result<u64, u64> {
+pub fn wait(target: u64, current: u64, nohang: bool) -> Result<u64, u64> {
     if target == current {
         return Err(err(EINVAL));
     }
@@ -1109,6 +1127,9 @@ pub fn wait(target: u64, current: u64) -> Result<u64, u64> {
             Ok(code)
         }
         _ => {
+            if nohang {
+                return Ok(0);
+            }
             let cur_slot = match s.tasks.iter().position(|t| t.id == current) {
                 Some(i) => i,
                 None => return Err(err(ESRCH)),
@@ -1159,6 +1180,7 @@ pub fn fork_current() -> u64 {
     let handlers = s.tasks[cur].handlers;
     let sigflags = s.tasks[cur].sigflags;
     let sigtramp = s.tasks[cur].sigtramp;
+    let sigmask = s.tasks[cur].sigmask;
     let kbox = ftask::aligned_box(KSTACK_SIZE, 16);
     let mut fpu = ftask::aligned_box(FPU_AREA, 16);
     fpu.copy_from_slice(&fpu_src);
@@ -1193,6 +1215,12 @@ pub fn fork_current() -> u64 {
         handlers,
         sigflags,
         sigtramp,
+        sigmask,
+        sigold: 0,
+        insig: false,
+        alt_sp: 0,
+        alt_size: 0,
+        alt_on: false,
     };
     let slot = place_task(child, &mut s);
     s.ready.push_back(slot as u64);
@@ -2531,6 +2559,91 @@ pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64, flags: u64) -> u64 {
     old
 }
 
+pub fn sig_procmask(how: u64, set: u64, oldset: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let id = match s.current[cpu_id()] {
+        Some(i) => i,
+        None => return err(ESRCH),
+    };
+    let t = &mut s.tasks[id as usize];
+    if oldset != 0
+        && crate::frame::mem::user_write(oldset, &t.sigmask.to_le_bytes()).is_none()
+    {
+        return err(EFAULT);
+    }
+    if set != 0 {
+        let m = match crate::frame::mem::user_read(set, 8) {
+            Some(d) => {
+                let mut v = [0u8; 8];
+                v.copy_from_slice(&d[..8]);
+                u64::from_le_bytes(v)
+            }
+            None => return err(EFAULT),
+        };
+        let m = m & !(1u64 << SIGKILL) & !(1u64 << SIGSTOP);
+        match how {
+            0 => t.sigmask |= m,
+            1 => t.sigmask &= !m,
+            2 => t.sigmask = m,
+            _ => return err(EINVAL),
+        }
+    }
+    0
+}
+
+pub fn sig_altstack(ss: u64, old: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let id = match s.current[cpu_id()] {
+        Some(i) => i,
+        None => return err(ESRCH),
+    };
+    let t = &mut s.tasks[id as usize];
+    if old != 0 {
+        let mut buf = [0u8; 24];
+        buf[0..8].copy_from_slice(&t.alt_sp.to_le_bytes());
+        let fl: u32 = if t.alt_on {
+            1
+        } else if t.alt_sp == 0 {
+            2
+        } else {
+            0
+        };
+        buf[8..12].copy_from_slice(&fl.to_le_bytes());
+        buf[16..24].copy_from_slice(&t.alt_size.to_le_bytes());
+        if crate::frame::mem::user_write(old, &buf).is_none() {
+            return err(EFAULT);
+        }
+    }
+    if ss != 0 {
+        if t.alt_on {
+            return err(EPERM);
+        }
+        let data = match crate::frame::mem::user_read(ss, 24) {
+            Some(d) => d,
+            None => return err(EFAULT),
+        };
+        let mut sp8 = [0u8; 8];
+        sp8.copy_from_slice(&data[0..8]);
+        let sp = u64::from_le_bytes(sp8);
+        let fl = u32::from_le_bytes(data[8..12].try_into().unwrap_or([0; 4]));
+        let mut sz8 = [0u8; 8];
+        sz8.copy_from_slice(&data[16..24]);
+        let sz = u64::from_le_bytes(sz8);
+        if fl & 2 != 0 {
+            t.alt_sp = 0;
+            t.alt_size = 0;
+            t.alt_on = false;
+        } else {
+            if sp == 0 || sz < 4096 {
+                return err(ENOMEM);
+            }
+            t.alt_sp = sp;
+            t.alt_size = sz;
+        }
+    }
+    0
+}
+
 pub fn sig_send(pid: u64, sig: u64) -> u64 {
     if sig == 0 || (sig as usize) >= NSIG {
         return err(EINVAL);
@@ -2586,9 +2699,13 @@ pub fn sig_queue(pid: u64, sig: u64, value: u64) -> u64 {
     0
 }
 
-fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64, value: u64) -> bool {
+fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64, value: u64, abase: u64) -> bool {
     let snap = frame::ctx_snapshot(rsp);
-    let base = ((snap[18].wrapping_sub(184)) & !15u64) + 8;
+    let base = if abase != 0 {
+        abase
+    } else {
+        ((snap[18].wrapping_sub(184)) & !15u64) + 8
+    };
     let mut blob = [0u8; 176];
     blob[0..8].copy_from_slice(&tramp.to_le_bytes());
     blob[8..16].copy_from_slice(&(base + 16).to_le_bytes());
@@ -2605,8 +2722,31 @@ fn deliver_ctx(rsp: u64, sig: u64, handler: u64, tramp: u64, value: u64) -> bool
     true
 }
 
+fn raise_ctx(rsp: u64, sig: u64, handler: u64, value: u64) -> bool {
+    let (tramp, abase) = {
+        let mut s = SCHED.lock();
+        let id = match s.current[cpu_id()] {
+            Some(i) => i,
+            None => return false,
+        };
+        let t = &mut s.tasks[id as usize];
+        let tramp = t.sigtramp;
+        let abase = if t.alt_sp != 0 && t.alt_size != 0 && !t.alt_on {
+            t.alt_on = true;
+            ((t.alt_sp + t.alt_size).wrapping_sub(184) & !15u64) + 8
+        } else {
+            0
+        };
+        t.sigold = t.sigmask;
+        t.sigmask |= 1u64 << sig;
+        t.insig = true;
+        (tramp, abase)
+    };
+    deliver_ctx(rsp, sig, handler, tramp, value, abase)
+}
+
 pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
-    let (sig, value, handler, tramp) = {
+    let (sig, value, handler) = {
         let mut s = SCHED.lock();
         let id = match s.current[cpu_id()] {
             Some(i) => i,
@@ -2616,22 +2756,32 @@ pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
         if t.pending == 0 {
             return ret;
         }
-        let sig = match t.pendingq.pop_front() {
-            Some(v) => v,
-            None => t.pending.trailing_zeros() as u64,
-        };
-        t.pending &= !(1u64 << sig);
-        let value = if sig >= 32 {
-            match t.rtq.iter().position(|(sg, _)| *sg == sig) {
+        let mut picked = u64::MAX;
+        let mut pick_i = 0usize;
+        for i in 0..t.pendingq.len() {
+            let sg = t.pendingq[i];
+            if t.sigmask & (1u64 << sg) != 0 {
+                continue;
+            }
+            picked = sg;
+            pick_i = i;
+            break;
+        }
+        if picked == u64::MAX {
+            return ret;
+        }
+        t.pendingq.remove(pick_i);
+        t.pending &= !(1u64 << picked);
+        let value = if picked >= 32 {
+            match t.rtq.iter().position(|(sg, _)| *sg == picked) {
                 Some(i) => t.rtq.remove(i).map(|p| p.1).unwrap_or(0),
                 None => 0,
             }
         } else {
             0
         };
-        let handler = t.handlers[sig as usize];
-        let tramp = t.sigtramp;
-        (sig, value, handler, tramp)
+        let handler = t.handlers[picked as usize];
+        (picked, value, handler)
     };
     set_rax(rsp, ret);
     if handler == 0 {
@@ -2643,7 +2793,7 @@ pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
         }
         return 0;
     }
-    deliver_ctx(rsp, sig, handler, tramp, value);
+    raise_ctx(rsp, sig, handler, value);
     0
 }
 
@@ -2658,6 +2808,14 @@ pub fn sig_return(uctx: u64) -> u64 {
         None => return err(ESRCH),
     };
     let rsp = s.tasks[id as usize].saved_rsp;
+    {
+        let t = &mut s.tasks[id as usize];
+        if t.insig {
+            t.sigmask = t.sigold;
+            t.insig = false;
+            t.alt_on = false;
+        }
+    }
     let mut vals = [0u64; frame::CTX_LEN];
     for i in 0..20 {
         let mut v = [0u8; 8];
