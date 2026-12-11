@@ -374,10 +374,17 @@ fn chain_extend(tail: u32, dev: u8) -> Option<u32> {
 
 fn read_dir_chain(start: u32, dev: u8) -> Option<Vec<([u8; 16], u8, u32, u32)>> {
     let mut out = Vec::new();
-    let clusters = chain_clusters(start, dev)?;
+    let clusters = match chain_clusters(start, dev) {
+        Some(c) => c,
+        None => {
+            log!("fs: chain fail c={}", start);
+            return None;
+        }
+    };
     for c in clusters {
         let mut buf = [0u8; 512];
         if !read_cluster(c, dev, &mut buf) {
+            log!("fs: cluster read fail c={} dev={}", c, dev);
             return None;
         }
         if &buf[0..8] != DIR_MAGIC {
@@ -501,7 +508,10 @@ fn add_dir_children(dir_idx: usize, c: u32, dev: u8, depth: usize, stats: &mut (
     }
     let entries = match read_dir_chain(c, dev) {
         Some(e) => e,
-        None => return false,
+        None => {
+            log!("fs: dir chain fail c={} dev={} depth={}", c, dev, depth);
+            return false;
+        }
     };
     for (name, kind, start, size) in entries {
         let idx = TREE.lock().len();

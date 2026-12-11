@@ -1157,6 +1157,23 @@ pub fn set_no_preempt(on: bool) {
     }
 }
 
+/// Slot of the task running on this CPU, if any (None during early boot).
+pub fn current_slot() -> Option<usize> {
+    let s = SCHED.lock();
+    s.current[cpu_id()].map(|i| i as usize)
+}
+
+pub fn no_preempt_slot(slot: usize) -> bool {
+    let s = SCHED.lock();
+    s.tasks.get(slot).map(|t| t.no_preempt).unwrap_or(false)
+}
+
+pub fn set_no_preempt_slot(slot: usize, on: bool) {
+    if let Some(t) = SCHED.lock().tasks.get_mut(slot) {
+        t.no_preempt = on;
+    }
+}
+
 pub fn no_preempt_get() -> bool {
     let s = SCHED.lock();
     match s.current[cpu_id()] {

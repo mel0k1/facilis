@@ -30,21 +30,29 @@ pub fn channel(dev: usize) -> usize {
 static IRQ_FLAG: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static CH_BUSY: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
-static NP_WAS: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-
-fn chan_lock(dev: usize) {
+/// Lock the ATA channel for `dev`. The no_preempt flag is saved on the
+/// CALLING TASK (slot), not in shared state: a task switch between lock and
+/// unlock must not leak the flag onto another task or leave the holder
+/// permanently non-preemptible (observed as a chan_lock spin wedge).
+/// Returns the guard for chan_unlock; None when ATA runs outside a task
+/// (early boot).
+fn chan_lock(dev: usize) -> Option<(usize, bool)> {
     let c = channel(dev);
-    NP_WAS[c].store(crate::proc::no_preempt_get(), Ordering::Relaxed);
+    let slot = crate::proc::current_slot()?;
+    let was = crate::proc::no_preempt_slot(slot);
     crate::proc::set_no_preempt(true);
     while CH_BUSY[c].swap(true, Ordering::Acquire) {
         core::hint::spin_loop();
     }
+    Some((slot, was))
 }
 
-fn chan_unlock(dev: usize) {
+fn chan_unlock(dev: usize, guard: Option<(usize, bool)>) {
     let c = channel(dev);
     CH_BUSY[c].store(false, Ordering::Release);
-    crate::proc::set_no_preempt(NP_WAS[c].load(Ordering::Relaxed));
+    if let Some((slot, was)) = guard {
+        crate::proc::set_no_preempt_slot(slot, was);
+    }
 }
 
 pub fn irq_ack(dev: usize) {
@@ -192,9 +200,9 @@ pub fn read_sectors(dev: usize, lba: u64, count: u32, out: &mut [u8]) -> bool {
     if dev >= MAX_DEVICES || out.len() < count as usize * 512 {
         return false;
     }
-    chan_lock(dev);
+    let guard = chan_lock(dev);
     let ok = read_sectors_locked(dev, lba, count, out);
-    chan_unlock(dev);
+    chan_unlock(dev, guard);
     ok
 }
 
@@ -223,9 +231,9 @@ pub fn write_sectors(dev: usize, lba: u64, count: u32, data: &[u8]) -> bool {
     if dev >= MAX_DEVICES || data.len() < count as usize * 512 {
         return false;
     }
-    chan_lock(dev);
+    let guard = chan_lock(dev);
     let ok = write_sectors_locked(dev, lba, count, data);
-    chan_unlock(dev);
+    chan_unlock(dev, guard);
     ok
 }
 
