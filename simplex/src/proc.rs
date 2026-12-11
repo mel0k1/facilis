@@ -2792,10 +2792,17 @@ pub fn signal_tail(rsp: u64, ret: u64) -> u64 {
             pick_i = i;
             break;
         }
-        if picked == u64::MAX {
-            return ret;
+        let from_queue = picked != u64::MAX;
+        if !from_queue {
+            let bits = t.pending & !t.sigmask;
+            if bits == 0 {
+                return ret;
+            }
+            picked = bits.trailing_zeros() as u64;
         }
-        t.pendingq.remove(pick_i);
+        if from_queue {
+            t.pendingq.remove(pick_i);
+        }
         t.pending &= !(1u64 << picked);
         let value = if picked >= 32 {
             match t.rtq.iter().position(|(sg, _)| *sg == picked) {
