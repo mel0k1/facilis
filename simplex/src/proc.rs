@@ -947,8 +947,47 @@ pub fn fault_kill(kind: u64, cr2: u64, rip: u64) -> ! {
 pub const SIGSEGV: u64 = 11;
 pub const SIGILL: u64 = 4;
 
+fn vma_resolve(cr2: u64, err: u64) -> bool {
+    let write = err & 2 != 0;
+    let (p4, prot) = {
+        let mut s = SCHED.lock();
+        let id = match s.current[pu_id()] {
+            Some(i) => i,
+            None => return false,
+        };
+        let t = &mut s.tasks[id as usize];
+        let v = match t.vmas.iter().find(|v| v.start <= cr2 && cr2 < v.end) {
+            Some(v) => *v,
+            None => return false,
+        };
+        if write && v.prot & 2 == 0 {
+            return false;
+        }
+        (t.cr3, v.prot)
+    };
+    let page = Page::containing_address(VirtAddr::new(cr2));
+    if crate::frame::mem::user_mapped(p4, page) {
+        return false;
+    }
+    let frame = match crate::frame::mem::alloc_frame() {
+        Some(f) => f,
+        None => return false,
+    };
+    crate::frame::mem::zero_frame(frame);
+    crate::frame::mem::map_user_page_flags(
+        p4,
+        page,
+        frame,
+        crate::frame::mem::prot_page_flags(prot),
+    );
+    true
+}
+
 pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -> bool {
     if kind == 0 && err & 2 != 0 && crate::frame::mem::cow_resolve(cr2) {
+        return true;
+    }
+    if kind == 0 && vma_resolve(cr2, err) {
         return true;
     }
     let sig = if kind == 0 { SIGSEGV } else { SIGILL };
@@ -1602,6 +1641,21 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
     };
     let p4 = s.tasks[cur].cr3;
     drop(s);
+    if file_node.is_none() && !shared_flag {
+        let mut s = SCHED.lock();
+        if let Some(c) = s.current[cpu_id()] {
+            vma_add(
+                &mut s.tasks[c as usize].vmas,
+                Vma {
+                    start: base,
+                    end: base + size,
+                    prot,
+                    shared: false,
+                },
+            );
+        }
+        return base;
+    }
     let flags = crate::frame::mem::prot_page_flags(prot);
     for i in 0..pages {
         let page = Page::containing_address(VirtAddr::new(base + i * 4096));

@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use vulgaris::{exit, fork, mmap, mprotect, munmap, puts, putnum, wait, PROT_READ, PROT_WRITE};
+use vulgaris::{exit, fork, framestat, mmap, mprotect, munmap, puts, putnum, wait, PROT_READ, PROT_WRITE};
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
@@ -43,6 +43,39 @@ pub extern "C" fn _start() -> ! {
         puts("memmap: fail remap\n");
         exit(1)
     }
+    let _ = munmap(b, 4096);
+    let (t0, f0) = framestat();
+    let big = mmap(0, 4 * 1024 * 1024, PROT_READ | PROT_WRITE);
+    if big == u64::MAX {
+        puts("memmap: fail big mmap\n");
+        exit(1)
+    }
+    let (t1, f1) = framestat();
+    if t1 != t0 || f1 != f0 {
+        puts("memmap: fail lazy\n");
+        exit(1)
+    }
+    let bp = big as *mut u8;
+    unsafe { *bp = 7 };
+    if unsafe { *bp } != 7 {
+        puts("memmap: fail lazy rw\n");
+        exit(1)
+    }
+    let (t2, f2) = framestat();
+    if t2 != t0 || f2 + 1 != f0 {
+        puts("memmap: fail lazy2\n");
+        exit(1)
+    }
+    if munmap(big, 4 * 1024 * 1024) != 0 {
+        puts("memmap: fail lazy munmap\n");
+        exit(1)
+    }
+    let (t3, f3) = framestat();
+    if t3 != t0 || f3 != f0 {
+        puts("memmap: fail lazy free\n");
+        exit(1)
+    }
+    puts("memmap: lazy ok\n");
     puts("memmap: ok\n");
     exit(0)
 }

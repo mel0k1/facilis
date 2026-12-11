@@ -393,6 +393,27 @@ pub fn map_user_page(p4: PhysFrame<Size4KiB>, page: Page<Size4KiB>, frame: PhysF
     x86_64::instructions::tlb::flush(page.start_address());
 }
 
+pub fn user_mapped(p4: PhysFrame<Size4KiB>, page: Page<Size4KiB>) -> bool {
+    let t4 = tables::ptable(p4.start_address());
+    let e4 = &t4[page.p4_index()];
+    if !present(e4) {
+        return false;
+    }
+    let t3 = tables::ptable(entry_frame(e4).start_address());
+    let e3 = &t3[page.p3_index()];
+    if !present(e3) {
+        return false;
+    }
+    let t2 = tables::ptable(entry_frame(e3).start_address());
+    let e2 = &t2[page.p2_index()];
+    if !present(e2) {
+        return false;
+    }
+    let t1 = tables::ptable(entry_frame(e2).start_address());
+    let e1 = &t1[page.p1_index()];
+    present(e1) && e1.flags().contains(PageTableFlags::USER_ACCESSIBLE)
+}
+
 pub fn unmap_user_page(
     p4: PhysFrame<Size4KiB>,
     page: Page<Size4KiB>,
