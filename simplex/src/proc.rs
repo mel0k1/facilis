@@ -2489,10 +2489,16 @@ fn stop_current() -> ! {
 }
 
 pub fn exit_current(code: u64) -> ! {
-    let (file_nodes, dead_cr3) = {
-        let mut s = SCHED.lock();
+    let (file_nodes, dead_cr3, chld) = {
+    let mut s = SCHED.lock();
         let cur = s.current[cpu_id()].expect("no current task");
         let pid = s.tasks[cur as usize].id;
+        let chld_parent = s.tasks[cur as usize].ppid;
+        let chld = pid != chld_parent
+            && s
+                .tasks
+                .iter()
+                .any(|t| t.id == chld_parent && t.handlers[SIGCHLD as usize] != 0);
         let file_nodes: Vec<usize> = s.tasks[cur as usize]
             .fds
             .iter()
@@ -2541,8 +2547,11 @@ pub fn exit_current(code: u64) -> ! {
                 s.free_slots.push(cur as usize);
             }
         }
-        (file_nodes, s.tasks[cur as usize].cr3)
+        (file_nodes, s.tasks[cur as usize].cr3, (chld, chld_parent))
     };
+    if chld.1 != 0 && chld.0 {
+        sig_send(chld.1, SIGCHLD);
+    }
     for node in file_nodes {
         if fd_count_on(node) == 0 {
             crate::fs::on_last_close(node);
@@ -2557,11 +2566,6 @@ pub fn exit_current(code: u64) -> ! {
 }
 
 pub const SIGINT: u64 = 2;
-pub const SIGKILL: u64 = 9;
-pub const SIGCONT: u64 = 18;
-pub const SIGSTOP: u64 = 19;
-pub const SIGTSTP: u64 = 20;
-const NSIG: usize = 64;
 
 pub fn sig_set_handler(sig: u64, handler: u64, tramp: u64, flags: u64) -> u64 {
     if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL || sig == SIGSTOP {
@@ -2669,18 +2673,14 @@ pub fn sig_altstack(ss: u64, old: u64) -> u64 {
     0
 }
 
-pub fn sig_send(pid: u64, sig: u64) -> u64 {
-    if sig == 0 || (sig as usize) >= NSIG {
-        return err(EINVAL);
-    }
-    let mut s = SCHED.lock();
-    let slot = match s.tasks.iter().position(|t| t.id == pid) {
-        Some(i) => i,
-        None => return err(ESRCH),
-    };
-    if matches!(s.tasks[slot].state, State::Done(_)) {
-        return err(ESRCH);
-    }
+pub const SIGKILL: u64 = 9;
+pub const SIGCONT: u64 = 18;
+pub const SIGSTOP: u64 = 19;
+pub const SIGTSTP: u64 = 20;
+pub const SIGCHLD: u64 = 17;
+const NSIG: usize = 64;
+
+fn sig_task_locked(s: &mut Scheduler, slot: usize, sig: u64) {
     if sig >= 32 {
         s.tasks[slot].rtq.push_back((sig, 0));
     }
@@ -2695,7 +2695,52 @@ pub fn sig_send(pid: u64, sig: u64) -> u64 {
             s.ready.push_back(slot as u64);
         }
     } else {
-        wake_sig_locked(&mut s, slot, sig);
+        wake_sig_locked(s, slot, sig);
+    }
+}
+
+pub fn sig_send(pid: u64, sig: u64) -> u64 {
+    if sig == 0 || (sig as usize) >= NSIG {
+        return err(EINVAL);
+    }
+    let mut s = SCHED.lock();
+    let targets: Vec<usize> = if pid == u64::MAX {
+        s.tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !matches!(t.state, State::Done(_)))
+            .map(|(i, _)| i)
+            .collect()
+    } else if (pid as i64) < 0 {
+        let want = (-(pid as i64)) as u64;
+        s.tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !matches!(t.state, State::Done(_)) && t.pgid == want)
+            .map(|(i, _)| i)
+            .collect()
+    } else if pid == 0 {
+        let pg = match s.current[cpu_id()] {
+            Some(c) => s.tasks[c as usize].pgid,
+            None => u64::MAX,
+        };
+        s.tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !matches!(t.state, State::Done(_)) && t.pgid == pg)
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        match s.tasks.iter().position(|t| t.id == pid) {
+            Some(i) if !matches!(s.tasks[i].state, State::Done(_)) => alloc::vec![i],
+            _ => return err(ESRCH),
+        }
+    };
+    if targets.is_empty() {
+        return err(ESRCH);
+    }
+    for slot in targets {
+        sig_task_locked(&mut s, slot, sig);
     }
     0
 }

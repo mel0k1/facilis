@@ -3,12 +3,18 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use vulgaris::{
-    exit, fork, getpid, kill, puts, sigaction, sigaltstack, sigaltstack_old, sigprocmask, sleep,
-    wait_nohang, SIG_BLOCK, SIG_UNBLOCK, SIGUSR1, SIGUSR2, SS_ONSTACK,
+    exit, fork, getpgid, getpid, kill, puts, setpgid, sigaction, sigaction_f, sigaltstack,
+    sigaltstack_old, sigprocmask, sleep, wait_nohang, SA_RESTART, SIG_BLOCK, SIGCHLD, SIG_UNBLOCK,
+    SIGUSR1, SIGUSR2, SS_ONSTACK,
 };
 
 static HANDLED: AtomicU64 = AtomicU64::new(0);
 static ONALT: AtomicU64 = AtomicU64::new(0);
+static CHLD: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn on_chld(_sig: u64) {
+    CHLD.fetch_add(1, Ordering::Relaxed);
+}
 
 extern "C" fn on_usr1(_sig: u64) {
     HANDLED.fetch_add(1, Ordering::Relaxed);
@@ -75,6 +81,41 @@ pub extern "C" fn _start() -> ! {
         fail("nohang")
     }
     puts("sigmask: nohang ok\n");
+
+    setpgid(0, 0);
+    let pg = getpgid(0);
+    let c3 = fork();
+    if c3 == 0 {
+        sleep(300);
+        exit(9)
+    }
+    sleep(50);
+    kill((-(pg as i64)) as u64, SIGUSR1);
+    sleep(60);
+    if HANDLED.load(Ordering::Relaxed) != 2 {
+        fail("killpg")
+    }
+    let r3 = wait_nohang(c3);
+    if r3 != 9 {
+        fail("killpg2")
+    }
+    puts("sigmask: killpg ok\n");
+
+    sigaction_f(SIGCHLD, on_chld as usize, SA_RESTART);
+    let c4 = fork();
+    if c4 == 0 {
+        sleep(60);
+        exit(5)
+    }
+    sleep(100);
+    if CHLD.load(Ordering::Relaxed) != 1 {
+        fail("chld")
+    }
+    let r4 = wait_nohang(c4);
+    if r4 != 5 {
+        fail("chld2")
+    }
+    puts("sigmask: chld ok\n");
     puts("sigmask: ok\n");
     exit(0)
 }

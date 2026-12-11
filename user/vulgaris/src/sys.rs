@@ -837,6 +837,7 @@ pub fn sigqueue(pid: u64, sig: u64, value: u64) -> u64 {
 }
 
 pub const SIGUSR2: u64 = 12;
+pub const SIGCHLD: u64 = 17;
 pub const SIG_BLOCK: u64 = 0;
 pub const SIG_UNBLOCK: u64 = 1;
 pub const SIG_SETMASK: u64 = 2;
