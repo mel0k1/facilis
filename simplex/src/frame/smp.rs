@@ -380,7 +380,10 @@ pub fn init() {
     let base = lapic_base();
     let bsp_id = (read32(base + 0x20) >> 24) & 0xFF;
     BSP_ID.store(bsp_id as u8, Ordering::Relaxed);
-    let targets: Vec<u8> = targets.into_iter().filter(|t| *t != bsp_id as u8).collect();
+    let mut targets: Vec<u8> = targets.into_iter().filter(|t| *t != bsp_id as u8).collect();
+    if targets.len() > 1 {
+        targets.truncate(1);
+    }
     let total = targets.len() + 1;
     if targets.is_empty() {
         crate::log!("smp: aps={} online=1", total);
