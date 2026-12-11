@@ -417,6 +417,9 @@ pub fn unmap_user_page(
     if !present(e1) {
         return None;
     }
+    if !e1.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+        return None;
+    }
     let frame = entry_frame(e1);
     t1[page.p1_index()].set_unused();
     x86_64::instructions::tlb::flush(page.start_address());
@@ -472,6 +475,9 @@ pub fn mprotect_user_page(p4: PhysFrame<Size4KiB>, page: Page<Size4KiB>, prot: u
     let t1 = tables::ptable(entry_frame(e2).start_address());
     let e1 = &mut t1[page.p1_index()];
     if !present(e1) {
+        return false;
+    }
+    if !e1.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
         return false;
     }
     e1.set_flags(prot_page_flags(prot));
@@ -590,9 +596,18 @@ pub fn user_write(virt: u64, bytes: &[u8]) -> Option<usize> {
         let page_off = addr & 0xFFF;
         let n = (4096 - page_off).min((bytes.len() - done) as u64);
         let v = VirtAddr::try_new(addr).ok()?;
-        let (phys, flags) = tables::translate(v)?;
+        let (mut phys, flags) = tables::translate(v)?;
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
             return None;
+        }
+        if flags.contains(PageTableFlags::BIT_9) {
+            if !cow_resolve(v.as_u64()) {
+                return None;
+            }
+            match tables::translate(v) {
+                Some((np, _)) => phys = np,
+                None => return None,
+            }
         }
         let p = tables::phys_to_virt(phys).as_u64() as *mut u8;
         unsafe {
