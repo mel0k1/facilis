@@ -22,6 +22,69 @@ pub const USER_HEAP_BASE: u64 = 0x5000_0000;
 pub const USER_HEAP_MAX: u64 = USER_HEAP_BASE + 2 * 1024 * 1024;
 pub const MMAP_BASE: u64 = 0x6000_0000;
 pub const MMAP_MAX: u64 = MMAP_BASE + 8 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub struct Vma {
+    start: u64,
+    end: u64,
+    prot: u64,
+    shared: bool,
+}
+
+fn find_gap(vmas: &[Vma], from: u64, size: u64) -> Option<u64> {
+    let mut cur = from;
+    for v in vmas {
+        if v.end <= cur {
+            continue;
+        }
+        if cur.checked_add(size)? <= v.start {
+            break;
+        }
+        cur = v.end;
+    }
+    match cur.checked_add(size) {
+        Some(e) if e <= MMAP_MAX => Some(cur),
+        _ => None,
+    }
+}
+
+fn vma_split(vmas: &mut Vec<Vma>, at: u64) {
+    if let Some(i) = vmas.iter().position(|v| v.start < at && v.end > at) {
+        let tail = Vma {
+            start: at,
+            end: vmas[i].end,
+            prot: vmas[i].prot,
+            shared: vmas[i].shared,
+        };
+        vmas[i].end = at;
+        vmas.insert(i + 1, tail);
+    }
+}
+
+fn vma_add(vmas: &mut Vec<Vma>, v: Vma) {
+    let i = match vmas.iter().position(|x| x.start > v.start) {
+        Some(i) => i,
+        None => vmas.len(),
+    };
+    vmas.insert(i, v);
+}
+
+fn vma_cut(vmas: &mut Vec<Vma>, start: u64, end: u64) {
+    vma_split(vmas, start);
+    vma_split(vmas, end);
+    vmas.retain(|v| v.start >= end || v.end <= start);
+}
+
+fn vma_reprot(vmas: &mut Vec<Vma>, start: u64, end: u64, prot: u64) {
+    vma_split(vmas, start);
+    vma_split(vmas, end);
+    for v in vmas.iter_mut() {
+        if v.start >= start && v.end <= end {
+            v.prot = prot;
+        }
+    }
+}
+
 const KSTACK_SIZE: usize = 65536;
 const PIPE_CAP: usize = 4096;
 const FD_READ: u8 = 1;
@@ -349,7 +412,7 @@ pub struct Task {
     pgid: u64,
     sid: u64,
     ppid: u64,
-    shared: Vec<(u64, u64)>,
+    vmas: Vec<Vma>,
     pending: u64,
     pendingq: VecDeque<u64>,
     rtq: VecDeque<(u64, u64)>,
@@ -748,7 +811,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         pgid: 0,
         sid: 0,
         ppid: 0,
-        shared: Vec::new(),
+        vmas: Vec::new(),
         pending: 0,
         pendingq: VecDeque::new(),
         rtq: VecDeque::new(),
@@ -1066,7 +1129,12 @@ pub fn fork_current() -> u64 {
     };
     let child_id = s.next_id;
     s.next_id += 1;
-    let shared = s.tasks[cur].shared.clone();
+    let shared: Vec<(u64, u64)> = s.tasks[cur]
+        .vmas
+        .iter()
+        .filter(|v| v.shared)
+        .map(|v| (v.start, v.end))
+        .collect();
     let ppid = s.tasks[cur].id;
     let child_cr3 = match crate::frame::mem::fork_space(s.tasks[cur].cr3, &shared) {
         Some(c) => c,
@@ -1087,7 +1155,7 @@ pub fn fork_current() -> u64 {
     let mmap_next = s.tasks[cur].mmap_next;
     let pgid = s.tasks[cur].pgid;
     let sid = s.tasks[cur].sid;
-    let shared = s.tasks[cur].shared.clone();
+    let vmas = s.tasks[cur].vmas.clone();
     let handlers = s.tasks[cur].handlers;
     let sigflags = s.tasks[cur].sigflags;
     let sigtramp = s.tasks[cur].sigtramp;
@@ -1118,7 +1186,7 @@ pub fn fork_current() -> u64 {
         pgid,
         sid,
         ppid,
-        shared,
+        vmas,
         pending: 0,
         pendingq: VecDeque::new(),
         rtq: VecDeque::new(),
@@ -1455,23 +1523,38 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
         None => return err(EINVAL),
     };
     let mut shared_flag = false;
+    let size = pages * 4096;
     let base = if addr == 0 {
-        let b = s.tasks[cur].mmap_next;
-        match b.checked_add(pages * 4096) {
-            Some(e) if e <= MMAP_MAX => {}
-            _ => return err(ENOMEM),
-        }
-        s.tasks[cur].mmap_next = b + pages * 4096;
+        let from = s.tasks[cur].mmap_next;
+        let b = match find_gap(&s.tasks[cur].vmas, from, size) {
+            Some(b) => b,
+            None => match find_gap(&s.tasks[cur].vmas, MMAP_BASE, size) {
+                Some(b) => b,
+                None => return err(ENOMEM),
+            },
+        };
+        s.tasks[cur].mmap_next = b + size;
         b
     } else {
         if addr < MMAP_BASE || addr % 4096 != 0 {
             return err(EINVAL);
         }
-        match addr.checked_add(pages * 4096) {
-            Some(e) if e <= MMAP_MAX => {}
+        let end = match addr.checked_add(size) {
+            Some(e) if e <= MMAP_MAX => e,
             _ => return err(EINVAL),
+        };
+        if s.tasks[cur]
+            .vmas
+            .iter()
+            .any(|v| v.start < end && v.end > addr)
+        {
+            match find_gap(&s.tasks[cur].vmas, addr, size) {
+                Some(b) => b,
+                None => return err(ENOMEM),
+            }
+        } else {
+            addr
         }
-        addr
     };
     if flags & 1 != 0 {
         shared_flag = true;
@@ -1523,11 +1606,17 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
             }
         }
     }
-    if shared_flag {
-        let mut s = SCHED.lock();
-        if let Some(c) = s.current[cpu_id()] {
-            s.tasks[c as usize].shared.push((base, base + pages * 4096));
-        }
+    let mut s = SCHED.lock();
+    if let Some(c) = s.current[cpu_id()] {
+        vma_add(
+            &mut s.tasks[c as usize].vmas,
+            Vma {
+                start: base,
+                end: base + size,
+                prot,
+                shared: shared_flag,
+            },
+        );
     }
     base
 }
@@ -1537,12 +1626,17 @@ pub fn sys_munmap(addr: u64, len: u64) -> u64 {
         return err(EINVAL);
     }
     let pages = len.div_ceil(4096);
+    let end = match addr.checked_add(pages * 4096) {
+        Some(e) => e,
+        None => return err(EINVAL),
+    };
     let mut s = SCHED.lock();
     let cur = match s.current[cpu_id()] {
         Some(i) => i as usize,
         None => return err(EINVAL),
     };
     let p4 = s.tasks[cur].cr3;
+    vma_cut(&mut s.tasks[cur].vmas, addr, end);
     drop(s);
     for i in 0..pages {
         let page = Page::containing_address(VirtAddr::new(addr + i * 4096));
@@ -1558,12 +1652,17 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u64) -> u64 {
         return err(EINVAL);
     }
     let pages = len.div_ceil(4096);
+    let end = match addr.checked_add(pages * 4096) {
+        Some(e) => e,
+        None => return err(EINVAL),
+    };
     let mut s = SCHED.lock();
     let cur = match s.current[cpu_id()] {
         Some(i) => i as usize,
         None => return err(EINVAL),
     };
     let p4 = s.tasks[cur].cr3;
+    vma_reprot(&mut s.tasks[cur].vmas, addr, end, prot);
     drop(s);
     for i in 0..pages {
         let page = Page::containing_address(VirtAddr::new(addr + i * 4096));
