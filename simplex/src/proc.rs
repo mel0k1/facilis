@@ -1844,8 +1844,24 @@ pub fn mutex_lock(h: u64) -> u64 {
     }
     let mut s = SCHED.lock();
     let id = s.current[cpu_id()].expect("mutex_lock outside task");
-    s.tasks[id as usize].state = State::BlockedMutex(h);
+    let race = {
+        let mut ms = MUTEXES.lock();
+        let m = &mut ms[h as usize - 1];
+        if m.owner == 0 {
+            // Unlock ran between the first check and the block: the
+            // handoff scan would have found nobody. Claim it now.
+            m.owner = pid;
+            m.count = 1;
+            true
+        } else {
+            s.tasks[id as usize].state = State::BlockedMutex(h);
+            false
+        }
+    };
     drop(s);
+    if race {
+        return 0;
+    }
     loop {
         schedule_switch();
     }
@@ -1945,8 +1961,22 @@ pub fn sem_wait(h: u64) -> u64 {
     }
     let mut s = SCHED.lock();
     let id = s.current[cpu_id()].expect("sem_wait outside task");
-    s.tasks[id as usize].state = State::BlockedSem(h);
+    let race = {
+        let mut sems = SEMS.lock();
+        if sems[h as usize - 1].count > 0 {
+            // Post ran between the first check and the block: its scan
+            // found nobody and only bumped the count. Consume it now.
+            sems[h as usize - 1].count -= 1;
+            true
+        } else {
+            s.tasks[id as usize].state = State::BlockedSem(h);
+            false
+        }
+    };
     drop(s);
+    if race {
+        return 0;
+    }
     loop {
         schedule_switch();
     }
@@ -2043,40 +2073,54 @@ pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
     if h == 0 || (h as usize) > PIPES.lock().len() {
         return u64::MAX;
     }
-    let empty_eof = {
-        let mut ps = PIPES.lock();
-        let p = &mut ps[(h - 1) as usize];
-        if p.buf.is_empty() {
-            p.eof
-        } else {
-            let n = p.buf.len().min(cap as usize);
-            let data: Vec<u8> = p.buf.drain(..n).collect();
-            drop(ps);
-            let res = crate::frame::mem::user_write(ptr, &data)
-                .map(|k| k as u64)
-                .unwrap_or(u64::MAX);
-            if res != u64::MAX {
-                complete_writer(h);
-            }
-            return res;
-        }
-    };
-    if empty_eof {
-        return 0;
-    }
-    let mut s = SCHED.lock();
-    let id = s.current[cpu_id()].expect("read outside task");
-    {
-        let t = &mut s.tasks[id as usize];
-        t.io_ptr = ptr;
-        t.io_cap = cap;
-        t.io_done = 0;
-        t.state = State::BlockedPipeR(h);
-        PIPES.lock()[(h - 1) as usize].rq.push_back(t.id);
-    }
-    drop(s);
     loop {
-        schedule_switch();
+        let empty_eof = {
+            let mut ps = PIPES.lock();
+            let p = &mut ps[(h - 1) as usize];
+            if p.buf.is_empty() {
+                p.eof
+            } else {
+                let n = p.buf.len().min(cap as usize);
+                let data: Vec<u8> = p.buf.drain(..n).collect();
+                drop(ps);
+                let res = crate::frame::mem::user_write(ptr, &data)
+                    .map(|k| k as u64)
+                    .unwrap_or(u64::MAX);
+                if res != u64::MAX {
+                    complete_writer(h);
+                }
+                return res;
+            }
+        };
+        if empty_eof {
+            return 0;
+        }
+        let mut s = SCHED.lock();
+        let id = s.current[cpu_id()].expect("read outside task");
+        let race = {
+            let mut ps = PIPES.lock();
+            let p = &mut ps[(h - 1) as usize];
+            if !p.buf.is_empty() || p.eof {
+                // Writer delivered between the first check and the queue
+                // push: the wake would have been lost. Retry, don't sleep.
+                true
+            } else {
+                let t = &mut s.tasks[id as usize];
+                t.io_ptr = ptr;
+                t.io_cap = cap;
+                t.io_done = 0;
+                t.state = State::BlockedPipeR(h);
+                p.rq.push_back(t.id);
+                false
+            }
+        };
+        drop(s);
+        if race {
+            continue;
+        }
+        loop {
+            schedule_switch();
+        }
     }
 }
 
@@ -2106,18 +2150,55 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
         return u64::MAX;
     }
     deliver_reader(h);
-    if wrote < len {
+    let mut wrote = wrote;
+    while wrote < len {
         let mut s = SCHED.lock();
         let id = s.current[cpu_id()].expect("write outside task");
-        {
-            let t = &mut s.tasks[id as usize];
-            t.io_ptr = ptr + wrote;
-            t.io_cap = len - wrote;
-            t.io_done = wrote;
-            t.state = State::BlockedPipeW(h);
-            PIPES.lock()[(h - 1) as usize].wq.push_back(t.id);
-        }
+        let race = {
+            let mut ps = PIPES.lock();
+            let p = &mut ps[(h - 1) as usize];
+            let free = (PIPE_CAP - p.buf.len()) as u64;
+            if free > 0 {
+                // Reader drained between the first check and the queue
+                // push: the wake would have been lost. Retry, don't sleep.
+                true
+            } else {
+                let t = &mut s.tasks[id as usize];
+                t.io_ptr = ptr + wrote;
+                t.io_cap = len - wrote;
+                t.io_done = wrote;
+                t.state = State::BlockedPipeW(h);
+                p.wq.push_back(t.id);
+                false
+            }
+        };
         drop(s);
+        if race {
+            let more = {
+                let mut ps = PIPES.lock();
+                let p = &mut ps[(h - 1) as usize];
+                let free = (PIPE_CAP - p.buf.len()) as u64;
+                let n = free.min(len - wrote);
+                if n == 0 {
+                    0
+                } else {
+                    match crate::frame::mem::user_read(ptr + wrote, n as usize) {
+                        Some(data) => {
+                            let l = data.len() as u64;
+                            p.buf.extend(data);
+                            l
+                        }
+                        None => u64::MAX,
+                    }
+                }
+            };
+            if more == u64::MAX {
+                return u64::MAX;
+            }
+            deliver_reader(h);
+            wrote += more;
+            continue;
+        }
         loop {
             schedule_switch();
         }

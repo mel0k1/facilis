@@ -540,9 +540,22 @@ fn add_dir_children(dir_idx: usize, c: u32, dev: u8, depth: usize, stats: &mut (
 fn init_device(dev: usize) -> Option<u32> {
     let mut sector = [0u8; 512];
     if !cache_read(dev as u8, SB_LBA, &mut sector) {
+        if dev > 0 {
+            log!("fs: dev{} sb read fail", dev);
+        }
         return None;
     }
     if &sector[0..8] != SB_MAGIC {
+        if dev > 0 {
+            log!(
+                "fs: dev{} sb magic {:02x} {:02x} {:02x} {:02x}",
+                dev,
+                sector[0],
+                sector[1],
+                sector[2],
+                sector[3]
+            );
+        }
         return None;
     }
     let root_cluster = le32(&sector[8..12]) as u32;
@@ -699,22 +712,38 @@ pub fn mount_dev(dev: usize, path: &[u8]) -> bool {
         return false;
     }
     if !ata::init(dev) {
+        if dev > 0 {
+            log!("fs: dev{} ata init fail", dev);
+        }
         return false;
     }
     let node = match resolve_dir(path) {
         Some(n) => n,
-        None => return false,
+        None => {
+            if dev > 0 {
+                log!("fs: dev{} resolve {} fail", dev, core::str::from_utf8(path).unwrap_or("?"));
+            }
+            return false;
+        }
     };
     let (kind, children) = {
         let tree = TREE.lock();
         (tree[node].kind, tree[node].children.clone())
     };
     if kind != KIND_DIR || !children.is_empty() && SHADOW.lock().iter().any(|(n, _)| *n == node) {
+        if dev > 0 {
+            log!("fs: dev{} kind/shadow fail", dev);
+        }
         return false;
     }
     let root_cluster = match init_device(dev) {
         Some(r) => r,
-        None => return false,
+        None => {
+            if dev > 0 {
+                log!("fs: dev{} init_device fail", dev);
+            }
+            return false;
+        }
     };
     if !children.is_empty() {
         SHADOW.lock().push((node, children));
@@ -726,6 +755,9 @@ pub fn mount_dev(dev: usize, path: &[u8]) -> bool {
     }
     let mut stats = (0u32, 0u32);
     if !add_dir_children(node, root_cluster, dev as u8, 1, &mut stats) {
+        if dev > 0 {
+            log!("fs: dev{} add_dir_children fail rc={}", dev, root_cluster);
+        }
         return false;
     }
     log!(
@@ -1369,6 +1401,9 @@ fn name_bytes16(name: &[u8]) -> Option<[u8; 16]> {
 
 fn create_node(parent: usize, name: &[u8; 16], kind: u8) -> Option<usize> {
     if find_child_in(parent, name).is_some() {
+        if parent == 0 {
+            log!("fs: create exists at root");
+        }
         return None;
     }
     let (dir_start, dev) = {
@@ -1378,12 +1413,24 @@ fn create_node(parent: usize, name: &[u8; 16], kind: u8) -> Option<usize> {
         }
         (tree[parent].start, tree[parent].dev)
     };
-    let new = alloc_cluster(dev)?;
+    let new = match alloc_cluster(dev) {
+        Some(c) => c,
+        None => {
+            if dev == 0 {
+                // boot-time mount dirs are the only dev0 mkdirs at init
+                log!("fs: create alloc_cluster fail dev0");
+            }
+            return None;
+        }
+    };
     match kind {
         KIND_DIR => {
             if !init_dir_cluster(new, dev)
                 || dir_append_entry(dir_start, dev, *name, KIND_DIR, new, 0).is_none()
             {
+                if dev == 0 {
+                    log!("fs: create dir write fail dev0");
+                }
                 return None;
             }
         }
@@ -1493,12 +1540,27 @@ pub fn mkdir(path: &[u8]) -> bool {
     match split_parent(path) {
         Some((dir_path, name)) => match name_bytes16(name) {
             Some(name_b) => match resolve_dir(dir_path) {
-                Some(dir) => create_node(dir, &name_b, KIND_DIR).is_some(),
-                None => false,
+                Some(dir) => match create_node(dir, &name_b, KIND_DIR) {
+                    Some(_) => true,
+                    None => {
+                        log!("fs: mkdir create fail {:?}", core::str::from_utf8(name).unwrap_or("?"));
+                        false
+                    }
+                },
+                None => {
+                    log!("fs: mkdir resolve fail {:?}", core::str::from_utf8(dir_path).unwrap_or("?"));
+                    false
+                }
             },
-            None => false,
+            None => {
+                log!("fs: mkdir name16 fail {:?}", core::str::from_utf8(name).unwrap_or("?"));
+                false
+            }
         },
-        None => false,
+        None => {
+            log!("fs: mkdir split fail {:?}", core::str::from_utf8(path).unwrap_or("?"));
+            false
+        }
     }
 }
 
