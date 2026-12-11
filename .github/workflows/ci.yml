@@ -3,6 +3,12 @@ on:
   push:
   pull_request:
 
+# Runner noise guard: a second push must not get its boot test killed by
+# the previous run's cleanup (observed as CI #132 failure with no logs).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
