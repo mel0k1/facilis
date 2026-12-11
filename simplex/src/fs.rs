@@ -696,6 +696,7 @@ pub fn mount_pseudo_boot() {
                 ("tasks", Box::new(Tasks)),
             ],
         );
+        PSEUDO.lock().push(Box::new(ProcStatusStub));
         PROC_IDX.store(PSEUDO.lock().len() - 1, core::sync::atomic::Ordering::Relaxed);
     }
     if mkdir(b"/dev") {
