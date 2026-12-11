@@ -1792,6 +1792,31 @@ pub fn fd_close(fd: u64) -> u64 {
     0
 }
 
+pub fn fsync_fd(fd: u64) -> u64 {
+    let entry = {
+        let s = SCHED.lock();
+        let id = match s.current[cpu_id()] {
+            Some(i) => i,
+            None => return err(EBADF),
+        };
+        match s.tasks[id as usize].fds.get(fd as usize) {
+            Some(e) => *e,
+            None => return err(EBADF),
+        }
+    };
+    match entry.kind {
+        FdKind::File(node) => match crate::fs::node_dev(node) {
+            Some(dev) => {
+                crate::fs::fs_flush_dev(dev);
+                0
+            }
+            None => err(EINVAL),
+        },
+        FdKind::Closed => err(EBADF),
+        _ => err(EINVAL),
+    }
+}
+
 pub fn fd_count_on(node: usize) -> u32 {
     let s = SCHED.lock();
     s.tasks

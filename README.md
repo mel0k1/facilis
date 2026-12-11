@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.6, 71 syscall: 32 с Linux-номерами и 39 своих с базой 4096.
+ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.7, 72 syscall: 33 с Linux-номерами и 39 своих с базой 4096.
 
 ## Слои
 
@@ -22,7 +22,7 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | память | bitmap-аллокатор кадров с refcount, адресное пространство на задачу, brk, mmap с VMA-трекером и повторным использованием дыр, mprotect со сплитом регионов, munmap частями, MAP_SHARED и MAP_PRIVATE, mmap файлов с чтением постранично |
 | файлы | FCFSv3: суперблок, FAT-цепочки, каталоги по 17 записей, hard links, rename, rmtree, unlink tombstone с мягким удалением при открытых fd |
 | монтирование | до трёх устройств, mount поверх непустого каталога с тенью и возвратом при umount, EBUSY на открытых fd |
-| кэш | write-back, 128 секторов, LRU, сброс по возрасту из idle, статистика через cachestat |
+| кэш | write-back, 128 секторов, LRU, сброс по возрасту из idle, fsync, одношаговый журнал сектора с реплеем при монтировании, статистика через cachestat |
 | пайпы | буфер 4096 байт, FIFO-очереди ждущих, счётчик писателей с eof, named FIFO через mknod S_IFIFO |
 | сигналы | sigaction, kill, sigreturn, SA_RESTART с отмоткой RIP на int 0x80, rt-сигналы 32-63 со значением, sigprocmask с маской на время хендлера, sigaltstack, wait с WNOHANG, SIGSTOP и SIGCONT, ^C как SIGINT, фолты ring 3 как SIGSEGV и SIGILL |
 | tty | группы процессов и сессии, setpgid, getpgid, setsid, tcsetpgrp, tcgetpgrp, SIGTTIN на чтение из фоновой группы |
@@ -62,6 +62,7 @@ Linux-блок, номера совпадают с x86_64 Linux:
 | 35 | nanosleep | timespec |
 | 39 | getpid | - |
 | 60 | exit | code |
+| 74 | fsync | fd |
 | 82 | rename | old, new |
 | 83 | mkdir | path |
 | 84 | rmdir | path |

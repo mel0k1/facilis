@@ -39,6 +39,7 @@ const SYS_GETPPID: u64 = 110;
 const SYS_MKNOD: u64 = 133;
 const SYS_SIGPROCMASK: u64 = 14;
 const SYS_SIGALTSTACK: u64 = 131;
+const SYS_FSYNC: u64 = 74;
 const AT_FDCWD: u64 = (-100i64) as u64;
 
 const F_SPAWN: u64 = FABI;
@@ -85,8 +86,8 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.33.6";
-pub const LINUX_SYSCALLS: u64 = 32;
+pub const VERSION: &str = "0.33.7";
+pub const LINUX_SYSCALLS: u64 = 33;
 pub const FACILIS_SYSCALLS: u64 = 39;
 
 struct NoPreempt;
@@ -152,6 +153,7 @@ pub extern "sysv64" fn syscall_dispatch(
         SYS_MKNOD => sys_mknod(a1, a2),
         SYS_SIGPROCMASK => proc::sig_procmask(a1, a2, a3),
         SYS_SIGALTSTACK => proc::sig_altstack(a1, a2),
+        SYS_FSYNC => proc::fsync_fd(a1),
         F_SPAWN => sys_spawn(a1, a2),
         F_SPAWNE => sys_spawnex(a1, a2, a3),
         F_SPAWNIN => {

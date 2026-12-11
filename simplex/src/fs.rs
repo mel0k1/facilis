@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
 use crate::dev::ata;
@@ -140,6 +140,152 @@ static CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);
 
 const FLUSH_AGE_MS: u64 = 2000;
 
+const JOURNAL_MAGIC: &[u8; 8] = b"FCFSJNL\0";
+static JOURNAL_LBAS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static JOURNAL_SEQ: [AtomicU32; 3] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static JOURNAL_PENDING: [AtomicBool; 3] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+static JOURNAL_TRACK: [AtomicU64; 3] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static JOURNAL_LOCKS: [spin::Mutex<()>; 3] = [
+    spin::Mutex::new(()),
+    spin::Mutex::new(()),
+    spin::Mutex::new(()),
+];
+
+fn journal_lba_of(dev: u8) -> Option<u64> {
+    match JOURNAL_LBAS.lock().get(dev as usize).copied() {
+        Some(v) if v != 0 => Some(v),
+        _ => None,
+    }
+}
+
+fn journal_on_flush(dev: u8, lba: u64) {
+    if JOURNAL_PENDING[dev as usize].load(Ordering::Relaxed)
+        && JOURNAL_TRACK[dev as usize].load(Ordering::Relaxed) == lba
+    {
+        JOURNAL_PENDING[dev as usize].store(false, Ordering::Relaxed);
+    }
+}
+
+fn journal_flush_entry(dev: u8) {
+    let _g = JOURNAL_LOCKS[dev as usize].lock();
+    if !JOURNAL_PENDING[dev as usize].swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let lba = JOURNAL_TRACK[dev as usize].load(Ordering::Relaxed);
+    let data = {
+        let cache = CACHE.lock();
+        cache
+            .iter()
+            .find(|s| s.used && s.dev == dev && s.lba == lba)
+            .map(|s| (s.data, s.dirty))
+    };
+    if let Some((data, dirty)) = data {
+        if dirty && ata::write_sectors(dev as usize, lba, 1, &data) {
+            let mut cache = CACHE.lock();
+            for s in cache.iter_mut() {
+                if s.used && s.dev == dev && s.lba == lba {
+                    s.dirty = false;
+                    break;
+                }
+            }
+            drop(cache);
+            CACHE_STATS.lock().2 += 1;
+        }
+    }
+}
+
+fn journal_log(dev: u8, lba: u64, data: &[u8; 512]) {
+    let jl = match journal_lba_of(dev) {
+        Some(v) => v,
+        None => return,
+    };
+    if JOURNAL_PENDING[dev as usize].load(Ordering::Relaxed)
+        && JOURNAL_TRACK[dev as usize].load(Ordering::Relaxed) != lba
+    {
+        journal_flush_entry(dev);
+    }
+    let _g = JOURNAL_LOCKS[dev as usize].lock();
+    if JOURNAL_PENDING[dev as usize].load(Ordering::Relaxed) {
+        ata::write_sectors(dev as usize, jl + 1, 1, data);
+        return;
+    }
+    let seq = JOURNAL_SEQ[dev as usize].fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let mut hdr = [0u8; 512];
+    hdr[0..8].copy_from_slice(JOURNAL_MAGIC);
+    hdr[8..12].copy_from_slice(&seq.to_le_bytes());
+    hdr[12..20].copy_from_slice(&lba.to_le_bytes());
+    hdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+    ata::write_sectors(dev as usize, jl + 1, 1, data);
+    ata::write_sectors(dev as usize, jl, 1, &hdr);
+    JOURNAL_PENDING[dev as usize].store(true, Ordering::Relaxed);
+    JOURNAL_TRACK[dev as usize].store(lba, Ordering::Relaxed);
+}
+
+fn journal_reset(dev: u8) {
+    JOURNAL_PENDING[dev as usize].store(false, Ordering::Relaxed);
+    JOURNAL_SEQ[dev as usize].store(0, Ordering::Relaxed);
+    JOURNAL_TRACK[dev as usize].store(0, Ordering::Relaxed);
+}
+
+fn journal_replay(dev: u8) {
+    let jl = match journal_lba_of(dev) {
+        Some(v) => v,
+        None => return,
+    };
+    let mut hdr = [0u8; 512];
+    if !ata::read_sectors(dev as usize, jl, 1, &mut hdr) {
+        return;
+    }
+    if hdr[0..8] != JOURNAL_MAGIC[..] || le32(&hdr[20..24]) == 0 {
+        return;
+    }
+    let lba = le64(&hdr[12..20]);
+    let mut data = [0u8; 512];
+    if !ata::read_sectors(dev as usize, jl + 1, 1, &mut data) {
+        return;
+    }
+    if !ata::write_sectors(dev as usize, lba, 1, &data) {
+        return;
+    }
+    hdr[20..24].copy_from_slice(&0u32.to_le_bytes());
+    ata::write_sectors(dev as usize, jl, 1, &hdr);
+    log!("fs: dev{} journal replay lba {}", dev, lba);
+}
+
+pub fn fs_flush_dev(dev: u8) {
+    loop {
+        let slot = {
+            let mut cache = CACHE.lock();
+            let i = match cache
+                .iter()
+                .position(|s| s.used && s.dirty && s.dev == dev)
+            {
+                Some(i) => i,
+                None => break,
+            };
+            let out = (cache[i].lba, cache[i].data);
+            cache[i].dirty = false;
+            out
+        };
+        if ata::write_sectors(dev as usize, slot.0, 1, &slot.1) {
+            journal_on_flush(dev, slot.0);
+            CACHE_STATS.lock().2 += 1;
+        }
+    }
+}
+
 fn cache_init() {
     let mut cache = CACHE.lock();
     cache.clear();
@@ -209,6 +355,7 @@ fn cache_read(dev: u8, lba: u64, buf: &mut [u8; 512]) -> bool {
     drop(cache);
     if flushed {
         ata::write_sectors(fdev as usize, dirty_lba, 1, &dirty_data);
+        journal_on_flush(fdev, dirty_lba);
         CACHE_STATS.lock().2 += 1;
     }
     true
@@ -216,6 +363,7 @@ fn cache_read(dev: u8, lba: u64, buf: &mut [u8; 512]) -> bool {
 
 fn cache_write(dev: u8, lba: u64, data: &[u8; 512]) -> bool {
     let now = crate::dev::legacy::uptime_ms();
+    let mut evict: Option<(u8, u64, [u8; 512])> = None;
     {
         let mut cache = CACHE.lock();
         for i in 0..cache.len() {
@@ -226,16 +374,16 @@ fn cache_write(dev: u8, lba: u64, data: &[u8; 512]) -> bool {
                 cache[i].data = *data;
                 cache[i].dirty = true;
                 cache[i].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+                drop(cache);
+                journal_log(dev, lba, data);
                 return true;
             }
         }
         CACHE_STATS.lock().1 += 1;
         let victim = cache_pick_victim(&mut cache);
-        let (flushed, fdev, dirty_lba, dirty_data) = if cache[victim].used && cache[victim].dirty {
-            (true, cache[victim].dev, cache[victim].lba, cache[victim].data)
-        } else {
-            (false, 0, 0, [0u8; 512])
-        };
+        if cache[victim].used && cache[victim].dirty {
+            evict = Some((cache[victim].dev, cache[victim].lba, cache[victim].data));
+        }
         cache[victim].used = true;
         cache[victim].dirty = true;
         cache[victim].dev = dev;
@@ -243,12 +391,13 @@ fn cache_write(dev: u8, lba: u64, data: &[u8; 512]) -> bool {
         cache[victim].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
         cache[victim].dirty_ms = now;
         cache[victim].data = *data;
-        drop(cache);
-        if flushed {
-            ata::write_sectors(fdev as usize, dirty_lba, 1, &dirty_data);
-            CACHE_STATS.lock().2 += 1;
-        }
     }
+    if let Some((edev, elba, edata)) = evict {
+        ata::write_sectors(edev as usize, elba, 1, &edata);
+        journal_on_flush(edev, elba);
+        CACHE_STATS.lock().2 += 1;
+    }
+    journal_log(dev, lba, data);
     true
 }
 
@@ -265,6 +414,7 @@ pub fn cache_flush_aged(now: u64) {
             cache[i].dirty = false;
             drop(cache);
             ata::write_sectors(dev as usize, lba, 1, &data);
+            journal_on_flush(dev, lba);
             CACHE_STATS.lock().2 += 1;
             cache = CACHE.lock();
         }
@@ -277,6 +427,10 @@ pub fn cache_stats() -> (u64, u64, u64) {
 
 fn le32(b: &[u8]) -> u64 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64
+}
+
+fn le64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 fn cluster_lba(c: u32, dev: u8) -> u64 {
@@ -572,6 +726,18 @@ fn init_device(dev: usize) -> Option<u32> {
     let fat_lba = le32(&sector[12..16]);
     let fat_sectors = le32(&sector[16..20]).max(1);
     let data_start = le32(&sector[20..24]);
+    let journal_lba = le32(&sector[24..28]);
+    {
+        let mut jb = JOURNAL_LBAS.lock();
+        if jb.len() <= dev {
+            jb.resize(dev + 1, 0);
+        }
+        jb[dev] = journal_lba;
+    }
+    journal_reset(dev as u8);
+    if journal_lba != 0 {
+        journal_replay(dev as u8);
+    }
     let mut fat = Vec::new();
     for s in 0..fat_sectors {
         let mut buf = [0u8; 512];

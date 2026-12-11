@@ -872,3 +872,7 @@ pub fn sigaltstack_old(sp: u64, size: u64, old: *mut [u8; 24]) -> u64 {
 pub fn wait_nohang(pid: u64) -> u64 {
     sys3(F_WAIT, pid, 1, 0)
 }
+
+pub fn fsync(fd: u64) -> u64 {
+    sys3(74, fd, 0, 0)
+}

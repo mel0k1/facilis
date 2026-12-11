@@ -2,7 +2,8 @@
 #![no_main]
 
 use vulgaris::{
-    close, exit, mkdir, open, putnum, puts, read_fd, write_res, MODE_RDONLY, MODE_WRONLY, O_CREAT,
+    close, exit, fsync, mkdir, open, putnum, puts, read_fd, write_res, MODE_RDONLY, MODE_WRONLY,
+    O_CREAT,
 };
 
 #[no_mangle]
@@ -33,6 +34,11 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8, _envp: *const *con
         puts("mkfile: short write\n");
         exit(1)
     }
+    if fsync(fd) != 0 {
+        puts("mkfile: fsync failed\n");
+        exit(1)
+    }
+    puts("mkfile: fsync ok\n");
     let _ = close(fd);
     let fd2 = open(b"tmp/note", MODE_RDONLY);
     if fd2 == u64::MAX {

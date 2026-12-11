@@ -4,7 +4,8 @@ const SECTORS: usize = 12288;
 const SB_LBA: u64 = 8192;
 const FAT_LBA: u64 = 8193;
 const FAT_SECTORS: u64 = 4;
-const DATA_START: u64 = 8197;
+const DATA_START: u64 = 8199;
+const JOURNAL_LBA: u64 = 8197;
 
 fn put(img: &mut [u8], lba: u64, off: u64, b: &[u8]) {
     let at = (lba * 512 + off) as usize;
@@ -24,6 +25,7 @@ fn main() {
     put32(&mut img, SB_LBA, 12, FAT_LBA as u32);
     put32(&mut img, SB_LBA, 16, FAT_SECTORS as u32);
     put32(&mut img, SB_LBA, 20, DATA_START as u32);
+    put32(&mut img, SB_LBA, 24, JOURNAL_LBA as u32);
     put32(&mut img, FAT_LBA, 0, 0xFFFF_FFFF);
     put32(&mut img, FAT_LBA, 4, 0xFFFF_FFFF);
     put(&mut img, DATA_START, 0, b"FCFSDIR\0");
