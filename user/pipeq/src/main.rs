@@ -19,7 +19,6 @@ pub extern "C" fn _start() -> ! {
         show(&buf[..n as usize]);
         exit(0)
     }
-    // let c1 reach read_fd and queue first: the wake order must be FIFO
     sleep(100);
     let c2 = fork();
     if c2 == 0 {

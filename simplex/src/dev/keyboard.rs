@@ -1,14 +1,12 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use super::lk;
-use x86_64::instructions::port::Port;
+use crate::frame::lk;
+use crate::frame::io::inb;
 
 static BUF: lk::Lk<VecDeque<u8>> = lk::Lk::new(VecDeque::new(), "kbd-buf");
 static SHIFT: lk::Lk<bool> = lk::Lk::new(false, "kbd-shift");
 static EXT: lk::Lk<bool> = lk::Lk::new(false, "kbd-ext");
 static CTRL: lk::Lk<bool> = lk::Lk::new(false, "kbd-ctrl");
-
-static mut DATA_PORT: Port<u8> = Port::new(0x60);
 
 const CAP: usize = 256;
 
@@ -99,7 +97,7 @@ fn decode(c: u8, shift: bool) -> Option<u8> {
 }
 
 pub fn irq() -> u8 {
-    let code = unsafe { (*core::ptr::addr_of_mut!(DATA_PORT)).read() };
+    let code = inb(0x60);
     let mut ext = EXT.lock();
     if *ext {
         *ext = false;

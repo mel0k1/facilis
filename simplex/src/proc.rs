@@ -459,9 +459,6 @@ fn set_rax(rsp: u64, val: u64) {
 }
 
 pub fn record_saved(rsp: u64) {
-    // A tick that fired on a non-task stack (idle/boot) must never
-    // stamp its throwaway ctx into a task slot, even if it blocked on
-    // the lock long enough for the scheduler to move on meanwhile.
     if (rsp >> 48) != 0xffff {
         return;
     }
@@ -517,10 +514,6 @@ pub fn schedule_switch() {
                 i += 1;
             }
             let other = 1 - cpu_id();
-            // A slot handed to a CPU must not be runnable anywhere else:
-            // skip candidates that are current on some CPU (a wake path
-            // can push a task to ready while it is still current on the
-            // other CPU), and drop stale queue copies of the winner.
             let next = 'pick: {
                 let mut n = s.local[cpu_id()].len();
                 while n > 0 {
@@ -629,7 +622,7 @@ pub fn schedule_switch() {
                 }
                 if s.current[cpu_id()].is_none() {
                     drop(s);
-                    crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
+                    crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
                     return;
                 }
                 let prev_fpu = match s.current[cpu_id()] {
@@ -641,7 +634,7 @@ pub fn schedule_switch() {
                 let rsp = ftask::idle_rsp(cpu_id());
                 frame::set_kernel_stack(VirtAddr::new(rsp));
                 drop(s);
-                crate::fs::cache_flush_aged(frame::legacy::uptime_ms());
+                crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
                 if !prev_fpu.is_null() {
                     frame::fpu_save(prev_fpu);
                 }
@@ -1157,7 +1150,6 @@ pub fn set_no_preempt(on: bool) {
     }
 }
 
-/// Slot of the task running on this CPU, if any (None during early boot).
 pub fn current_slot() -> Option<usize> {
     let s = SCHED.lock();
     s.current[cpu_id()].map(|i| i as usize)
@@ -1199,7 +1191,7 @@ pub fn wake_sleepers(now: u64) {
 }
 
 pub fn sleep_for(ms: u64) -> ! {
-    let deadline = frame::legacy::uptime_ms() + ms;
+    let deadline = crate::dev::legacy::uptime_ms() + ms;
     let mut s = SCHED.lock();
     let id = s.current[cpu_id()].expect("sleep outside task");
     s.tasks[id as usize].state = State::Sleeping(deadline);
@@ -1221,10 +1213,7 @@ pub fn block_for_key(ptr: u64, cap: u64) -> ! {
         KBQ.lock().push_back(t.id);
     }
     drop(s);
-    // A keystroke may have arrived while this task was still runnable (the
-    // IRQ's key_wake found an empty KBQ and bailed). If the buffer already
-    // holds data, wake ourselves right away or the byte sits unread forever.
-    if frame::keyboard::has_data() {
+    if crate::dev::keyboard::has_data() {
         key_wake();
     }
     loop {
@@ -1260,7 +1249,7 @@ pub fn key_wake() {
         let t = &s.tasks[idx];
         (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
     };
-    let res = match frame::keyboard::take(cap as usize) {
+    let res = match crate::dev::keyboard::take(cap as usize) {
         Some(data) => crate::frame::mem::user_write_in(cr3, ptr, &data)
             .map(|n| n as u64)
             .unwrap_or(u64::MAX),
@@ -1302,7 +1291,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
             if bg_group {
                 return err(EIO);
             }
-            match frame::keyboard::take(cap as usize) {
+            match crate::dev::keyboard::take(cap as usize) {
                 Some(data) => crate::frame::mem::user_write(ptr, &data)
                     .map(|n| n as u64)
                     .unwrap_or(err(EFAULT)),
@@ -1350,7 +1339,7 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
         FdKind::Console if entry.rights & FD_WRITE != 0 => {
             match crate::frame::mem::user_read(ptr, len as usize) {
                 Some(data) => {
-                    frame::serial::write_bytes(&data);
+                    crate::dev::serial::write_bytes(&data);
                     data.len() as u64
                 }
                 None => err(EFAULT),
@@ -1888,8 +1877,6 @@ pub fn mutex_lock(h: u64) -> u64 {
         let mut ms = MUTEXES.lock();
         let m = &mut ms[h as usize - 1];
         if m.owner == 0 {
-            // Unlock ran between the first check and the block: the
-            // handoff scan would have found nobody. Claim it now.
             m.owner = pid;
             m.count = 1;
             true
@@ -2004,8 +1991,6 @@ pub fn sem_wait(h: u64) -> u64 {
     let race = {
         let mut sems = SEMS.lock();
         if sems[h as usize - 1].count > 0 {
-            // Post ran between the first check and the block: its scan
-            // found nobody and only bumped the count. Consume it now.
             sems[h as usize - 1].count -= 1;
             true
         } else {
@@ -2141,8 +2126,6 @@ pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
             let mut ps = PIPES.lock();
             let p = &mut ps[(h - 1) as usize];
             if !p.buf.is_empty() || p.eof {
-                // Writer delivered between the first check and the queue
-                // push: the wake would have been lost. Retry, don't sleep.
                 true
             } else {
                 let t = &mut s.tasks[id as usize];
@@ -2199,8 +2182,6 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
             let p = &mut ps[(h - 1) as usize];
             let free = (PIPE_CAP - p.buf.len()) as u64;
             if free > 0 {
-                // Reader drained between the first check and the queue
-                // push: the wake would have been lost. Retry, don't sleep.
                 true
             } else {
                 let t = &mut s.tasks[id as usize];
@@ -2589,9 +2570,9 @@ pub fn sig_return(uctx: u64) -> u64 {
 }
 
 pub extern "sysv64" fn timer_tick(saved_rsp: u64) {
-    frame::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    frame::legacy::eoi_timer();
-    wake_sleepers(frame::legacy::uptime_ms());
+    crate::dev::legacy::TICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::dev::legacy::eoi_timer();
+    wake_sleepers(crate::dev::legacy::uptime_ms());
     record_saved(saved_rsp);
     if can_preempt() {
         schedule_switch();
@@ -2599,8 +2580,8 @@ pub extern "sysv64" fn timer_tick(saved_rsp: u64) {
 }
 
 pub extern "sysv64" fn keyboard_irq(saved_rsp: u64) {
-    let ev = frame::keyboard::irq();
-    frame::legacy::eoi_keyboard();
+    let ev = crate::dev::keyboard::irq();
+    crate::dev::legacy::eoi_keyboard();
     match ev {
         1 => key_wake(),
         2 => sigint_all(),

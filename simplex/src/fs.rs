@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
-use crate::frame::ata;
+use crate::dev::ata;
 use crate::log;
 
 const SB_LBA: u64 = 8192;
@@ -54,7 +54,7 @@ struct Uptime;
 impl PseudoFile for Uptime {
     fn generate(&self) -> Vec<u8> {
         alloc::format!("{} ms
-", crate::frame::legacy::uptime_ms()).into_bytes()
+", crate::dev::legacy::uptime_ms()).into_bytes()
     }
 }
 
@@ -215,7 +215,7 @@ fn cache_read(dev: u8, lba: u64, buf: &mut [u8; 512]) -> bool {
 }
 
 fn cache_write(dev: u8, lba: u64, data: &[u8; 512]) -> bool {
-    let now = crate::frame::legacy::uptime_ms();
+    let now = crate::dev::legacy::uptime_ms();
     {
         let mut cache = CACHE.lock();
         for i in 0..cache.len() {
@@ -1428,7 +1428,6 @@ fn create_node(parent: usize, name: &[u8; 16], kind: u8) -> Option<usize> {
         Some(c) => c,
         None => {
             if dev == 0 {
-                // boot-time mount dirs are the only dev0 mkdirs at init
                 log!("fs: create alloc_cluster fail dev0");
             }
             return None;

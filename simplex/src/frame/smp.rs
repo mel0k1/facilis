@@ -9,9 +9,6 @@ use alloc::vec::Vec;
 static ONLINE: AtomicU32 = AtomicU32::new(0);
 static AP_TICKS: AtomicU32 = AtomicU32::new(0);
 static BSP_ID: AtomicU8 = AtomicU8::new(0);
-/// APIC id of the running AP, passed by the trampoline via ap_main.
-/// The LAPIC ID register reads 0 on the AP until its LAPIC MMIO is
-/// fully usable, so cpu_id() trusts this slot when it is set.
 static AP_SLOT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -116,9 +113,7 @@ extern "C" {
     static tramp_far2: u8;
 }
 
-
 extern "sysv64" fn ap_main(idx: u64) -> ! {
-    // no log here: the serial lock's atomics crash the AP's first kernel run
     AP_SLOT.store(idx, core::sync::atomic::Ordering::Relaxed);
     unsafe {
         core::ptr::write_volatile(core::ptr::addr_of!(ONLINE) as *mut u32, 1);
@@ -129,10 +124,10 @@ extern "sysv64" fn ap_main(idx: u64) -> ! {
 
 pub extern "sysv64" fn ap_worker() -> ! {
     let base = lapic_base();
-    write32(base + 0xF0, 0x151); // APIC enable (bit 8) | spurious vector 0x51
-    write32(base + 0x3E0, 0x3); // timer divide by 16
-    write32(base + 0x320, 0x20050); // LVT timer: vector 0x50, periodic (bit 17)
-    write32(base + 0x380, 625_000); // initial count, ~10ms at QEMU's 1GHz LAPIC bus
+    write32(base + 0xF0, 0x151);
+    write32(base + 0x3E0, 0x3);
+    write32(base + 0x320, 0x20050);
+    write32(base + 0x380, 625_000);
     loop {
         x86_64::instructions::interrupts::enable();
         x86_64::instructions::hlt();
@@ -146,14 +141,10 @@ pub fn ap_tick(_saved_rsp: u64) {
     write32(lapic_base() + 0xB0, 0);
     AP_TICKS.fetch_add(1, Ordering::Relaxed);
     if (_saved_rsp >> 48) != 0xffff {
-        // The tick fired while priv[0] pointed at a non-task stack
-        // (idle/boot). There is no task ctx to save or hand to the
-        // scheduler: recording it would corrupt a task slot, and
-        // scheduling from it would resurrect a stale frame.
-        crate::proc::wake_sleepers(crate::frame::legacy::uptime_ms());
+        crate::proc::wake_sleepers(crate::dev::legacy::uptime_ms());
         return;
     }
-    crate::proc::wake_sleepers(crate::frame::legacy::uptime_ms());
+    crate::proc::wake_sleepers(crate::dev::legacy::uptime_ms());
     crate::proc::record_saved(_saved_rsp);
     if crate::proc::can_preempt() {
         crate::proc::schedule_switch();
@@ -335,10 +326,6 @@ pub fn lapic_id_raw() -> u8 {
 }
 
 pub fn cpu_id() -> usize {
-    // Identify the CPU by its task register: TR is per-CPU by
-    // construction, while the LAPIC ID register reads 0 on the AP until
-    // its LAPIC is fully usable, and any shared static (like AP_SLOT)
-    // is visible to both CPUs.
     let tr: u16;
     unsafe { core::arch::asm!("str {0}", out(reg) tr, options(nomem, nostack)) };
     if tr == crate::frame::AP_TSS_SEL.load(Ordering::Relaxed) {
@@ -363,8 +350,8 @@ fn lapic_base() -> u64 {
 }
 
 fn spin_ms(ms: u64) {
-    let dl = crate::frame::legacy::uptime_ms() + ms;
-    while crate::frame::legacy::uptime_ms() < dl {
+    let dl = crate::dev::legacy::uptime_ms() + ms;
+    while crate::dev::legacy::uptime_ms() < dl {
         core::hint::spin_loop();
     }
 }
@@ -405,7 +392,6 @@ pub fn init() {
         }
         i += 1;
     }
-    // far jumps carry link-time vaddrs; rewrite them to the copy at 0x8000
     let off = |sym: u64| -> u64 { sym - start_v };
     let patch32 = |phys: u64, val: u32| unsafe {
         let q = tables::phys_to_virt(PhysAddr::new(phys)).as_u64() as *mut u16;

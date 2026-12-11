@@ -3,14 +3,12 @@ use core::fmt;
 use spin::Mutex;
 
 pub fn probe_dims(fb: &FrameBuffer) -> (usize, usize, usize) {
-    let fbp = fb as *const _ as *const u64;
-    let fields = unsafe { core::slice::from_raw_parts(fbp.add(1), 6) };
-    (fields[1] as usize, fields[2] as usize, fields[4] as usize)
+    let i = fb.info();
+    (i.width, i.height, i.bytes_per_pixel)
 }
 
 struct Fb {
-    ptr: *mut u8,
-    len: usize,
+    buf: &'static mut [u8],
     w: usize,
     h: usize,
     stride: usize,
@@ -18,20 +16,17 @@ struct Fb {
     row: usize,
 }
 
-unsafe impl Send for Fb {}
-
 static FB: Mutex<Option<Fb>> = Mutex::new(None);
 
 const FG: u8 = 0xd8;
 const BG: u8 = 0x0c;
 
-pub fn set_info(ptr: usize, len: usize, w: usize, h: usize, stride: usize) {
-    if ptr == 0 || len == 0 || stride == 0 {
+pub fn set_info(buf: &'static mut [u8], w: usize, h: usize, stride: usize) {
+    if buf.is_empty() || stride == 0 {
         return;
     }
     let mut fb = Fb {
-        ptr: ptr as *mut u8,
-        len,
+        buf,
         w,
         h,
         stride,
@@ -42,20 +37,17 @@ pub fn set_info(ptr: usize, len: usize, w: usize, h: usize, stride: usize) {
     *FB.lock() = Some(fb);
 }
 
-fn draw_px(fb: &Fb, x: usize, y: usize, c: u8) {
+fn draw_px(fb: &mut Fb, x: usize, y: usize, c: u8) {
     if x >= fb.w || y >= fb.h {
         return;
     }
     let off = y * fb.stride + x * 3;
-    if off + 2 >= fb.len {
+    if off + 2 >= fb.buf.len() {
         return;
     }
-    unsafe {
-        let p = fb.ptr.add(off);
-        *p = c;
-        *p.add(1) = c;
-        *p.add(2) = c;
-    }
+    fb.buf[off] = c;
+    fb.buf[off + 1] = c;
+    fb.buf[off + 2] = c;
 }
 
 fn clear(fb: &mut Fb) {
@@ -66,8 +58,8 @@ fn clear(fb: &mut Fb) {
     }
 }
 
-const CW: usize = crate::frame::fbfont::CELL_W;
-const CH: usize = crate::frame::fbfont::CELL_H;
+const CW: usize = crate::dev::fbfont::CELL_W;
+const CH: usize = crate::dev::fbfont::CELL_H;
 
 fn draw_glyph(fb: &mut Fb, g: &[u8], cx: usize, cy: usize) {
     for gy in 0..CH {
@@ -83,17 +75,17 @@ fn draw_glyph(fb: &mut Fb, g: &[u8], cx: usize, cy: usize) {
     }
 }
 
-const BLANK: [u8; crate::frame::fbfont::GLYPH_SIZE] = [0; crate::frame::fbfont::GLYPH_SIZE];
+const BLANK: [u8; crate::dev::fbfont::GLYPH_SIZE] = [0; crate::dev::fbfont::GLYPH_SIZE];
 
-fn glyph_for(b: u8) -> [u8; crate::frame::fbfont::GLYPH_SIZE] {
-    let base = &crate::frame::fbfont::FONT;
+fn glyph_for(b: u8) -> [u8; crate::dev::fbfont::GLYPH_SIZE] {
+    let base = &crate::dev::fbfont::FONT;
     let idx = (b as usize).wrapping_sub(32);
-    if idx >= crate::frame::fbfont::GLYPH_COUNT {
+    if idx >= crate::dev::fbfont::GLYPH_COUNT {
         return BLANK;
     }
     let mut g = BLANK;
-    for i in 0..crate::frame::fbfont::GLYPH_SIZE {
-        g[i] = base[idx * crate::frame::fbfont::GLYPH_SIZE + i];
+    for i in 0..crate::dev::fbfont::GLYPH_SIZE {
+        g[i] = base[idx * crate::dev::fbfont::GLYPH_SIZE + i];
     }
     g
 }
@@ -102,9 +94,8 @@ fn scroll(fb: &mut Fb) {
     let rh = CH;
     let rows = fb.h / rh;
     let body = rows - 1;
-    unsafe {
-        core::ptr::copy(fb.ptr.add(rh * fb.stride), fb.ptr, body * rh * fb.stride);
-    }
+    fb.buf
+        .copy_within(rh * fb.stride..(body + 1) * rh * fb.stride, 0);
     for y in (body * rh)..(rows * rh) {
         for x in 0..fb.w {
             draw_px(fb, x, y, BG);

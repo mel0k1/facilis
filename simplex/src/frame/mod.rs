@@ -1,12 +1,6 @@
-pub mod ata;
-pub mod fbcon;
-pub mod fbfont;
-pub mod keyboard;
-pub mod legacy;
+pub mod io;
 pub mod lk;
 pub mod mem;
-pub mod rtc;
-pub mod serial;
 pub mod smp;
 pub mod stubs;
 pub mod tables;
@@ -304,11 +298,11 @@ pub fn ap_restore_tables() {
 }
 
 extern "x86-interrupt" fn ata_irq_handler(_frame: InterruptStackFrame) {
-    ata::irq_ack(0);
+    crate::dev::ata::irq_ack(0);
 }
 
 extern "x86-interrupt" fn ata2_irq_handler(_frame: InterruptStackFrame) {
-    ata::irq_ack(2);
+    crate::dev::ata::irq_ack(2);
 }
 
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
@@ -417,13 +411,11 @@ pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
 }
 
 fn uart_raw(b: u8) {
-    unsafe { x86_64::instructions::port::Port::<u8>::new(0x3F8).write(b) };
+    crate::frame::io::outb(0x3F8, b);
 }
 
 pub fn modem_raw(b: u8) {
-    // Use the 16550 driver (waits for THR): raw port writes drop bytes
-    // whenever the transmitter is busy, which silently loses markers.
-    crate::frame::serial::write_bytes(&[b]);
+    crate::dev::serial::write_bytes(&[b]);
 }
 
 pub fn modem_hex(v: u64) {
@@ -432,12 +424,12 @@ pub fn modem_hex(v: u64) {
         let nib = ((v >> (60 - i * 4)) & 0xF) as u8;
         buf[i] = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
     }
-    crate::frame::serial::write_bytes(&buf);
-    crate::frame::serial::write_bytes(b" ");
+    crate::dev::serial::write_bytes(&buf);
+    crate::dev::serial::write_bytes(b" ");
 }
 
 pub fn modem_nl() {
-    crate::frame::serial::write_bytes(b"\r\n");
+    crate::dev::serial::write_bytes(b"\r\n");
 }
 
 pub fn emerg_hex(tag: u8, v: u64) {

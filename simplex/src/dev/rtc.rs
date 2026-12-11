@@ -1,17 +1,12 @@
-use x86_64::instructions::port::Port;
-
-static mut INDEX: Port<u8> = Port::new(0x70);
-static mut DATA: Port<u8> = Port::new(0x71);
+use crate::frame::io::{inb, outb};
 
 const REG_A: u8 = 0x0A;
 const REG_B: u8 = 0x0B;
 const UIP: u8 = 0x80;
 
 fn cmos(reg: u8) -> u8 {
-    unsafe {
-        (*core::ptr::addr_of_mut!(INDEX)).write(reg & 0x7F);
-        (*core::ptr::addr_of_mut!(DATA)).read()
-    }
+    outb(0x70, reg & 0x7F);
+    inb(0x71)
 }
 
 fn updating() -> bool {

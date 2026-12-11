@@ -1,8 +1,8 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::instructions::hlt;
-use x86_64::instructions::port::{Port, PortReadOnly, PortWriteOnly};
 
-use crate::frame::legacy;
+use crate::dev::legacy;
+use crate::frame::io::{inb, inw, outb, outw};
 
 const BSY: u8 = 0x80;
 const DRQ: u8 = 0x08;
@@ -30,12 +30,6 @@ pub fn channel(dev: usize) -> usize {
 static IRQ_FLAG: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 static CH_BUSY: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
-/// Lock the ATA channel for `dev`. The no_preempt flag is saved on the
-/// CALLING TASK (slot), not in shared state: a task switch between lock and
-/// unlock must not leak the flag onto another task or leave the holder
-/// permanently non-preemptible (observed as a chan_lock spin wedge).
-/// Returns the guard for chan_unlock; None when ATA runs outside a task
-/// (early boot).
 fn chan_lock(dev: usize) -> Option<(usize, bool)> {
     let c = channel(dev);
     let slot = crate::proc::current_slot()?;
@@ -57,7 +51,7 @@ fn chan_unlock(dev: usize, guard: Option<(usize, bool)>) {
 
 pub fn irq_ack(dev: usize) {
     let c = channel(dev);
-    unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+    inb(DEV_BASE[dev] + 7);
     IRQ_FLAG[c].store(true, Ordering::Relaxed);
     if c == 0 {
         legacy::eoi_ata();
@@ -72,13 +66,13 @@ fn irq_seen(dev: usize) -> bool {
 
 fn settle(dev: usize) {
     for _ in 0..50 {
-        unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+        inb(DEV_BASE[dev] + 7);
     }
 }
 
 fn wait_ready(dev: usize) -> bool {
     for _ in 0..TIMEOUT {
-        let s = unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+        let s = inb(DEV_BASE[dev] + 7);
         if s & BSY == 0 {
             return true;
         }
@@ -88,7 +82,7 @@ fn wait_ready(dev: usize) -> bool {
 
 fn wait_drq_poll(dev: usize) -> bool {
     for _ in 0..TIMEOUT {
-        let s = unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+        let s = inb(DEV_BASE[dev] + 7);
         if s & BSY == 0 && s & DRQ != 0 {
             return true;
         }
@@ -102,7 +96,7 @@ fn wait_drq_poll(dev: usize) -> bool {
 fn wait_drq_irq(dev: usize) -> bool {
     let deadline = legacy::uptime_ms() + IRQ_TIMEOUT_MS;
     loop {
-        let s = unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+        let s = inb(DEV_BASE[dev] + 7);
         if s & BSY == 0 && s & DRQ != 0 {
             return true;
         }
@@ -121,7 +115,7 @@ fn wait_drq_irq(dev: usize) -> bool {
 fn wait_bsy_irq(dev: usize) -> bool {
     let deadline = legacy::uptime_ms() + IRQ_TIMEOUT_MS;
     loop {
-        let s = unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+        let s = inb(DEV_BASE[dev] + 7);
         if s & BSY == 0 {
             return true;
         }
@@ -130,7 +124,7 @@ fn wait_bsy_irq(dev: usize) -> bool {
         }
         if legacy::uptime_ms() >= deadline {
             for _ in 0..TIMEOUT {
-                let s = unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+                let s = inb(DEV_BASE[dev] + 7);
                 if s & BSY == 0 {
                     return true;
                 }
@@ -144,22 +138,20 @@ fn wait_bsy_irq(dev: usize) -> bool {
 }
 
 pub fn init(dev: usize) -> bool {
-    unsafe { PortWriteOnly::<u8>::new(DEV_CTRL[dev]).write(0) };
+    outb(DEV_CTRL[dev], 0);
     if !wait_ready(dev) {
         return false;
     }
-    unsafe {
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 2).write(0);
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 3).write(0);
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 4).write(0);
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 5).write(0);
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 6).write(0xA0 | DEV_SLAVE[dev]);
-    }
+    outb(DEV_BASE[dev] + 2, 0);
+    outb(DEV_BASE[dev] + 3, 0);
+    outb(DEV_BASE[dev] + 4, 0);
+    outb(DEV_BASE[dev] + 5, 0);
+    outb(DEV_BASE[dev] + 6, 0xA0 | DEV_SLAVE[dev]);
     for _ in 0..2000 {
-        unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+        inb(DEV_BASE[dev] + 7);
     }
-    unsafe { PortWriteOnly::<u8>::new(DEV_BASE[dev] + 7).write(CMD_IDENTIFY) };
-    let s = unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+    outb(DEV_BASE[dev] + 7, CMD_IDENTIFY);
+    let s = inb(DEV_BASE[dev] + 7);
     if s == 0 {
         return false;
     }
@@ -168,7 +160,7 @@ pub fn init(dev: usize) -> bool {
     }
     let mut buf = [0u16; 256];
     for w in buf.iter_mut() {
-        *w = unsafe { Port::<u16>::new(DEV_BASE[dev]).read() };
+        *w = inw(DEV_BASE[dev]);
     }
     buf[0] != 0 && buf[0] != 0xFFFF
 }
@@ -180,19 +172,17 @@ fn setup(dev: usize, lba: u64, count: u32) -> bool {
     if !wait_ready(dev) {
         return false;
     }
-    unsafe {
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 6)
-            .write(0xE0 | DEV_SLAVE[dev] | ((lba >> 24) & 0x0F) as u8);
-    }
+    outb(
+        DEV_BASE[dev] + 6,
+        0xE0 | DEV_SLAVE[dev] | ((lba >> 24) & 0x0F) as u8,
+    );
     for _ in 0..2000 {
-        unsafe { PortReadOnly::<u8>::new(DEV_BASE[dev] + 7).read() };
+        inb(DEV_BASE[dev] + 7);
     }
-    unsafe {
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 2).write(count as u8);
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 3).write(lba as u8);
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 4).write((lba >> 8) as u8);
-        PortWriteOnly::<u8>::new(DEV_BASE[dev] + 5).write((lba >> 16) as u8);
-    }
+    outb(DEV_BASE[dev] + 2, count as u8);
+    outb(DEV_BASE[dev] + 3, lba as u8);
+    outb(DEV_BASE[dev] + 4, (lba >> 8) as u8);
+    outb(DEV_BASE[dev] + 5, (lba >> 16) as u8);
     true
 }
 
@@ -211,14 +201,14 @@ fn read_sectors_locked(dev: usize, lba: u64, count: u32, out: &mut [u8]) -> bool
         return false;
     }
     irq_seen(dev);
-    unsafe { PortWriteOnly::<u8>::new(DEV_BASE[dev] + 7).write(CMD_READ) };
+    outb(DEV_BASE[dev] + 7, CMD_READ);
     for sector in 0..count {
         if !wait_drq_irq(dev) {
             return false;
         }
         let off = sector as usize * 512;
         for w in 0..256 {
-            let v = unsafe { Port::<u16>::new(DEV_BASE[dev]).read() };
+            let v = inw(DEV_BASE[dev]);
             out[off + w * 2] = v as u8;
             out[off + w * 2 + 1] = (v >> 8) as u8;
         }
@@ -242,7 +232,7 @@ fn write_sectors_locked(dev: usize, lba: u64, count: u32, data: &[u8]) -> bool {
         return false;
     }
     irq_seen(dev);
-    unsafe { PortWriteOnly::<u8>::new(DEV_BASE[dev] + 7).write(CMD_WRITE) };
+    outb(DEV_BASE[dev] + 7, CMD_WRITE);
     for sector in 0..count {
         if !wait_drq_irq(dev) {
             return false;
@@ -250,7 +240,7 @@ fn write_sectors_locked(dev: usize, lba: u64, count: u32, data: &[u8]) -> bool {
         let off = sector as usize * 512;
         for w in 0..256 {
             let v = data[off + w * 2] as u16 | ((data[off + w * 2 + 1] as u16) << 8);
-            unsafe { Port::<u16>::new(DEV_BASE[dev]).write(v) };
+            outw(DEV_BASE[dev], v);
         }
         settle(dev);
         if !wait_bsy_irq(dev) {

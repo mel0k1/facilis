@@ -1,9 +1,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use x86_64::VirtAddr;
 
-use crate::frame;
 use crate::frame::mem;
 use crate::proc;
 
@@ -291,7 +289,7 @@ fn sys_clock(ptr: u64, cap: u64) -> u64 {
     if ptr == 0 || cap == 0 {
         return ERR;
     }
-    let (y, mo, d, h, mi, s) = frame::rtc::datetime();
+    let (y, mo, d, h, mi, s) = crate::dev::rtc::datetime();
     let mut out = String::new();
     let _ = write!(out, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}\n", y, mo, d, h, mi, s);
     let n = (cap as usize).min(out.len());
@@ -485,7 +483,7 @@ fn sys_clock_gettime(clk: u64, tp: u64) -> u64 {
     if clk > 1 {
         return proc::err(proc::EINVAL);
     }
-    let ms = crate::frame::legacy::uptime_ms();
+    let ms = crate::dev::legacy::uptime_ms();
     let buf = [
         (ms / 1000).to_le_bytes(),
         ((ms % 1000) * 1_000_000).to_le_bytes(),
@@ -718,7 +716,7 @@ fn sys_info(ptr: u64, cap: u64) -> u64 {
         LINUX_SYSCALLS,
         FACILIS_SYSCALLS,
         FABI,
-        frame::legacy::uptime_ms()
+        crate::dev::legacy::uptime_ms()
     );
     let n = (cap as usize).min(s.len());
     match mem::user_write(ptr, &s.as_bytes()[..n]) {

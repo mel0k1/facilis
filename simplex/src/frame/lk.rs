@@ -43,7 +43,7 @@ impl<T> Lk<T> {
             core::hint::spin_loop();
         }
         self.holder.store(crate::proc::current_id_raw(), Ordering::Relaxed);
-        self.since.store(crate::frame::legacy::uptime_ms(), Ordering::Relaxed);
+        self.since.store(crate::dev::legacy::uptime_ms(), Ordering::Relaxed);
         self.worst.fetch_max(spins, Ordering::Relaxed);
         Lg { l: self, if_was }
     }
@@ -60,7 +60,7 @@ impl<T> Lk<T> {
             return None;
         }
         self.holder.store(crate::proc::current_id_raw(), Ordering::Relaxed);
-        self.since.store(crate::frame::legacy::uptime_ms(), Ordering::Relaxed);
+        self.since.store(crate::dev::legacy::uptime_ms(), Ordering::Relaxed);
         Some(Lg { l: self, if_was })
     }
 
@@ -76,7 +76,7 @@ impl<T> Lk<T> {
             spins,
             self.holder.load(Ordering::Relaxed),
             self.since.load(Ordering::Relaxed),
-            crate::frame::legacy::uptime_ms()
+            crate::dev::legacy::uptime_ms()
         );
         let holder = self.holder.load(Ordering::Relaxed);
         if self.id == "SCHED" {

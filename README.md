@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.5, 69 syscall: 30 с Linux-номерами и 39 своих с базой 4096.
+ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.5, 69 syscall: 30 с Linux-номерами и 39 своих с базой 4096.
 
 ## Слои
 
@@ -8,8 +8,9 @@
 ring 3   ~50 программ на Rust и C поверх библиотеки vulgaris
          int 0x80: номер в rax, аргументы в rdi, rsi, rdx, r10, r8, r9
 kernel   safe-сервисы: syscall, proc (планировщик, fork CoW), fs (FCFSv3), elf
-frame    unsafe TCB: mem, tables, task, stubs, smp, serial, keyboard,
-         rtc, ata, fbcon, legacy, lk
+dev      safe-драйверы: serial, keyboard, rtc, ata, fbcon, fbfont,
+         legacy (PIC/PIT) - все под forbid(unsafe_code)
+frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 ```
 
 ## Что умеет
@@ -134,7 +135,9 @@ qemu-system-x86_64 -drive format=raw,file=build/facilis.img -display none -seria
 ```
 simplex/        ядро (crate simplex, target x86_64-simplex)
   src/frame/    unsafe TCB: mem (кадры, CoW), tables, task, stubs, smp,
-                serial, keyboard, rtc, ata, fbcon, legacy, lk
+                io (порты, uart), lk
+  src/dev/      safe-драйверы под forbid(unsafe_code): serial, keyboard,
+                rtc, ata, fbcon, fbfont, legacy
   src/          safe-сервисы под forbid(unsafe_code): fs, proc, elf, syscall
 user/           юзерленд (target x86_64-facilis)
   vulgaris/     библиотека: sys, cabi, io, stdio.c
