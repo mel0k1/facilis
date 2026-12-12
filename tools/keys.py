@@ -29,8 +29,9 @@ def wait_data(mark, timeout, start):
     return False
 
 
-def wait_prompt(timeout=180):
-    if wait_data(b"> ", timeout, len(read_log())):
+def wait_prompt(timeout, start):
+    """Wait for the shell prompt printed after byte offset `start`."""
+    if wait_data(b"> ", timeout, start):
         time.sleep(0.5)
         return True
     print("keys: prompt timeout, continuing", file=sys.stderr)
@@ -40,18 +41,26 @@ def wait_prompt(timeout=180):
 def type_keys(sock, keys):
     for k in keys:
         name = {" ": "spc", "/": "slash", "-": "minus"}.get(k, k)
-        sock.sendall(f"sendkey {name}\n".encode())
+        try:
+            sock.sendall(f"sendkey {name}\n".encode())
+        except OSError:
+            print("keys: monitor closed, stopping", file=sys.stderr)
+            sys.exit(0)
         time.sleep(0.1)
         try:
             sock.settimeout(0.2)
             sock.recv(4096)
-        except (socket.timeout, BlockingIOError):
+        except (socket.timeout, BlockingIOError, OSError):
             pass
 
 
 def run(cmd):
+    # cursor BEFORE typing: a fast command may print its next prompt
+    # before we finish reading the file size, so a cursor taken after
+    # typing would wait forever for a prompt that already exists
+    start = len(read_log())
     type_keys(s, list(cmd) + ["ret"])
-    wait_prompt()
+    wait_prompt(120, start)
 
 
 if not wait_data(b"facilis shell ready", 180, 0):
@@ -68,19 +77,25 @@ for cmd in ["mmapf", "fifo", "proc", "stp", "shm", "umnt", "rt", "ttin", "pgrp",
     run(cmd)
 
 # cstdio reads a stdin line before it finishes
+start = len(read_log())
 type_keys(s, list("cstdio") + ["ret"])
 time.sleep(3)
 type_keys(s, list("hi there") + ["ret"])
-wait_prompt(120)
+wait_prompt(120, start)
 
 for cmd in ["csig", "crash", "crashgp", "adv", "csgv", "cill"]:
     run(cmd)
 
 # spin loops forever; interrupt it with ^C
+start = len(read_log())
 type_keys(s, list("spin") + ["ret"])
 time.sleep(3)
-s.sendall(b"sendkey ctrl-c\n")
-wait_prompt(120)
+try:
+    s.sendall(b"sendkey ctrl-c\n")
+except OSError:
+    print("keys: monitor closed, stopping", file=sys.stderr)
+    sys.exit(0)
+wait_prompt(120, start)
 
 run("sigok")
 run("fetch")
