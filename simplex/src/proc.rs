@@ -29,6 +29,8 @@ pub struct Vma {
     end: u64,
     prot: u64,
     shared: bool,
+    node: usize,
+    off: u64,
 }
 
 fn find_gap(vmas: &[Vma], from: u64, size: u64) -> Option<u64> {
@@ -55,6 +57,8 @@ fn vma_split(vmas: &mut Vec<Vma>, at: u64) {
             end: vmas[i].end,
             prot: vmas[i].prot,
             shared: vmas[i].shared,
+            node: vmas[i].node,
+            off: vmas[i].off + (at - vmas[i].start),
         };
         vmas[i].end = at;
         vmas.insert(i + 1, tail);
@@ -1651,6 +1655,8 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
                     end: base + size,
                     prot,
                     shared: false,
+                    node: 0,
+                    off: 0,
                 },
             );
         }
@@ -1697,6 +1703,8 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
                 end: base + size,
                 prot,
                 shared: shared_flag,
+                node: file_node.unwrap_or(0),
+                off,
             },
         );
     }
@@ -1718,8 +1726,32 @@ pub fn sys_munmap(addr: u64, len: u64) -> u64 {
         None => return err(EINVAL),
     };
     let p4 = s.tasks[cur].cr3;
+    let wbs: alloc::vec::Vec<(usize, u64, u64, u64)> = s.tasks[cur]
+        .vmas
+        .iter()
+        .filter(|v| v.node != 0 && v.shared && v.prot & 2 != 0 && v.start < end && v.end > addr)
+        .map(|v| {
+            let s0 = v.start.max(addr);
+            let e0 = v.end.min(end);
+            (v.node, s0, v.off + (s0 - v.start), e0 - s0)
+        })
+        .collect();
     vma_cut(&mut s.tasks[cur].vmas, addr, end);
     drop(s);
+    for (node, va, foff, flen) in wbs {
+        let total = crate::fs::node_size(node);
+        let pgs = flen.div_ceil(4096);
+        for i in 0..pgs {
+            let fo = foff + i * 4096;
+            if fo >= total {
+                break;
+            }
+            let chunk = ((total - fo) as usize).min(4096);
+            if let Some(data) = crate::frame::mem::user_read(va + i * 4096, chunk) {
+                crate::fs::write_at(node, fo, &data);
+            }
+        }
+    }
     for i in 0..pages {
         let page = Page::containing_address(VirtAddr::new(addr + i * 4096));
         if let Some(f) = crate::frame::mem::unmap_user_page(p4, page) {
