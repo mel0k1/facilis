@@ -18,6 +18,10 @@ pub const USER_STACK_TOP: u64 = 0x7000_0000_0000;
 pub const USER_STACK_PAGES: u64 = 16;
 
 pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * 4096;
+// автовыделение стека: фолт ниже смаппенных 16 страниц растит стек до этого предела,
+// ниже - guard-page kill ("stack overflow")
+pub const STACK_GROW_PAGES: u64 = 512;
+pub const STACK_GROW_MIN: u64 = USER_STACK_TOP - (USER_STACK_PAGES + STACK_GROW_PAGES) * 4096;
 pub const USER_HEAP_BASE: u64 = 0x5000_0000;
 pub const USER_HEAP_MAX: u64 = USER_HEAP_BASE + 2 * 1024 * 1024;
 pub const MMAP_BASE: u64 = 0x6000_0000;
@@ -947,6 +951,31 @@ pub fn fault_kill(kind: u64, cr2: u64, rip: u64) -> ! {
 pub const SIGSEGV: u64 = 11;
 pub const SIGILL: u64 = 4;
 
+fn stack_grow_resolve(cr2: u64) -> bool {
+    if cr2 < STACK_GROW_MIN || cr2 >= USER_STACK_TOP - USER_STACK_PAGES * 4096 {
+        return false;
+    }
+    let (p4, prot) = {
+        let mut s = SCHED.lock();
+        let id = match s.current[pu_id()] {
+            Some(i) => i,
+            None => return false,
+        };
+        (s.tasks[id as usize].cr3, 3u64)
+    };
+    let page = Page::containing_address(VirtAddr::new(cr2));
+    if crate::frame::mem::user_mapped(p4, page) {
+        return false;
+    }
+    let frame = match crate::frame::mem::alloc_frame() {
+        Some(f) => f,
+        None => return false,
+    };
+    crate::frame::mem::zero_frame(frame);
+    crate::frame::mem::map_user_page_flags(p4, page, frame, crate::frame::mem::prot_page_flags(prot));
+    true
+}
+
 fn vma_resolve(cr2: u64, err: u64) -> bool {
     let write = err & 2 != 0;
     let (p4, prot) = {
@@ -988,6 +1017,9 @@ pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -
         return true;
     }
     if kind == 0 && vma_resolve(cr2, err) {
+        return true;
+    }
+    if kind == 0 && stack_grow_resolve(cr2) {
         return true;
     }
     let sig = if kind == 0 { SIGSEGV } else { SIGILL };
