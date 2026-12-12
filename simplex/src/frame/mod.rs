@@ -103,6 +103,11 @@ pub fn set_kernel_stack(top: VirtAddr) {
     };
     unsafe {
         (*tss).privilege_stack_table[0] = top;
+        // keep the syscall-entry area in sync: the fast path takes this cpu's
+        // current task kernel stack from gs:0 (same stack int 0x80 gets via rsp0)
+        let cpu = crate::frame::smp::cpu_id();
+        let area = core::ptr::addr_of_mut!(CPU_AREA[cpu]) as *mut u64;
+        area.write_volatile(top.as_u64());
     }
 }
 
@@ -256,6 +261,7 @@ pub fn init_protection() {
             .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
         (&*core::ptr::addr_of!(IDT)).load();
     };
+    setup_syscall_msrs(0);
 }
 
 pub fn switch_to_ap_stack() -> ! {
@@ -270,6 +276,64 @@ pub fn switch_to_ap_stack() -> ! {
             options(noreturn)
         )
     }
+}
+
+pub fn wrmsr(msr: u32, val: u64) {
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") val as u32,
+            in("edx") (val >> 32) as u32,
+            options(nostack)
+        );
+    }
+}
+
+pub fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack)
+        );
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+// per-cpu: syscall/sysret fast path (EFER.SCE + STAR/LSTAR/FMASK).
+// STAR kernel side uses kcs 0x08 (ss = 0x10), user side ucs 0x1b (ss = 0x23).
+// FMASK clears IF/TF/DF so the entry runs with interrupts off until sti.
+// per-cpu syscall entry area: GSBase points here; [0] = kernel stack top,
+// [1] = scratch for the entry stub. userland never uses gs-relative access,
+// so no swapgs dance is needed.
+#[repr(align(16))]
+pub struct CpuArea(pub [u64; 2]);
+
+static mut CPU_AREA: [CpuArea; 2] = [CpuArea([0; 2]), CpuArea([0; 2])];
+
+pub fn setup_syscall_msrs(cpu: usize) {
+    let star = ((user_cs() as u64) << 48) | (0x08u64 << 32);
+    let lstar = crate::frame::stubs::syscall_entry as usize as u64;
+    let ktop = match cpu {
+        1 => core::ptr::addr_of!(crate::frame::stubs::KSTACK_SYS_AP) as u64 + 65536,
+        _ => core::ptr::addr_of!(crate::frame::stubs::KSTACK_SYS) as u64 + 65536,
+    };
+    let area = unsafe { core::ptr::addr_of_mut!(CPU_AREA[cpu]) } as *mut u64;
+    unsafe {
+        area.write_volatile(ktop);
+        area.add(1).write_volatile(0);
+    }
+    wrmsr(0xC000_0080, rdmsr(0xC000_0080) | 1); // EFER.SCE
+    wrmsr(0xC000_0081, star); // STAR
+    wrmsr(0xC000_0082, lstar); // LSTAR
+    wrmsr(0xC000_0084, 0x700); // FMASK
+    wrmsr(0xC000_0101, area as u64); // GSBase
+    crate::log!("syscall msrs: cpu={} star={star:#x} lstar={lstar:#x}", cpu);
 }
 
 pub fn gdt_reload() {
@@ -295,6 +359,7 @@ pub fn ap_restore_tables() {
         ));
     }
     fpu_init();
+    setup_syscall_msrs(1);
 }
 
 extern "x86-interrupt" fn ata_irq_handler(_frame: InterruptStackFrame) {

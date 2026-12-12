@@ -412,4 +412,89 @@ unsafe extern "C" {
     pub fn idle_loop();
     pub fn restore_task(rsp: u64);
     pub fn init_fp();
+    pub fn syscall_entry();
 }
+
+#[repr(align(16))]
+#[allow(dead_code)]
+pub struct SysStack(pub [u8; 65536]);
+
+#[unsafe(no_mangle)]
+pub static mut KSTACK_SYS: SysStack = SysStack([0; 65536]);
+
+#[unsafe(no_mangle)]
+pub static mut KSTACK_SYS_AP: SysStack = SysStack([0; 65536]);
+
+// fast path: `syscall` from ring 3 instead of `int 0x80`.
+// on entry rcx = user rip, r11 = user rflags, rsp = user rsp, IF cleared via FMASK.
+// GSBase points at this cpu's CpuArea: [0] = kernel stack top, [1] = scratch,
+// so the entry never touches the user stack (SysV red zone stays intact) and
+// builds the same 20-slot ctx frame the interrupt stubs use, calls the same
+// syscall_dispatch, then returns with `sysretq` (rcx = rip, r11 = rflags).
+// sleeping tasks still wake through the saved-image iret path.
+core::arch::global_asm!(
+    ".text",
+    ".global syscall_entry",
+    "syscall_entry:",
+        "mov gs:8, r15",                 // stash user r15 in the cpu area
+        "mov r15, rsp",                  // r15 = user rsp
+        "mov rsp, gs:0",                 // switch to this cpu's kernel stack
+        "push qword ptr [rip + SYS_USS]", // 19 user ss
+        "push r15",                      // 18 user rsp
+        "push r11",                      // 17 user rflags
+        "push qword ptr [rip + SYS_UCS]", // 16 user cs
+        "push rcx",                      // 15 user rip
+        "push rax",                      // 14 user rax
+        "push rbx",                      // 13 user rbx
+        "push rcx",                      // 12 user rcx
+        "push rdx",                      // 11
+        "push rsi",                      // 10
+        "push rdi",                      // 9
+        "push rbp",                      // 8
+        "push r8",                       // 7
+        "push r9",                       // 6
+        "push r10",                      // 5
+        "push r11",                      // 4 user r11
+        "push r12",                      // 3
+        "push r13",                      // 2
+        "push r14",                      // 1
+        "mov rax, gs:8",                 // user r15
+        "push rax",                      // 0
+        "lea r10, [rip + FPU_SCRATCH]",
+        "fxsave [r10]",
+        "mov rdi, qword ptr [rsp + 112]",
+        "mov rbp, rsp",
+        "mov rsi, [rsp + 72]",
+        "mov rdx, [rsp + 80]",
+        "mov rcx, [rsp + 88]",
+        "mov r8, [rsp + 40]",
+        "mov r9, [rsp + 56]",
+        "lea rax, [rsp]",
+        "push rax",
+        "push qword ptr [rsp + 56]",
+        "and rsp, -16",
+        "sti",
+        "call syscall_dispatch",
+        "mov rsp, rbp",
+        "mov [rsp + 112], rax",
+        "lea r10, [rip + FPU_SCRATCH]",
+        "fxrstor [r10]",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rbp",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
+        "pop rbx",
+        "pop rax",
+        "iretq", // the ctx carries the full iret frame: cs/rflags/rsp/ss
+    "SYS_USS: .quad 0x23",
+    "SYS_UCS: .quad 0x1b",
+);
