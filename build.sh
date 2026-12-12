@@ -29,6 +29,7 @@ gcc -nostdlib -static -no-pie -Wl,-T,user/link.ld -Wl,--build-id=none -o simplex
 mkdir -p build
 KERNEL=$ROOT/target/x86_64-simplex/debug/simplex
 img() {
+    rm -rf tools/img/target
     (cd tools/img && IMG_KERNEL="$KERNEL" IMG_KERNEL_MTIME="X$RANDOM" IMG_EMBED_DIR="$ROOT/simplex/embed" IMG_OUT="$IMAGE" cargo build --release)
 }
 img || (sleep 3 && img) || (sleep 5 && img)

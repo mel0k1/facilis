@@ -27,12 +27,13 @@ pub const MMAP_MAX: u64 = MMAP_BASE + 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct Vma {
-    start: u64,
-    end: u64,
-    prot: u64,
-    shared: bool,
-    node: usize,
-    off: u64,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) prot: u64,
+    pub(crate) shared: bool,
+    pub(crate) node: usize,
+    pub(crate) off: u64,
+    pub(crate) fsz: u64,
 }
 
 fn find_gap(vmas: &[Vma], from: u64, size: u64) -> Option<u64> {
@@ -61,6 +62,7 @@ fn vma_split(vmas: &mut Vec<Vma>, at: u64) {
             shared: vmas[i].shared,
             node: vmas[i].node,
             off: vmas[i].off + (at - vmas[i].start),
+            fsz: vmas[i].fsz,
         };
         vmas[i].end = at;
         vmas.insert(i + 1, tail);
@@ -330,7 +332,7 @@ pub fn sys_umount(ptr: u64, len: u64) -> u64 {
     if ptr == 0 || len == 0 || len > 64 {
         return err(EINVAL);
     }
-    let path = match crate::frame::mem::user_read(ptr, len as usize) {
+    let path = match uread_fill(ptr, len as usize) {
         Some(p) => p,
         None => return err(EFAULT),
     };
@@ -726,19 +728,26 @@ fn programs_blob(name: &[u8]) -> Option<&'static [u8]> {
         .map(|(_, b)| *b)
 }
 
-fn load_blob(name: &[u8]) -> Option<Vec<u8>> {
-    if let Some(b) = crate::fs::load(name) {
-        return Some(b);
+fn load_blob(name: &[u8]) -> Option<(usize, Vec<u8>)> {
+    if let Some((node, b)) = crate::fs::load_node(name) {
+        return Some((node, b));
     }
     if name == b"init" {
-        return Some(programs_blob(b"init").expect("init program missing").to_vec());
+        return Some((usize::MAX, programs_blob(b"init").expect("init program missing").to_vec()));
     }
     None
 }
 
-fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
+fn create_task(blob: &[u8], node: usize, argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
     let space = AddressSpace::new();
-    let entry = elf::load(blob, &space).expect("bad elf");
+    let mut prog_vmas: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
+    let entry = elf::load(
+        blob,
+        if node == usize::MAX { None } else { Some(node) },
+        &space,
+        &mut prog_vmas,
+    )
+    .expect("bad elf");
     for i in 1..=USER_STACK_PAGES {
         let page = Page::containing_address(VirtAddr::new(USER_STACK_TOP - i * 4096));
         let frame = alloc_frame().expect("out of frames for user stack");
@@ -823,7 +832,7 @@ fn create_task(blob: &[u8], argv: &[Vec<u8>], env: &[Vec<u8>]) -> Task {
         pgid: 0,
         sid: 0,
         ppid: 0,
-        vmas: Vec::new(),
+        vmas: prog_vmas,
         pending: 0,
         pendingq: VecDeque::new(),
         rtq: VecDeque::new(),
@@ -888,7 +897,7 @@ fn push_task(blob: &[u8]) -> u64 {
     let mut s = SCHED.lock();
     let id = s.next_id;
     s.next_id += 1;
-    let mut t = create_task(blob, &[], &[]);
+    let mut t = create_task(blob, usize::MAX, &[], &[]);
     t.id = id;
     match s.current[cpu_id()] {
         Some(c) => {
@@ -921,7 +930,7 @@ pub fn pipe_create() -> u64 {
 pub fn boot() -> ! {
     frame::fpu_init();
     frame::set_user_fault_hook(fault_dispatch);
-    let blob = load_blob(b"init").expect("init program missing");
+    let (_, blob) = load_blob(b"init").expect("init program missing");
     TERM.store(0, Ordering::Relaxed);
     log!("starting init");
     let init_id = push_task(&blob);
@@ -955,7 +964,7 @@ pub const SIGILL: u64 = 4;
 
 fn vma_resolve(cr2: u64, err: u64) -> bool {
     let write = err & 2 != 0;
-    let (p4, prot) = {
+    let (p4, prot, v) = {
         let mut s = SCHED.lock();
         let id = match s.current[pu_id()] {
             Some(i) => i,
@@ -969,12 +978,34 @@ fn vma_resolve(cr2: u64, err: u64) -> bool {
         if write && v.prot & 2 == 0 {
             return false;
         }
-        (t.cr3, v.prot)
+        (t.cr3, v.prot, v)
     };
     let page = Page::containing_address(VirtAddr::new(cr2));
     if crate::frame::mem::user_mapped(p4, page) {
         return false;
     }
+    let page_va = page.start_address().as_u64();
+    let fill = if v.node != 0 {
+        let fo = v.off + (page_va - v.start);
+        let dend = v.fsz.min(fo + 4096);
+        if dend > fo {
+            let chunk = (dend - fo) as usize;
+            let mut buf = alloc::vec![0u8; chunk];
+            let got = crate::fs::read_at(v.node, fo, &mut buf) as usize;
+            if got < chunk {
+                buf.truncate(got);
+            }
+            if !buf.is_empty() {
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let frame = match crate::frame::mem::alloc_frame() {
         Some(f) => f,
         None => return false,
@@ -986,6 +1017,9 @@ fn vma_resolve(cr2: u64, err: u64) -> bool {
         frame,
         crate::frame::mem::prot_page_flags(prot),
     );
+    if let Some(data) = &fill {
+        crate::frame::mem::write_frame(frame, 0, data);
+    }
     true
 }
 
@@ -1110,7 +1144,7 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
             return 0;
         }
     }
-    let blob_data = match load_blob(name) {
+    let (blob_node, blob_data) = match load_blob(name) {
         Some(b) => b,
         None => return 0,
     };
@@ -1140,7 +1174,7 @@ pub fn spawn_adv(name: &[u8], blob: &[u8], handle: u64, mode: u64) -> u64 {
         s.next_id += 1;
         id
     };
-    let mut t = create_task(&blob_data, &argv, &env);
+    let mut t = create_task(&blob_data, blob_node, &argv, &env);
     t.id = id;
     let mut s = SCHED.lock();
     match s.current[cpu_id()] {
@@ -1409,7 +1443,7 @@ pub fn sys_poll(ptr: u64, nfds: u64, timeout_ms: u64) -> u64 {
     let bytes = (nfds as usize) * 8;
     let deadline = crate::dev::legacy::uptime_ms().saturating_add(timeout_ms);
     loop {
-        let mut buf = match crate::frame::mem::user_read(ptr, bytes) {
+        let mut buf = match uread_fill(ptr, bytes) {
             Some(v) if v.len() == bytes => v,
             _ => return err(EFAULT),
         };
@@ -1426,7 +1460,7 @@ pub fn sys_poll(ptr: u64, nfds: u64, timeout_ms: u64) -> u64 {
             let ne = e | (rev << 48);
             buf[i * 8..i * 8 + 8].copy_from_slice(&ne.to_le_bytes());
         }
-        if crate::frame::mem::user_write(ptr, &buf).is_none() {
+        if uwrite_fill(ptr, &buf).is_none() {
             return err(EFAULT);
         }
         if ready > 0 || timeout_ms == 0 {
@@ -1553,7 +1587,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
                 return err(EIO);
             }
             match crate::dev::keyboard::take(cap as usize) {
-                Some(data) => crate::frame::mem::user_write(ptr, &data)
+                Some(data) => uwrite_fill(ptr, &data)
                     .map(|n| n as u64)
                     .unwrap_or(err(EFAULT)),
                 None => block_for_key(ptr, cap),
@@ -1566,7 +1600,7 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
             if n == u64::MAX {
                 return err(EIO);
             }
-            let res = crate::frame::mem::user_write(ptr, &tmp[..n as usize])
+            let res = uwrite_fill(ptr, &tmp[..n as usize])
                 .map(|k| k as u64)
                 .unwrap_or(u64::MAX);
             if res != u64::MAX {
@@ -1584,6 +1618,36 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
     }
 }
 
+pub fn uread_fill(ptr: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
+    match crate::frame::mem::user_read(ptr, len) {
+        Some(v) => Some(v),
+        None => {
+            let end = ptr.saturating_add(len as u64).saturating_sub(1);
+            let mut a = ptr & !0xFFF;
+            while a <= end {
+                let _ = vma_resolve(a, 0);
+                a += 4096;
+            }
+            crate::frame::mem::user_read(ptr, len)
+        }
+    }
+}
+
+pub fn uwrite_fill(ptr: u64, data: &[u8]) -> Option<usize> {
+    match crate::frame::mem::user_write(ptr, data) {
+        Some(v) => Some(v),
+        None => {
+            let end = ptr.saturating_add(data.len() as u64).saturating_sub(1);
+            let mut a = ptr & !0xFFF;
+            while a <= end {
+                let _ = vma_resolve(a, 2);
+                a += 4096;
+            }
+            crate::frame::mem::user_write(ptr, data)
+        }
+    }
+}
+
 pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
     let entry = {
         let s = SCHED.lock();
@@ -1598,7 +1662,7 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
     };
     match entry.kind {
         FdKind::Console if entry.rights & FD_WRITE != 0 => {
-            match crate::frame::mem::user_read(ptr, len as usize) {
+            match uread_fill(ptr, len as usize) {
                 Some(data) => {
                     crate::dev::serial::write_bytes(&data);
                     data.len() as u64
@@ -1608,7 +1672,7 @@ pub fn write_fd(fd: u64, ptr: u64, len: u64) -> u64 {
         }
         FdKind::Pipe(h) if entry.rights & FD_WRITE != 0 => pipe_write(h, ptr, len),
         FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
-            let data = match crate::frame::mem::user_read(ptr, len as usize) {
+            let data = match uread_fill(ptr, len as usize) {
                 Some(d) => d,
                 None => return err(EFAULT),
             };
@@ -1779,6 +1843,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
                     shared: false,
                     node: 0,
                     off: 0,
+                    fsz: 0,
                 },
             );
         }
@@ -1811,7 +1876,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
                 continue;
             }
             let n = (n as usize).min(want);
-            if crate::frame::mem::user_write(base + i * 4096, &buf[..n]).is_none() {
+            if uwrite_fill(base + i * 4096, &buf[..n]).is_none() {
                 return err(EFAULT);
             }
         }
@@ -1827,6 +1892,7 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
                 shared: shared_flag,
                 node: file_node.unwrap_or(0),
                 off,
+                fsz: file_node.map(crate::fs::node_size).unwrap_or(0),
             },
         );
     }
@@ -2152,7 +2218,7 @@ pub fn pread_fd(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
             if n == u64::MAX {
                 return err(EIO);
             }
-            match crate::frame::mem::user_write(ptr, &tmp[..n as usize]) {
+            match uwrite_fill(ptr, &tmp[..n as usize]) {
                 Some(k) => k as u64,
                 None => err(EFAULT),
             }
@@ -2176,7 +2242,7 @@ pub fn pwrite_fd(fd: u64, ptr: u64, len: u64, offset: u64) -> u64 {
     };
     match entry.kind {
         FdKind::File(node) if entry.rights & FD_WRITE != 0 => {
-            let data = match crate::frame::mem::user_read(ptr, len as usize) {
+            let data = match uread_fill(ptr, len as usize) {
                 Some(d) => d,
                 None => return err(EFAULT),
             };
@@ -2497,7 +2563,7 @@ pub fn pipe_read(h: u64, ptr: u64, cap: u64) -> u64 {
                 let n = p.buf.len().min(cap as usize);
                 let data: Vec<u8> = p.buf.drain(..n).collect();
                 drop(ps);
-                let res = crate::frame::mem::user_write(ptr, &data)
+                let res = uwrite_fill(ptr, &data)
                     .map(|k| k as u64)
                     .unwrap_or(u64::MAX);
                 if res != u64::MAX {
@@ -2548,7 +2614,7 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
         if n == 0 {
             0
         } else {
-            match crate::frame::mem::user_read(ptr, n as usize) {
+            match uread_fill(ptr, n as usize) {
                 Some(data) => {
                     let l = data.len() as u64;
                     p.buf.extend(data);
@@ -2592,7 +2658,7 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
                 if n == 0 {
                     0
                 } else {
-                    match crate::frame::mem::user_read(ptr + wrote, n as usize) {
+                    match uread_fill(ptr + wrote, n as usize) {
                         Some(data) => {
                             let l = data.len() as u64;
                             p.buf.extend(data);

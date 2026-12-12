@@ -578,7 +578,10 @@ pub fn user_read(virt: u64, len: usize) -> Option<Vec<u8>> {
         let page_off = addr & 0xFFF;
         let n = (4096 - page_off).min(left);
         let v = VirtAddr::try_new(addr).ok()?;
-        let (phys, flags) = tables::translate(v)?;
+        let (phys, flags) = match tables::translate(v) {
+            Some(t) => t,
+            None => return None,
+        };
         if !flags.contains(PageTableFlags::USER_ACCESSIBLE) {
             return None;
         }

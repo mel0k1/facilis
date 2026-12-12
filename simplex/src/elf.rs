@@ -20,7 +20,12 @@ fn u64le(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-pub fn load(blob: &[u8], space: &AddressSpace) -> Result<u64, ()> {
+pub fn load(
+    blob: &[u8],
+    node: Option<usize>,
+    space: &AddressSpace,
+    vmas: &mut alloc::vec::Vec<crate::proc::Vma>,
+) -> Result<u64, ()> {
     if blob.len() < 64 {
         return Err(());
     }
@@ -73,9 +78,47 @@ pub fn load(blob: &[u8], space: &AddressSpace) -> Result<u64, ()> {
         if page_lo < khi && page_hi > klo {
             return Err(());
         }
-        map_segment(blob, foff, vaddr, filesz, memsz, pflags & 1 != 0, space)?;
+        match node {
+            Some(n) => {
+                let ftotal = crate::fs::node_size(n);
+                let fend = foff.checked_add(filesz).ok_or(())?;
+                if fend > ftotal {
+                    return Err(());
+                }
+                let page_lo = vaddr & !0xFFF;
+                let page_hi = (end + 0xFFF) & !0xFFF;
+                let mut prot = 1u64;
+                if pflags & 2 != 0 {
+                    prot |= 2;
+                }
+                if pflags & 1 != 0 {
+                    prot |= 4;
+                }
+                vma_add_v(
+                    vmas,
+                    crate::proc::Vma {
+                        start: page_lo,
+                        end: page_hi,
+                        prot,
+                        shared: false,
+                        node: n,
+                        off: foff - (vaddr - page_lo),
+                        fsz: foff + filesz,
+                    },
+                );
+            }
+            None => map_segment(blob, foff, vaddr, filesz, memsz, pflags & 1 != 0, space)?,
+        }
     }
     Ok(entry + base)
+}
+
+fn vma_add_v(vmas: &mut alloc::vec::Vec<crate::proc::Vma>, v: crate::proc::Vma) {
+    let i = match vmas.iter().position(|x| x.start > v.start) {
+        Some(i) => i,
+        None => vmas.len(),
+    };
+    vmas.insert(i, v);
 }
 
 fn map_segment(

@@ -88,7 +88,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.33.13";
+pub const VERSION: &str = "0.33.14";
 pub const LINUX_SYSCALLS: u64 = 33;
 pub const FACILIS_SYSCALLS: u64 = 41;
 

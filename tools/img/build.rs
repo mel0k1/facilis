@@ -11,7 +11,7 @@ const JOURNAL_LBA: u64 = FAT_LBA + FAT_SECTORS;
 const DATA_START: u64 = JOURNAL_LBA + 2;
 const SECTOR: u64 = 512;
 const EOC: u32 = 0xFFFF_FFFF;
-const MOTD: &[u8] = b"welcome to facilis 0.33.13\n";
+const MOTD: &[u8] = b"welcome to facilis 0.33.14\n";
 
 struct FileNode {
     name: [u8; 16],

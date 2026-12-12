@@ -1909,6 +1909,10 @@ pub fn write_at(node: usize, offset: u64, data: &[u8]) -> u64 {
 }
 
 pub fn load(name: &[u8]) -> Option<Vec<u8>> {
+    load_node(name).map(|(_, b)| b)
+}
+
+pub fn load_node(name: &[u8]) -> Option<(usize, Vec<u8>)> {
     let tree_len = TREE.lock().len();
     if tree_len == 0 {
         return None;
@@ -1928,7 +1932,7 @@ pub fn load(name: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     buf.truncate(n as usize);
-    Some(buf)
+    Some((node, buf))
 }
 
 pub fn list(path: &[u8]) -> Option<Vec<(u8, [u8; 16])>> {
