@@ -1,8 +1,40 @@
+import pathlib
 import socket
 import sys
 import time
 
 sock_path = sys.argv[1]
+log_path = "qemu.log"
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+s.settimeout(0.5)
+
+
+def read_log():
+    try:
+        return pathlib.Path(log_path).read_bytes()
+    except OSError:
+        return b""
+
+
+def wait_data(mark, timeout, start):
+    """Wait until `mark` appears in the serial log after byte offset `start`."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        data = read_log()
+        if mark in data[start:]:
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def wait_prompt(timeout=180):
+    if wait_data(b"> ", timeout, len(read_log())):
+        time.sleep(0.5)
+        return True
+    print("keys: prompt timeout, continuing", file=sys.stderr)
+    return False
 
 
 def type_keys(sock, keys):
@@ -17,133 +49,43 @@ def type_keys(sock, keys):
             pass
 
 
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect(sock_path)
-s.settimeout(0.5)
+def run(cmd):
+    type_keys(s, list(cmd) + ["ret"])
+    wait_prompt()
+
+
+if not wait_data(b"facilis shell ready", 180, 0):
+    print("keys: shell never ready", file=sys.stderr)
 time.sleep(1)
-try:
-    s.recv(4096)
-except socket.timeout:
-    pass
-time.sleep(4)
-type_keys(s, list("mmapf") + ["ret"])
-time.sleep(4)
-type_keys(s, list("fifo") + ["ret"])
-time.sleep(4)
-type_keys(s, list("proc") + ["ret"])
-time.sleep(4)
-type_keys(s, list("stp") + ["ret"])
-time.sleep(4)
-type_keys(s, list("shm") + ["ret"])
-time.sleep(7)
-type_keys(s, list("umnt") + ["ret"])
-time.sleep(4)
-type_keys(s, list("rt") + ["ret"])
-time.sleep(4)
-type_keys(s, list("ttin") + ["ret"])
-time.sleep(4)
-type_keys(s, list("pgrp") + ["ret"])
-time.sleep(4)
-type_keys(s, list("memmap") + ["ret"])
-time.sleep(4)
-type_keys(s, list("proctest") + ["ret"])
-time.sleep(4)
-type_keys(s, list("wpfork") + ["ret"])
-time.sleep(4)
-type_keys(s, list("sigrestart") + ["ret"])
-time.sleep(4)
-type_keys(s, list("sigmask") + ["ret"])
-time.sleep(9)
-type_keys(s, list("poll") + ["ret"])
-time.sleep(4)
-type_keys(s, list("sgrow") + ["ret"])
-time.sleep(4)
-type_keys(s, list("mount") + ["ret"])
-time.sleep(4)
-type_keys(s, list("pipeq") + ["ret"])
-time.sleep(4)
-type_keys(s, list("forktest") + ["ret"])
-time.sleep(4)
-type_keys(s, list("hello") + ["ret"])
-time.sleep(2)
-type_keys(s, list("clock") + ["ret"])
-time.sleep(4)
-type_keys(s, list("pipe") + ["ret"])
-time.sleep(3)
-type_keys(s, list("fdump") + ["ret"])
-time.sleep(2)
-type_keys(s, list("rights") + ["ret"])
-time.sleep(3)
-type_keys(s, list("mkfile") + ["ret"])
-time.sleep(4)
-type_keys(s, list("cat tmp/note") + ["ret"])
-time.sleep(2)
-type_keys(s, list("ls tmp") + ["ret"])
-time.sleep(2)
-type_keys(s, list("mv tmp/note tmp/moved") + ["ret"])
-time.sleep(2)
-type_keys(s, list("cat tmp/moved") + ["ret"])
-time.sleep(2)
-type_keys(s, list("mv tmp/sub/deep tmp/deep2") + ["ret"])
-time.sleep(2)
-type_keys(s, list("cat tmp/deep2/x") + ["ret"])
-time.sleep(2)
-type_keys(s, list("rm -r tmp/sub") + ["ret"])
-time.sleep(2)
-type_keys(s, list("cat tmp/sub/y") + ["ret"])
-time.sleep(2)
-type_keys(s, list("zap") + ["ret"])
-time.sleep(4)
-type_keys(s, list("cv") + ["ret"])
-time.sleep(4)
-type_keys(s, list("race") + ["ret"])
-time.sleep(4)
-type_keys(s, list("pw") + ["ret"])
-time.sleep(3)
-type_keys(s, list("lnk") + ["ret"])
-time.sleep(3)
-type_keys(s, list("mux") + ["ret"])
-time.sleep(4)
-type_keys(s, list("slots") + ["ret"])
-time.sleep(10)
-type_keys(s, list("heap") + ["ret"])
-time.sleep(4)
-type_keys(s, list("smash") + ["ret"])
-time.sleep(3)
-type_keys(s, list("err") + ["ret"])
-time.sleep(3)
-type_keys(s, list("iov") + ["ret"])
-time.sleep(4)
-type_keys(s, list("fuzz") + ["ret"])
-time.sleep(8)
-type_keys(s, list("cworld") + ["ret"])
-time.sleep(3)
+
+for cmd in ["mmapf", "fifo", "proc", "stp", "shm", "umnt", "rt", "ttin", "pgrp",
+            "memmap", "proctest", "wpfork", "sigrestart", "sigmask", "poll", "sgrow",
+            "mount", "pipeq", "forktest", "hello", "clock", "pipe", "fdump", "rights",
+            "mkfile", "cat tmp/note", "ls tmp", "mv tmp/note tmp/moved", "cat tmp/moved",
+            "mv tmp/sub/deep tmp/deep2", "cat tmp/deep2/x", "rm -r tmp/sub", "cat tmp/sub/y",
+            "zap", "cv", "race", "pw", "lnk", "mux", "slots", "heap", "smash", "err",
+            "iov", "fuzz", "cworld"]:
+    run(cmd)
+
+# cstdio reads a stdin line before it finishes
 type_keys(s, list("cstdio") + ["ret"])
 time.sleep(3)
 type_keys(s, list("hi there") + ["ret"])
-time.sleep(2)
-type_keys(s, list("csig") + ["ret"])
-time.sleep(3)
-type_keys(s, list("crash") + ["ret"])
-time.sleep(3)
-type_keys(s, list("crashgp") + ["ret"])
-time.sleep(3)
-type_keys(s, list("adv") + ["ret"])
-time.sleep(4)
-type_keys(s, list("csgv") + ["ret"])
-time.sleep(3)
-type_keys(s, list("cill") + ["ret"])
-time.sleep(3)
+wait_prompt(120)
+
+for cmd in ["csig", "crash", "crashgp", "adv", "csgv", "cill"]:
+    run(cmd)
+
+# spin loops forever; interrupt it with ^C
 type_keys(s, list("spin") + ["ret"])
-time.sleep(2)
+time.sleep(3)
 s.sendall(b"sendkey ctrl-c\n")
-time.sleep(3)
-type_keys(s, list("sigok") + ["ret"])
-time.sleep(2)
-type_keys(s, list("fetch") + ["ret"])
-time.sleep(3)
-type_keys(s, list("cat") + ["ret"])
-time.sleep(2)
-type_keys(s, list("exit") + ["ret"])
-time.sleep(2)
+wait_prompt(120)
+
+run("sigok")
+run("fetch")
+run("cat")
+run("exit")
+
+wait_data(b"no runnable tasks, halting", 120, len(read_log()))
 s.close()
