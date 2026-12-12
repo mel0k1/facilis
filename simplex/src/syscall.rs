@@ -720,12 +720,9 @@ fn sys_info(ptr: u64, cap: u64) -> u64 {
     let mut s = String::new();
     let _ = write!(
         s,
-        "os       facilis {}\nkernel   simplex {}\narch     x86_64\nabi      linux {} + facilis {} (base {})\nuptime   {} ms\n",
+        "os       facilis {}\nkernel   simplex {}\narch     x86_64\nuptime   {} ms\n",
         VERSION,
         VERSION,
-        LINUX_SYSCALLS,
-        FACILIS_SYSCALLS,
-        FABI,
         crate::dev::legacy::uptime_ms()
     );
     let n = (cap as usize).min(s.len());
