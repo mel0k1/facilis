@@ -338,6 +338,11 @@ pub fn dup(fd: u64) -> u64 {
     sys3(SYS_DUP, fd, 0, 0)
 }
 
+pub fn poll(fds: &mut [u64], timeout_ms: u64) -> u64 {
+    let ptr = fds.as_mut_ptr() as u64;
+    sys3(4135, ptr, fds.len() as u64, timeout_ms)
+}
+
 pub fn pipe2() -> (u64, u64) {
     let mut out = [0u8; 16];
     let r = sys6(SYS_PIPE, out.as_mut_ptr() as u64, 0, 0, 0, 0, 0);
@@ -655,6 +660,7 @@ pub const PROT_WRITE: u64 = 2;
 pub const PROT_EXEC: u64 = 4;
 
 pub const MAP_SHARED: u64 = 1;
+pub const POLLIN: u64 = 1;
 pub const MAP_PRIVATE: u64 = 2;
 
 pub fn mmap(addr: u64, len: u64, prot: u64) -> u64 {

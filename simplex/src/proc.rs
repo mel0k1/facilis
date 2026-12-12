@@ -1329,6 +1329,107 @@ pub fn wake_sleepers(now: u64) {
     }
 }
 
+fn sleep_chunk(ms: u64) {
+    let deadline = crate::dev::legacy::uptime_ms() + ms;
+    {
+        let mut s = SCHED.lock();
+        if let Some(id) = s.current[cpu_id()] {
+            s.tasks[id as usize].state = State::Sleeping(deadline);
+        }
+    }
+    loop {
+        schedule_switch();
+        let sleeping = {
+            let mut s = SCHED.lock();
+            match s.current[cpu_id()] {
+                Some(i) => matches!(s.tasks[i as usize].state, State::Sleeping(_)),
+                None => false,
+            }
+        };
+        if !sleeping {
+            return;
+        }
+    }
+}
+
+fn fd_ready(fd: u64) -> bool {
+    let kind = {
+        let mut s = SCHED.lock();
+        let cur = match s.current[cpu_id()] {
+            Some(i) => i as usize,
+            None => return false,
+        };
+        match s.tasks[cur].fds.get(fd as usize) {
+            Some(e) => e.kind,
+            None => return false,
+        }
+    };
+    match kind {
+        FdKind::Keyboard | FdKind::Console => {
+            let kb = KBQ.lock();
+            !kb.is_empty()
+        }
+        FdKind::Pipe(h) => {
+            let mut ps = PIPES.lock();
+            match ps.get_mut((h - 1) as usize) {
+                Some(p) => !p.buf.is_empty() || p.eof,
+                None => false,
+            }
+        }
+        FdKind::File(_) => true,
+        FdKind::Closed => false,
+    }
+}
+
+pub fn sys_poll(ptr: u64, nfds: u64, timeout_ms: u64) -> u64 {
+    if ptr == 0 || nfds == 0 || nfds > 64 {
+        return err(EINVAL);
+    }
+    let bytes = (nfds as usize) * 8;
+    let deadline = crate::dev::legacy::uptime_ms().saturating_add(timeout_ms);
+    loop {
+        let mut buf = match crate::frame::mem::user_read(ptr, bytes) {
+            Some(v) if v.len() == bytes => v,
+            _ => return err(EFAULT),
+        };
+        let mut ready = 0u64;
+        for i in 0..nfds as usize {
+            let e = u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            let fd = e & 0xFFFF_FFFF;
+            let ev = e >> 32;
+            let mut rev = 0u64;
+            if ev & 1 != 0 && fd_ready(fd) {
+                rev |= 1;
+                ready += 1;
+            }
+            let ne = e | (rev << 48);
+            buf[i * 8..i * 8 + 8].copy_from_slice(&ne.to_le_bytes());
+        }
+        if crate::frame::mem::user_write(ptr, &buf).is_none() {
+            return err(EFAULT);
+        }
+        if ready > 0 || timeout_ms == 0 {
+            return ready;
+        }
+        if crate::dev::legacy::uptime_ms() >= deadline {
+            return 0;
+        }
+        let now = crate::dev::legacy::uptime_ms();
+        let chunk = deadline.saturating_sub(now).min(10).max(1);
+        sleep_chunk(chunk);
+        let intr = {
+            let mut s = SCHED.lock();
+            match s.current[cpu_id()] {
+                Some(i) => s.tasks[i as usize].pending & !s.tasks[i as usize].sigmask != 0,
+                None => false,
+            }
+        };
+        if intr {
+            return err(EINTR);
+        }
+    }
+}
+
 pub fn sleep_for(ms: u64) -> ! {
     let deadline = crate::dev::legacy::uptime_ms() + ms;
     let mut s = SCHED.lock();

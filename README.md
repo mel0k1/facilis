@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.10, 72 syscall: 33 с Linux-номерами и 39 своих с базой 4096.
+ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.11, 73 syscall: 33 с Linux-номерами и 40 своих с базой 4096 (последний - poll).
 
 ## Слои
 
@@ -24,7 +24,7 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | монтирование | до трёх устройств, mount поверх непустого каталога с тенью и возвратом при umount, EBUSY на открытых fd |
 | кэш | write-back, 128 секторов, LRU, сброс по возрасту из idle, fsync, одношаговый журнал сектора с реплеем при монтировании, статистика через cachestat |
 | пайпы | буфер 4096 байт, FIFO-очереди ждущих, счётчик писателей с eof, named FIFO через mknod S_IFIFO |
-| сигналы | sigaction, kill, sigreturn, SA_RESTART с отмоткой RIP на int 0x80, rt-сигналы 32-63 со значением, sigprocmask с маской на время хендлера, sigaltstack, kill группы через отрицательный pid, SIGCHLD при выходе ребёнка, wait с WNOHANG, SIGSTOP и SIGCONT, ^C как SIGINT, фолты ring 3 как SIGSEGV и SIGILL |
+| сигналы | sigaction, kill, sigreturn, SA_RESTART с отмоткой RIP на int 0x80, rt-сигналы 32-63 со значением, sigprocmask с маской на время хендлера, sigaltstack, kill группы через отрицательный pid, SIGCHLD при выходе ребёнка, poll для пайпов и клавиатуры, wait с WNOHANG, SIGSTOP и SIGCONT, ^C как SIGINT, фолты ring 3 как SIGSEGV и SIGILL |
 | tty | группы процессов и сессии, setpgid, getpgid, setsid, tcsetpgrp, tcgetpgrp, SIGTTIN на чтение из фоновой группы |
 | псевдо-ФС | /proc: uptime, meminfo, version, tasks, /proc/<pid> с живым статусом; /dev: null, zero |
 | синхронизация | семафоры, рекурсивные мьютексы с владением по pid, condition variables |

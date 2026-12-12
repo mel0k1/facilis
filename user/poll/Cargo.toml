@@ -1,0 +1,11 @@
+[package]
+name = "facilis-poll"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vulgaris = { path = "../vulgaris" }
+
+[[bin]]
+name = "poll"
+path = "src/main.rs"

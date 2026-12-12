@@ -81,14 +81,15 @@ const F_TCSETPGRP: u64 = FABI + 35;
 const F_TCGETPGRP: u64 = FABI + 36;
 const F_SIGQUEUE: u64 = FABI + 37;
 const F_UMOUNT: u64 = FABI + 38;
+const F_POLL: u64 = FABI + 39;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.33.10";
+pub const VERSION: &str = "0.33.11";
 pub const LINUX_SYSCALLS: u64 = 33;
-pub const FACILIS_SYSCALLS: u64 = 39;
+pub const FACILIS_SYSCALLS: u64 = 40;
 
 struct NoPreempt;
 
@@ -209,6 +210,7 @@ pub extern "sysv64" fn syscall_dispatch(
         F_TCGETPGRP => proc::sys_tcgetpgrp(),
         F_SIGQUEUE => proc::sig_queue(a1, a2, a3),
         F_UMOUNT => proc::sys_umount(a1, a2),
+        F_POLL => proc::sys_poll(a1, a2, a3),
         _ => ERR,
     };
     proc::signal_tail(saved_rsp, r)
