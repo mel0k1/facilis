@@ -373,9 +373,8 @@ pub extern "sysv64" fn pf_dispatch(saved_rsp: u64) {
     let rip = unsafe { ctx_read(saved_rsp, 15) };
     let cr2 = Cr2::read().map(|a| a.as_u64()).unwrap_or(0);
     if cs == user_cs() {
-        let guard_lo = crate::proc::USER_STACK_GUARD;
-        let guard_hi = crate::proc::USER_STACK_TOP - crate::proc::USER_STACK_PAGES * 4096;
-        if cr2 >= guard_lo && cr2 < guard_hi {
+        let grow_lo = crate::proc::STACK_GROW_MIN;
+        if cr2 >= grow_lo - 4096 && cr2 < grow_lo {
             log!("stack guard hit (stack overflow) cr2 {:#x}", cr2);
         }
         if fault_hook(0, err, cr2, rip, saved_rsp) {

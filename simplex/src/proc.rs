@@ -18,6 +18,8 @@ pub const USER_STACK_TOP: u64 = 0x7000_0000_0000;
 pub const USER_STACK_PAGES: u64 = 16;
 
 pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * 4096;
+pub const STACK_GROW_PAGES: u64 = 512;
+pub const STACK_GROW_MIN: u64 = USER_STACK_TOP - (USER_STACK_PAGES + STACK_GROW_PAGES) * 4096;
 pub const USER_HEAP_BASE: u64 = 0x5000_0000;
 pub const USER_HEAP_MAX: u64 = USER_HEAP_BASE + 2 * 1024 * 1024;
 pub const MMAP_BASE: u64 = 0x6000_0000;
@@ -988,6 +990,25 @@ fn vma_resolve(cr2: u64, err: u64) -> bool {
 }
 
 pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -> bool {
+    if kind == 0 && cr2 >= STACK_GROW_MIN && cr2 < USER_STACK_TOP - USER_STACK_PAGES * 4096 {
+        let p4 = {
+            let mut s = SCHED.lock();
+            match s.current[pu_id()] {
+                Some(i) => s.tasks[i as usize].cr3,
+                None => return false,
+            }
+        };
+        let page = Page::containing_address(VirtAddr::new(cr2 & !0xFFF));
+        if !crate::frame::mem::user_mapped(p4, page) {
+            if let Some(frame) = crate::frame::mem::alloc_frame() {
+                crate::frame::mem::zero_frame(frame);
+                crate::frame::mem::map_user_page(p4, page, frame);
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
     if kind == 0 && err & 2 != 0 && crate::frame::mem::cow_resolve(cr2) {
         return true;
     }

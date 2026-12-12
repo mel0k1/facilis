@@ -1,0 +1,11 @@
+[package]
+name = "facilis-sgrow"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+vulgaris = { path = "../vulgaris" }
+
+[[bin]]
+name = "sgrow"
+path = "src/main.rs"
