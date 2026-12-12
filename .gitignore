@@ -6,3 +6,7 @@ qemu.log
 user/**/*.o
 user/target
 simplex/target
+*.deb
+*.log
+sys/
+tool-results/
