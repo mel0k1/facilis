@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.9, 72 syscall: 33 с Linux-номерами и 39 своих с базой 4096.
+ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.10, 72 syscall: 33 с Linux-номерами и 39 своих с базой 4096.
 
 ## Слои
 
@@ -28,7 +28,7 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | tty | группы процессов и сессии, setpgid, getpgid, setsid, tcsetpgrp, tcgetpgrp, SIGTTIN на чтение из фоновой группы |
 | псевдо-ФС | /proc: uptime, meminfo, version, tasks, /proc/<pid> с живым статусом; /dev: null, zero |
 | синхронизация | семафоры, рекурсивные мьютексы с владением по pid, condition variables |
-| загрузка образа | ELF64 в ring 3, guard-страница стека, #PF, #GP и #UD убивают задачу кодами 139, 135, 132 |
+| загрузка образа | ELF64 в ring 3, guard-страница стека с автовыделением по фолту до 512 страниц (ниже предела - guard-page kill), #PF, #GP и #UD убивают задачу кодами 139, 135, 132 |
 | консоль | framebuffer с шрифтом 8x16, серийный COM1 через 16550 для логов |
 | SMP | trampoline в реальном режиме на 0x8000, INIT-SIPI, per-CPU идентификация через TR, AP-тик от LAPIC |
 
@@ -150,6 +150,7 @@ user/           юзерленд (target x86_64-facilis)
   прочее/       утилиты ФС (ls, cat, mkfile, lnk, pw, zap), синхронизация
                 (race, cv, mux), fork-тесты (forktest, wpfork, shm),
                 сигналы (rt, stp, sigrestart, sigmask, ttin, pgrp), mmap (memmap, mmapf),
+                стек (sgrow),
                 C-тесты (cworld, cstdio, csig, csgv, cill), краши (crash, crashgp)
 tools/          img (сборщик образа), mkdata (генератор дисков), keys.py (ввод для CI)
 build.sh        сборка всего и образа
