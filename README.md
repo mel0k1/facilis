@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.12, 73 syscall: 33 с Linux-номерами и 40 своих с базой 4096 (последний - poll).
+ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.13, 74 syscall: 33 с Linux-номерами и 41 своим с базой 4096 (последний - msync).
 
 ## Слои
 
@@ -19,7 +19,7 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | --- | --- |
 | планировщик | вытесняющий, тик 10 мс, 64 слота задач с переиспользованием, локальные очереди на каждый CPU, idle через hlt |
 | процессы | fork с copy-on-write (PTE bit 9, refcount на кадрах), spawn-семейство с argv/envp и перенаправлением концов пайпа, зомби до wait, монотонные pid |
-| память | bitmap-аллокатор кадров с refcount, адресное пространство на задачу, brk, mmap с VMA-трекером, ленивое выделение anon-страниц по фолту, MAP_SHARED file mmap с записью обратно при munmap, авто-рост стека до 2 МиБ по fault, mprotect со сплитом регионов, munmap частями, MAP_SHARED и MAP_PRIVATE, mmap файлов с чтением постранично |
+| память | bitmap-аллокатор кадров с refcount, адресное пространство на задачу, brk, mmap с VMA-трекером, ленивое выделение anon-страниц по фолту, MAP_SHARED file mmap с записью обратно при munmap и msync, авто-рост стека до 2 МиБ по fault, mprotect со сплитом регионов, munmap частями, MAP_SHARED и MAP_PRIVATE, mmap файлов с чтением постранично |
 | файлы | FCFSv3: суперблок, FAT-цепочки, каталоги по 17 записей, hard links, rename, rmtree, unlink tombstone с мягким удалением при открытых fd |
 | монтирование | до трёх устройств, mount поверх непустого каталога с тенью и возвратом при umount, EBUSY на открытых fd |
 | кэш | write-back, 128 секторов, LRU, сброс по возрасту из idle, fsync, одношаговый журнал сектора с реплеем при монтировании, статистика через cachestat |

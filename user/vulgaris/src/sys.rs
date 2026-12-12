@@ -675,6 +675,10 @@ pub fn mmap_file(addr: u64, len: u64, prot: u64, fd: u64, off: u64) -> u64 {
     sys6(9, addr, len, prot, 0, fd, off)
 }
 
+pub fn msync(addr: u64, len: u64, flags: u64) -> u64 {
+    sys3(4136, addr, len, flags)
+}
+
 pub fn mmap_file_flags(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> u64 {
     sys6(9, addr, len, prot, flags, fd, off)
 }

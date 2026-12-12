@@ -2,7 +2,7 @@
 #![no_main]
 
 use vulgaris::{
-    close, exit, mmap_file, mmap_file_flags, munmap, open, pread, putnum, puts, unlink, write_res,
+    close, exit, mmap_file, mmap_file_flags, msync, munmap, open, pread, puts, unlink, write_res,
     MAP_SHARED, MODE_RDWR, MODE_WRONLY, O_CREAT, PROT_READ, PROT_WRITE,
 };
 
@@ -97,6 +97,24 @@ pub extern "C" fn _start() -> ! {
         fail("shared");
     }
     puts("mmapf: shared ok\n");
+
+    let d = mmap_file_flags(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 4096);
+    if d == u64::MAX {
+        fail("mmap msync");
+    }
+    let tag2 = *b"SYNCED-7";
+    for i in 0..tag2.len() {
+        unsafe { *(d as *mut u8).add(i) = tag2[i] };
+    }
+    if msync(d, 4096, 0) != 0 {
+        fail("msync");
+    }
+    let mut back2 = [0u8; 8];
+    if pread(fd, &mut back2, 4096) != 8 || back2 != tag2 {
+        fail("msync data");
+    }
+    let _ = munmap(d, 4096);
+    puts("mmapf: msync ok\n");
 
     let _ = munmap(a, 8192);
     let _ = munmap(b, 4096);

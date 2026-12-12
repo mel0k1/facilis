@@ -1833,6 +1833,57 @@ pub fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -
     base
 }
 
+fn collect_wbs(vmas: &[Vma], addr: u64, end: u64) -> alloc::vec::Vec<(usize, u64, u64, u64)> {
+    vmas.iter()
+        .filter(|v| v.node != 0 && v.shared && v.prot & 2 != 0 && v.start < end && v.end > addr)
+        .map(|v| {
+            let s0 = v.start.max(addr);
+            let e0 = v.end.min(end);
+            (v.node, s0, v.off + (s0 - v.start), e0 - s0)
+        })
+        .collect()
+}
+
+fn do_writeback(wbs: &[(usize, u64, u64, u64)]) {
+    for &(node, va, foff, flen) in wbs {
+        let total = crate::fs::node_size(node);
+        let pgs = flen.div_ceil(4096);
+        for i in 0..pgs {
+            let fo = foff + i * 4096;
+            if fo >= total {
+                break;
+            }
+            let chunk = ((total - fo) as usize).min(4096);
+            if let Some(data) = crate::frame::mem::user_read(va + i * 4096, chunk) {
+                crate::fs::write_at(node, fo, &data);
+            }
+        }
+    }
+}
+
+pub fn sys_msync(addr: u64, len: u64, _flags: u64) -> u64 {
+    if addr % 4096 != 0 || len == 0 {
+        return err(EINVAL);
+    }
+    let pages = len.div_ceil(4096);
+    let end = match addr.checked_add(pages * 4096) {
+        Some(e) => e,
+        None => return err(EINVAL),
+    };
+    let mut s = SCHED.lock();
+    let cur = match s.current[cpu_id()] {
+        Some(i) => i as usize,
+        None => return err(EINVAL),
+    };
+    let wbs = collect_wbs(&s.tasks[cur].vmas, addr, end);
+    drop(s);
+    if wbs.is_empty() {
+        return err(ENOMEM);
+    }
+    do_writeback(&wbs);
+    0
+}
+
 pub fn sys_munmap(addr: u64, len: u64) -> u64 {
     if addr % 4096 != 0 || len == 0 {
         return err(EINVAL);
@@ -1848,32 +1899,10 @@ pub fn sys_munmap(addr: u64, len: u64) -> u64 {
         None => return err(EINVAL),
     };
     let p4 = s.tasks[cur].cr3;
-    let wbs: alloc::vec::Vec<(usize, u64, u64, u64)> = s.tasks[cur]
-        .vmas
-        .iter()
-        .filter(|v| v.node != 0 && v.shared && v.prot & 2 != 0 && v.start < end && v.end > addr)
-        .map(|v| {
-            let s0 = v.start.max(addr);
-            let e0 = v.end.min(end);
-            (v.node, s0, v.off + (s0 - v.start), e0 - s0)
-        })
-        .collect();
+    let wbs = collect_wbs(&s.tasks[cur].vmas, addr, end);
     vma_cut(&mut s.tasks[cur].vmas, addr, end);
     drop(s);
-    for (node, va, foff, flen) in wbs {
-        let total = crate::fs::node_size(node);
-        let pgs = flen.div_ceil(4096);
-        for i in 0..pgs {
-            let fo = foff + i * 4096;
-            if fo >= total {
-                break;
-            }
-            let chunk = ((total - fo) as usize).min(4096);
-            if let Some(data) = crate::frame::mem::user_read(va + i * 4096, chunk) {
-                crate::fs::write_at(node, fo, &data);
-            }
-        }
-    }
+    do_writeback(&wbs);
     for i in 0..pages {
         let page = Page::containing_address(VirtAddr::new(addr + i * 4096));
         if let Some(f) = crate::frame::mem::unmap_user_page(p4, page) {
