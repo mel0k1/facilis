@@ -60,7 +60,10 @@ def run(cmd):
     # typing would wait forever for a prompt that already exists
     start = len(read_log())
     type_keys(s, list(cmd) + ["ret"])
-    wait_prompt(120, start)
+    # 300s: slow CI TCG tests must not time out and desync the typing
+    if not wait_prompt(300, start):
+        # one re-sync attempt before giving up on this command
+        wait_prompt(300, start)
 
 
 if not wait_data(b"facilis shell ready", 180, 0):
