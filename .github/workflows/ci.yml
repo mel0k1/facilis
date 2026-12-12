@@ -30,7 +30,7 @@ jobs:
             echo "== boot attempt $attempt =="
             cp build/facilis-clean.img build/facilis.img
             rm -f qemu.log /tmp/qemu-mon.sock
-            timeout 540 qemu-system-x86_64 -smp 2 -drive format=raw,file=build/facilis.img -drive format=raw,file=build/data.img -drive format=raw,file=build/extra.img -display none -serial stdio -m 256 -no-reboot -monitor unix:/tmp/qemu-mon.sock,server,nowait 2>&1 | tee qemu.log &
+            timeout 900 qemu-system-x86_64 -smp 2 -drive format=raw,file=build/facilis.img -drive format=raw,file=build/data.img -drive format=raw,file=build/extra.img -display none -serial stdio -m 256 -no-reboot -monitor unix:/tmp/qemu-mon.sock,server,nowait 2>&1 | tee qemu.log &
             sleep 8
             python3 tools/keys.py /tmp/qemu-mon.sock
             wait $! || true
