@@ -2,8 +2,8 @@
 #![no_main]
 
 use vulgaris::{
-    close, cv_broadcast, cv_create, exit, num_str, open, putnum, puts, readfile, sem_create, sleep,
-    spawnex, wait, write_res, MODE_WRONLY, O_CREAT,
+    close, cv_broadcast, cv_create, cv_waiters, exit, num_str, open, putnum, puts, readfile,
+    sem_create, spawnex, wait, write_res, yield_now, MODE_WRONLY, O_CREAT,
 };
 
 #[no_mangle]
@@ -38,7 +38,12 @@ pub extern "C" fn _start(_argc: u64, _argv: *const *const u8, _envp: *const *con
         puts("cv: spawn fail\n");
         exit(1)
     }
-    sleep(600);
+    // deterministic handshake: both waiters are inside cv_wait exactly when
+    // the kernel reports two blocked tasks, so the broadcast cannot be lost
+    // no matter how the two cpus interleave.
+    while cv_waiters(cv) < 2 {
+        yield_now();
+    }
     let fd = open(b"tmp/cvflag", MODE_WRONLY);
     if fd == u64::MAX {
         puts("cv: flag open fail\n");

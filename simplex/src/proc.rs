@@ -2583,6 +2583,21 @@ pub fn cv_signal(hcv: u64) -> u64 {
     0
 }
 
+// number of tasks currently blocked on the condition variable; lets userland
+// build deterministic handshakes ("everyone is asleep now") without sleeps.
+pub fn cv_waiters(hcv: u64) -> u64 {
+    if !cv_valid(hcv) {
+        return err(EINVAL);
+    }
+    let s = SCHED.lock();
+    let n = s
+        .tasks
+        .iter()
+        .filter(|t| t.state == State::BlockedCv(hcv))
+        .count() as u64;
+    n
+}
+
 pub fn cv_broadcast(hcv: u64) -> u64 {
     if !cv_valid(hcv) {
         return err(EINVAL);

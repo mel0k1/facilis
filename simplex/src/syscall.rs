@@ -83,6 +83,7 @@ const F_SIGQUEUE: u64 = FABI + 37;
 const F_UMOUNT: u64 = FABI + 38;
 const F_POLL: u64 = FABI + 39;
 const F_MSYNC: u64 = FABI + 40;
+const F_CV_WAITERS: u64 = FABI + 41;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
@@ -213,6 +214,7 @@ pub extern "sysv64" fn syscall_dispatch(
         F_UMOUNT => proc::sys_umount(a1, a2),
         F_POLL => proc::sys_poll(a1, a2, a3),
         F_MSYNC => proc::sys_msync(a1, a2, a3),
+        F_CV_WAITERS => proc::cv_waiters(a1),
         _ => ERR,
     };
     proc::signal_tail(saved_rsp, r)

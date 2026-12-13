@@ -546,6 +546,12 @@ pub fn cv_broadcast(hcv: u64) -> u64 {
     sys3(F_CV_BROADCAST, hcv, 0, 0)
 }
 
+// number of tasks blocked on the condition variable; for deterministic
+// handshakes in tests (wait until every waiter is asleep, then signal).
+pub fn cv_waiters(hcv: u64) -> u64 {
+    sys3(4137, hcv, 0, 0)
+}
+
 pub fn mutex_create() -> u64 {
     sys3(F_MUTEX_CREATE, 0, 0, 0)
 }
