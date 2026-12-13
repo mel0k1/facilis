@@ -21,7 +21,7 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | планировщик | вытесняющий, тик 10 мс, 64 слота с переиспользованием, локальные очереди CPU |
 | процессы | fork CoW (PTE bit 9, refcount кадров), spawn с argv/envp и пайпами, зомби до wait, группы и сессии |
 | память | bitmap кадров с refcount, brk, mmap: anon/file/shared, ленивые anon-страницы и ELF-сегменты по фолту, рост стека до 2 МиБ, mprotect, munmap |
-| файлы | FCFSv3 за VFS-слоем: суперблоки в реестре SUPERBLOCKS, узлы ссылаются на свой sb, драйвер-том (trait Volume: кластеры, FAT-цепочки, записи каталогов) реализует FatVolume; shared-кеш и журнал под интерфейсом общие для всех томов |
+| файлы | FCFSv3 за VFS-слоем: суперблоки в реестре SUPERBLOCKS, узлы ссылаются на свой sb, драйвер-том (trait Volume) - FatVolume (FCFSv3 на ATA) и RamVolume (куча без блочного устройства, rammount); форматная логика общая (vol_*), shared-кеш и журнал под интерфейсом общие для всех томов; dentry-кеш (parent, name) с генерацией-инвалидацией и /proc/dentry |
 | монтирование | до трёх устройств, mount поверх непустого каталога с тенью, EBUSY на открытых fd |
 | кэш | write-back, 128 секторов, LRU, сброс по возрасту, fsync, одношаговый журнал с реплеем |
 | пайпы | буфер 4096, FIFO ждущих, eof по счётчику писателей, named FIFO через mknod |
@@ -135,7 +135,7 @@ Linux-блок, номера совпадают с x86_64 Linux:
 qemu-system-x86_64 -drive format=raw,file=build/facilis.img -display none -serial stdio -m 256 -smp 2
 ```
 
-Нужен nightly Rust с `rust-src` и `llvm-tools-preview` (`rust-toolchain.toml`) и gcc для C-программ. `build.sh` собирает юзерленд, вшивает `init` в ядро, остальные ELF раскладывает в FAT (`bin/`, `etc/motd`), создаёт `data.img` и `extra.img`. Ввод клавиш в QEMU идёт через монитор и `sendkey`, так же работает CI: он грузит образ с `-smp 2`, вбивает команды через `tools/keys.py` и сверяет serial-вывод со 192 паттернами, по одному на каждый тест.
+Нужен nightly Rust с `rust-src` и `llvm-tools-preview` (`rust-toolchain.toml`) и gcc для C-программ. `build.sh` собирает юзерленд, вшивает `init` в ядро, остальные ELF раскладывает в FAT (`bin/`, `etc/motd`), создаёт `data.img` и `extra.img`. Ввод клавиш в QEMU идёт через монитор и `sendkey`, так же работает CI: он грузит образ с `-smp 2`, вбивает команды через `tools/keys.py` и сверяет serial-вывод со 200 паттернами, по одному на каждый тест.
 
 ## Структура
 
@@ -163,7 +163,6 @@ build.sh        сборка всего и образа
 
 Ближайшее:
 
-- Ещё один драйвер-том за интерфейсом `Volume` (суперблоки/узлы с общим кешем уже есть): например, компактный FS для нового устройства или read-only том, и dentry-кеш разрешённых путей поверх TREE.
 - Сетевой стек: драйвер NIC (virtio-net/e1000), ARP/IP/UDP снизу вверх, сокеты как ещё один тип файловых дескрипторов поверх существующих прав.
 
 Дальше:

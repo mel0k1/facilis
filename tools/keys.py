@@ -72,7 +72,7 @@ time.sleep(1)
 
 for cmd in ["mmapf", "fifo", "proc", "stp", "shm", "umnt", "rt", "ttin", "pgrp",
             "memmap", "proctest", "wpfork", "sigrestart", "sigmask", "poll", "sgrow",
-            "mount", "pipeq", "forktest", "hello", "clock", "pipe", "fdump", "rights",
+            "mount", "rammount", "pipeq", "forktest", "hello", "clock", "pipe", "fdump", "rights",
             "mkfile", "cat tmp/note", "ls tmp", "mv tmp/note tmp/moved", "cat tmp/moved",
             "mv tmp/sub/deep tmp/deep2", "cat tmp/deep2/x", "rm -r tmp/sub", "cat tmp/sub/y",
             "zap", "cv", "race", "pw", "lnk", "mux", "slots", "heap", "smash", "err",

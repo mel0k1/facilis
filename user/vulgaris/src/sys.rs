@@ -510,6 +510,10 @@ pub fn umount(path: &[u8]) -> u64 {
     sys3(F_UMOUNT, path.as_ptr() as u64, path.len() as u64, 0)
 }
 
+pub fn mount_ram(path: &[u8]) -> u64 {
+    sys3(F_RAMMOUNT, path.as_ptr() as u64, path.len() as u64, 0)
+}
+
 pub fn info(buf: &mut [u8]) -> u64 {
     sys3(F_INFO, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
 }
@@ -820,6 +824,7 @@ const F_TCGETPGRP: u64 = FABI + 36;
 const F_SIGQUEUE: u64 = FABI + 37;
 const F_UMOUNT: u64 = FABI + 38;
 const F_MOUNT: u64 = FABI + 31;
+const F_RAMMOUNT: u64 = FABI + 42;
 
 core::arch::global_asm!(
     ".text",

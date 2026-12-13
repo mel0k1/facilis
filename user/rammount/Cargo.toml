@@ -1,0 +1,11 @@
+[package]
+name = "facilis-rammount"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "rammount"
+path = "src/main.rs"
+
+[dependencies]
+vulgaris = { path = "../vulgaris" }

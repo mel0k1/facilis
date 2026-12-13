@@ -12,6 +12,8 @@ const DIR_MAGIC: &[u8; 8] = b"FCFSDIR\0";
 pub const KIND_FILE: u8 = 0;
 const KIND_DIR: u8 = 1;
 const KIND_DEAD: u8 = 2;
+// pseudo device id for heap-backed ram volumes (never collides with ata)
+const RAM_DEV: u8 = 0xF0;
 pub const KIND_PSEUDO: u8 = 3;
 pub const KIND_FIFO: u8 = 4;
 const TOMBSTONE: u8 = 0xFF;
@@ -106,6 +108,15 @@ impl PseudoFile for Tasks {
 ", id, st).as_bytes());
         }
         out
+    }
+}
+
+struct Dentry;
+impl PseudoFile for Dentry {
+    fn generate(&self) -> Vec<u8> {
+        let (h, m, n) = dentry_stats();
+        alloc::format!("dentry hits {} misses {} live {}
+", h, m, n).into_bytes()
     }
 }
 
@@ -465,17 +476,21 @@ pub type DirEnt = ([u8; 16], u8, u32, u32);
 // the volume-driver interface behind the VFS layer: tree operations below
 // never touch FAT tables, cluster chains or directory sectors directly,
 // everything goes through a superblock's volume. the sector cache and the
-// journal live under this interface and are shared by all volumes.
+// journal live under this interface and are shared by all volumes. the
+// storage ops (clusters, FAT cells) are per-driver; the FCFSv3 format
+// logic on top is shared and lives in the vol_* helpers.
 pub trait Volume: Send {
     fn dev(&self) -> u8;
     fn read_cluster(&self, c: u32, out: &mut [u8; 512]) -> bool;
     fn write_cluster(&mut self, c: u32, data: &[u8; 512]) -> bool;
+    fn fat_entry(&self, c: u32) -> Option<u32>;
+    fn set_fat_entry(&mut self, c: u32, v: u32);
+    fn write_back_fat(&mut self, entry: usize);
     fn alloc_cluster(&mut self) -> Option<u32>;
-    fn chain(&self, start: u32) -> Option<Vec<u32>>;
+    fn chain(&mut self, start: u32) -> Option<Vec<u32>>;
     fn extend_chain(&mut self, tail: u32) -> Option<u32>;
     fn free_chain(&mut self, start: u32);
-    fn write_back_fat(&mut self, entry: usize);
-    fn dir_entries(&self, start: u32) -> Option<Vec<DirEnt>>;
+    fn dir_entries(&mut self, start: u32) -> Option<Vec<DirEnt>>;
     fn init_dir(&mut self, c: u32) -> bool;
     fn dir_append(
         &mut self,
@@ -488,6 +503,225 @@ pub trait Volume: Send {
     fn tombstone(&mut self, dir_start: u32, name: &[u8; 16]) -> bool;
     fn rename_entry(&mut self, dir_start: u32, old: &[u8; 16], new: &[u8; 16]) -> bool;
     fn set_entry_size(&mut self, dir_start: u32, name: &[u8; 16], size: u32);
+}
+
+// FCFSv3 format logic shared by every driver, over the storage ops
+fn vol_chain(v: &mut dyn Volume, start: u32) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    let mut cur = start;
+    loop {
+        out.push(cur);
+        match v.fat_entry(cur) {
+            Some(EOC) => break,
+            Some(n) if n != 0 => cur = n,
+            _ => break,
+        }
+        if out.len() > 4096 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn vol_extend_chain(v: &mut dyn Volume, tail: u32) -> Option<u32> {
+    let new = v.alloc_cluster()?;
+    v.set_fat_entry(tail, new);
+    v.write_back_fat(tail as usize);
+    Some(new)
+}
+
+fn vol_free_chain(v: &mut dyn Volume, start: u32) {
+    let clusters = match vol_chain(v, start) {
+        Some(c) => c,
+        None => return,
+    };
+    for c in &clusters {
+        v.set_fat_entry(*c, 0);
+    }
+    let mut touched: Vec<usize> = Vec::new();
+    for c in clusters {
+        let s = c as usize / ENTRIES_PER_SECTOR;
+        if !touched.contains(&s) {
+            touched.push(s);
+        }
+    }
+    for s in touched {
+        v.write_back_fat(s * ENTRIES_PER_SECTOR);
+    }
+}
+
+fn vol_dir_entries(v: &mut dyn Volume, start: u32) -> Option<Vec<DirEnt>> {
+    let mut out = Vec::new();
+    let clusters = match vol_chain(v, start) {
+        Some(c) => c,
+        None => {
+            log!("fs: chain fail c={}", start);
+            return None;
+        }
+    };
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !v.read_cluster(c, &mut buf) {
+            log!("fs: cluster read fail c={} dev={}", c, v.dev());
+            return None;
+        }
+        if &buf[0..8] != DIR_MAGIC {
+            return None;
+        }
+        let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
+        for i in 0..count {
+            let off = 16 + i * 28;
+            let kind = buf[off + 16];
+            if kind == TOMBSTONE {
+                continue;
+            }
+            let mut name = [0u8; 16];
+            name.copy_from_slice(&buf[off..off + 16]);
+            let start = le32(&buf[off + 20..off + 24]) as u32;
+            let size = le32(&buf[off + 24..off + 28]) as u32;
+            out.push((name, kind, start, size));
+        }
+    }
+    Some(out)
+}
+
+fn vol_init_dir(v: &mut dyn Volume, c: u32) -> bool {
+    let mut buf = [0u8; 512];
+    buf[0..8].copy_from_slice(DIR_MAGIC);
+    buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+    v.write_cluster(c, &buf)
+}
+
+fn vol_dir_append(
+    v: &mut dyn Volume,
+    dir_start: u32,
+    name: [u8; 16],
+    kind: u8,
+    start: u32,
+    size: u32,
+) -> Option<()> {
+    let clusters = vol_chain(v, dir_start)?;
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !v.read_cluster(c, &mut buf) {
+            return None;
+        }
+        if &buf[0..8] != DIR_MAGIC {
+            return None;
+        }
+        let count = le32(&buf[8..12]) as usize;
+        let mut reused = None;
+        for i in 0..count {
+            if buf[16 + i * 28 + 16] == TOMBSTONE {
+                reused = Some(i);
+                break;
+            }
+        }
+        let off = match reused {
+            Some(i) => 16 + i * 28,
+            None => {
+                if count >= DIR_ENTRIES_PER_CLUSTER {
+                    continue;
+                }
+                buf[8..12].copy_from_slice(&((count + 1) as u32).to_le_bytes());
+                16 + count * 28
+            }
+        };
+        buf[off..off + 16].copy_from_slice(&name);
+        buf[off + 16] = kind;
+        buf[off + 20..off + 24].copy_from_slice(&start.to_le_bytes());
+        buf[off + 24..off + 28].copy_from_slice(&size.to_le_bytes());
+        return if v.write_cluster(c, &buf) { Some(()) } else { None };
+    }
+    let last = *vol_chain(v, dir_start)?.last()? as u32;
+    let new = vol_extend_chain(v, last)?;
+    let mut buf = [0u8; 512];
+    buf[0..8].copy_from_slice(DIR_MAGIC);
+    buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+    buf[16..32].copy_from_slice(&name);
+    buf[32] = kind;
+    buf[36..40].copy_from_slice(&start.to_le_bytes());
+    buf[40..44].copy_from_slice(&size.to_le_bytes());
+    if v.write_cluster(new, &buf) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn vol_tombstone(v: &mut dyn Volume, dir_start: u32, name: &[u8; 16]) -> bool {
+    let clusters = match vol_chain(v, dir_start) {
+        Some(c) => c,
+        None => return false,
+    };
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !v.read_cluster(c, &mut buf) {
+            return false;
+        }
+        let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
+        for i in 0..count {
+            let off = 16 + i * 28;
+            let mut cur = [0u8; 16];
+            cur.copy_from_slice(&buf[off..off + 16]);
+            if &cur == name && buf[off + 16] != TOMBSTONE {
+                buf[off + 16] = TOMBSTONE;
+                return v.write_cluster(c, &buf);
+            }
+        }
+    }
+    false
+}
+
+fn vol_rename_entry(v: &mut dyn Volume, dir_start: u32, old: &[u8; 16], new: &[u8; 16]) -> bool {
+    let clusters = match vol_chain(v, dir_start) {
+        Some(c) => c,
+        None => return false,
+    };
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !v.read_cluster(c, &mut buf) {
+            return false;
+        }
+        let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
+        for i in 0..count {
+            let off = 16 + i * 28;
+            let mut cur = [0u8; 16];
+            cur.copy_from_slice(&buf[off..off + 16]);
+            if &cur == old && buf[off + 16] != TOMBSTONE {
+                buf[off..off + 16].copy_from_slice(new);
+                return v.write_cluster(c, &buf);
+            }
+        }
+    }
+    false
+}
+
+fn vol_set_entry_size(v: &mut dyn Volume, dir_start: u32, name: &[u8; 16], size: u32) {
+    let clusters = match vol_chain(v, dir_start) {
+        Some(c) => c,
+        None => return,
+    };
+    for c in clusters {
+        let mut buf = [0u8; 512];
+        if !v.read_cluster(c, &mut buf) {
+            return;
+        }
+        let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
+        for i in 0..count {
+            let off = 16 + i * 28;
+            if buf[off + 16] == TOMBSTONE {
+                continue;
+            }
+            let mut cur = [0u8; 16];
+            cur.copy_from_slice(&buf[off..off + 16]);
+            if &cur == name {
+                buf[off + 24..off + 28].copy_from_slice(&size.to_le_bytes());
+                v.write_cluster(c, &buf);
+                return;
+            }
+        }
+    }
 }
 
 // FAT-on-md driver: FCFSv3 volumes on ATA devices.
@@ -515,6 +749,16 @@ impl Volume for FatVolume {
 
     fn write_cluster(&mut self, c: u32, data: &[u8; 512]) -> bool {
         cache_write(self.dev, self.lba(c), data)
+    }
+
+    fn fat_entry(&self, c: u32) -> Option<u32> {
+        self.fat.get(c as usize).copied()
+    }
+
+    fn set_fat_entry(&mut self, c: u32, v: u32) {
+        if (c as usize) < self.fat.len() {
+            self.fat[c as usize] = v;
+        }
     }
 
     fn write_back_fat(&mut self, entry: usize) {
@@ -546,143 +790,33 @@ impl Volume for FatVolume {
         }
     }
 
-    fn chain(&self, start: u32) -> Option<Vec<u32>> {
-        let mut out = Vec::new();
-        let mut cur = start;
-        loop {
-            out.push(cur);
-            let next = self.fat.get(cur as usize).copied();
-            match next {
-                Some(EOC) => break,
-                Some(n) if n != 0 => cur = n,
-                _ => break,
-            }
-            if out.len() > 4096 {
-                return None;
-            }
-        }
-        Some(out)
+    fn chain(&mut self, start: u32) -> Option<Vec<u32>> {
+        vol_chain(self, start)
     }
 
     fn extend_chain(&mut self, tail: u32) -> Option<u32> {
-        let new = self.alloc_cluster()?;
-        self.fat[tail as usize] = new;
-        self.write_back_fat(tail as usize);
-        Some(new)
+        vol_extend_chain(self, tail)
     }
 
     fn free_chain(&mut self, start: u32) {
-        let clusters = match self.chain(start) {
-            Some(c) => c,
-            None => return,
-        };
-        for c in &clusters {
-            let i = *c as usize;
-            if i < self.fat.len() {
-                self.fat[i] = 0;
-            }
-        }
-        let mut touched: Vec<usize> = Vec::new();
-        for c in clusters {
-            let s = c as usize / ENTRIES_PER_SECTOR;
-            if !touched.contains(&s) {
-                touched.push(s);
-            }
-        }
-        for s in touched {
-            self.write_back_fat(s * ENTRIES_PER_SECTOR);
-        }
+        vol_free_chain(self, start)
     }
 
     fn tombstone(&mut self, dir_start: u32, name: &[u8; 16]) -> bool {
-        let clusters = match self.chain(dir_start) {
-            Some(c) => c,
-            None => return false,
-        };
-        for c in clusters {
-            let mut buf = [0u8; 512];
-            if !self.read_cluster(c, &mut buf) {
-                return false;
-            }
-            let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
-            for i in 0..count {
-                let off = 16 + i * 28;
-                let mut cur = [0u8; 16];
-                cur.copy_from_slice(&buf[off..off + 16]);
-                if &cur == name && buf[off + 16] != TOMBSTONE {
-                    buf[off + 16] = TOMBSTONE;
-                    return self.write_cluster(c, &buf);
-                }
-            }
-        }
-        false
+        vol_tombstone(self, dir_start, name)
     }
 
     fn rename_entry(&mut self, dir_start: u32, old: &[u8; 16], new: &[u8; 16]) -> bool {
-        let clusters = match self.chain(dir_start) {
-            Some(c) => c,
-            None => return false,
-        };
-        for c in clusters {
-            let mut buf = [0u8; 512];
-            if !self.read_cluster(c, &mut buf) {
-                return false;
-            }
-            let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
-            for i in 0..count {
-                let off = 16 + i * 28;
-                let mut cur = [0u8; 16];
-                cur.copy_from_slice(&buf[off..off + 16]);
-                if &cur == old && buf[off + 16] != TOMBSTONE {
-                    buf[off..off + 16].copy_from_slice(new);
-                    return self.write_cluster(c, &buf);
-                }
-            }
-        }
-        false
+        vol_rename_entry(self, dir_start, old, new)
     }
 
 
-    fn dir_entries(&self, start: u32) -> Option<Vec<DirEnt>> {
-        let mut out = Vec::new();
-        let clusters = match self.chain(start) {
-            Some(c) => c,
-            None => {
-                log!("fs: chain fail c={}", start);
-                return None;
-            }
-        };
-        for c in clusters {
-            let mut buf = [0u8; 512];
-            if !self.read_cluster(c, &mut buf) {
-                log!("fs: cluster read fail c={} dev={}", c, self.dev);
-                return None;
-            }
-            if &buf[0..8] != DIR_MAGIC {
-                return None;
-            }
-            let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
-            for i in 0..count {
-                let off = 16 + i * 28;
-                let kind = buf[off + 16];
-                if kind == TOMBSTONE {
-                    continue;
-                }
-                let mut name = [0u8; 16];
-                name.copy_from_slice(&buf[off..off + 16]);
-                let start = le32(&buf[off + 20..off + 24]) as u32;
-                let size = le32(&buf[off + 24..off + 28]) as u32;
-                out.push((name, kind, start, size));
-            }
-        }
-        Some(out)
+    fn dir_entries(&mut self, start: u32) -> Option<Vec<DirEnt>> {
+        vol_dir_entries(self, start)
     }
 
     fn init_dir(&mut self, c: u32) -> bool {
-        let mut buf = [0u8; 512];
-        buf[0..8].copy_from_slice(DIR_MAGIC);
-        buf[8..12].copy_from_slice(&0u32.to_le_bytes());
-        self.write_cluster(c, &buf)
+        vol_init_dir(self, c)
     }
 
     fn dir_append(
@@ -693,80 +827,133 @@ impl Volume for FatVolume {
         start: u32,
         size: u32,
     ) -> Option<()> {
-        let clusters = self.chain(dir_start)?;
-        for c in clusters {
-            let mut buf = [0u8; 512];
-            if !self.read_cluster(c, &mut buf) {
-                return None;
-            }
-            if &buf[0..8] != DIR_MAGIC {
-                return None;
-            }
-            let count = le32(&buf[8..12]) as usize;
-            let mut reused = None;
-            for i in 0..count {
-                if buf[16 + i * 28 + 16] == TOMBSTONE {
-                    reused = Some(i);
-                    break;
-                }
-            }
-            let off = match reused {
-                Some(i) => 16 + i * 28,
-                None => {
-                    if count >= DIR_ENTRIES_PER_CLUSTER {
-                        continue;
-                    }
-                    buf[8..12].copy_from_slice(&((count + 1) as u32).to_le_bytes());
-                    16 + count * 28
-                }
-            };
-            buf[off..off + 16].copy_from_slice(&name);
-            buf[off + 16] = kind;
-            buf[off + 20..off + 24].copy_from_slice(&start.to_le_bytes());
-            buf[off + 24..off + 28].copy_from_slice(&size.to_le_bytes());
-            return if self.write_cluster(c, &buf) { Some(()) } else { None };
-        }
-        let last = *self.chain(dir_start)?.last()? as u32;
-        let new = self.extend_chain(last)?;
-        let mut buf = [0u8; 512];
-        buf[0..8].copy_from_slice(DIR_MAGIC);
-        buf[8..12].copy_from_slice(&1u32.to_le_bytes());
-        buf[16..32].copy_from_slice(&name);
-        buf[32] = kind;
-        buf[36..40].copy_from_slice(&start.to_le_bytes());
-        buf[40..44].copy_from_slice(&size.to_le_bytes());
-        if self.write_cluster(new, &buf) {
-            Some(())
-        } else {
-            None
-        }
+        vol_dir_append(self, dir_start, name, kind, start, size)
     }
 
     fn set_entry_size(&mut self, dir_start: u32, name: &[u8; 16], size: u32) {
-        let clusters = match self.chain(dir_start) {
-            Some(c) => c,
-            None => return,
-        };
-        for c in clusters {
-            let mut buf = [0u8; 512];
-            if !self.read_cluster(c, &mut buf) {
-                return;
+        vol_set_entry_size(self, dir_start, name, size)
+    }
+}
+
+// second volume driver: a heap-backed FCFSv3 volume with no block device
+// at all - clusters are boxed sectors in RAM, the FAT is a plain vector.
+// everything above the storage ops (format logic, tree ops, umount) works
+// unchanged over it.
+pub const RAM_CLUSTERS: usize = 128;
+
+pub struct RamVolume {
+    fat: Vec<u32>,
+    clusters: Vec<Option<Box<[u8; 512]>>>,
+}
+
+impl RamVolume {
+    pub fn new() -> Self {
+        Self {
+            fat: alloc::vec![0u32; RAM_CLUSTERS],
+            clusters: Vec::new(),
+        }
+    }
+
+    // fresh empty volume with an initialized root directory in cluster 0
+    pub fn format(&mut self) -> bool {
+        self.fat[0] = EOC;
+        let mut buf = [0u8; 512];
+        buf[0..8].copy_from_slice(DIR_MAGIC);
+        buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+        self.write_cluster(0, &buf)
+    }
+}
+
+impl Volume for RamVolume {
+    fn dev(&self) -> u8 {
+        RAM_DEV
+    }
+
+    fn read_cluster(&self, c: u32, out: &mut [u8; 512]) -> bool {
+        match self.clusters.get(c as usize) {
+            Some(Some(s)) => {
+                out.copy_from_slice(&**s);
+                true
             }
-            let count = le32(&buf[8..12]).min(DIR_ENTRIES_PER_CLUSTER as u64) as usize;
-            for i in 0..count {
-                let off = 16 + i * 28;
-                if buf[off + 16] == TOMBSTONE {
-                    continue;
-                }
-                let mut cur = [0u8; 16];
-                cur.copy_from_slice(&buf[off..off + 16]);
-                if &cur == name {
-                    buf[off + 24..off + 28].copy_from_slice(&size.to_le_bytes());
-                    self.write_cluster(c, &buf);
-                    return;
-                }
+            _ => false,
+        }
+    }
+
+    fn write_cluster(&mut self, c: u32, data: &[u8; 512]) -> bool {
+        let i = c as usize;
+        if i >= RAM_CLUSTERS {
+            return false;
+        }
+        if self.clusters.len() <= i {
+            self.clusters.resize(i + 1, None);
+        }
+        self.clusters[i] = Some(alloc::boxed::Box::new(*data));
+        true
+    }
+
+    fn fat_entry(&self, c: u32) -> Option<u32> {
+        self.fat.get(c as usize).copied()
+    }
+
+    fn set_fat_entry(&mut self, c: u32, v: u32) {
+        if (c as usize) < self.fat.len() {
+            self.fat[c as usize] = v;
+        }
+    }
+
+    fn write_back_fat(&mut self, _entry: usize) {}
+
+    fn alloc_cluster(&mut self) -> Option<u32> {
+        for i in 0..self.fat.len() {
+            if self.fat[i] == 0 {
+                self.fat[i] = EOC;
+                return Some(i as u32);
             }
         }
+        None
+    }
+
+    fn chain(&mut self, start: u32) -> Option<Vec<u32>> {
+        vol_chain(self, start)
+    }
+
+    fn extend_chain(&mut self, tail: u32) -> Option<u32> {
+        vol_extend_chain(self, tail)
+    }
+
+    fn free_chain(&mut self, start: u32) {
+        vol_free_chain(self, start)
+    }
+
+    fn dir_entries(&mut self, start: u32) -> Option<Vec<DirEnt>> {
+        vol_dir_entries(self, start)
+    }
+
+    fn init_dir(&mut self, c: u32) -> bool {
+        vol_init_dir(self, c)
+    }
+
+    fn dir_append(
+        &mut self,
+        dir_start: u32,
+        name: [u8; 16],
+        kind: u8,
+        start: u32,
+        size: u32,
+    ) -> Option<()> {
+        vol_dir_append(self, dir_start, name, kind, start, size)
+    }
+
+    fn tombstone(&mut self, dir_start: u32, name: &[u8; 16]) -> bool {
+        vol_tombstone(self, dir_start, name)
+    }
+
+    fn rename_entry(&mut self, dir_start: u32, old: &[u8; 16], new: &[u8; 16]) -> bool {
+        vol_rename_entry(self, dir_start, old, new)
+    }
+
+    fn set_entry_size(&mut self, dir_start: u32, name: &[u8; 16], size: u32) {
+        vol_set_entry_size(self, dir_start, name, size)
     }
 }
 
@@ -953,6 +1140,7 @@ pub fn mount_pseudo(path: &[u8], entries: Vec<(&'static str, Box<dyn PseudoFile>
     }
     let n = ps.len();
     drop(ps);
+    dentry_bump();
     log!(
         "fs: pseudo {} ({} files)",
         core::str::from_utf8(path).unwrap_or("?"),
@@ -970,6 +1158,7 @@ pub fn mount_pseudo_boot() {
                 ("meminfo", Box::new(Meminfo)),
                 ("version", Box::new(Version)),
                 ("tasks", Box::new(Tasks)),
+                ("dentry", Box::new(Dentry)),
             ],
         );
         PSEUDO.lock().push(Box::new(ProcStatusStub));
@@ -1045,6 +1234,7 @@ pub fn mount_dev(dev: usize, path: &[u8]) -> bool {
         tree[node].children.clear();
         tree[node].mounted = true;
     }
+    dentry_bump();
     let mut stats = (0u32, 0u32);
     if !add_dir_children(node, root_cluster, sb_id, 1, &mut stats) {
         if dev > 0 {
@@ -1058,6 +1248,45 @@ pub fn mount_dev(dev: usize, path: &[u8]) -> bool {
         core::str::from_utf8(path).unwrap_or("?"),
         stats.0,
         stats.1
+    );
+    true
+}
+
+// mount a fresh heap-backed volume at a directory: the second driver
+// behind the same Volume interface, no ata device or superblock sector
+pub fn mount_ram(path: &[u8]) -> bool {
+    let node = match resolve_dir(path) {
+        Some(n) => n,
+        None => return false,
+    };
+    let (kind, children) = {
+        let tree = TREE.lock();
+        (tree[node].kind, tree[node].children.clone())
+    };
+    if kind != KIND_DIR || (!children.is_empty() && SHADOW.lock().iter().any(|(n, _)| *n == node)) {
+        return false;
+    }
+    let mut vol = RamVolume::new();
+    if !vol.format() {
+        return false;
+    }
+    if !children.is_empty() {
+        SHADOW.lock().push((node, children));
+    }
+    let sb_id = SUPERBLOCKS.lock().len() as u16;
+    SUPERBLOCKS.lock().push(Superblock {
+        volume: spin::Mutex::new(Box::new(vol)),
+        root_node: node,
+    });
+    {
+        let mut tree = TREE.lock();
+        tree[node].children.clear();
+        tree[node].mounted = true;
+    }
+    dentry_bump();
+    log!(
+        "fs: ram volume mounted at {}",
+        core::str::from_utf8(path).unwrap_or("?")
     );
     true
 }
@@ -1109,6 +1338,7 @@ pub fn umount(path: &[u8], open_files: &[usize]) -> u64 {
         tree[node].children = shadow;
         tree[node].mounted = false;
     }
+    dentry_bump();
     log!(
         "fs: umounted {}",
         core::str::from_utf8(path).unwrap_or("?")
@@ -1167,6 +1397,7 @@ pub fn proc_pid_node(pid: u64) -> bool {
     });
     let child = tree.len() - 1;
     tree[dir].children.push(child);
+    dentry_bump();
     true
 }
 
@@ -1206,6 +1437,7 @@ pub fn mkfifo(path: &[u8], handle: u64) -> bool {
     });
     let child = tree.len() - 1;
     tree[dir].children.push(child);
+    dentry_bump();
     true
 }
 
@@ -1240,6 +1472,7 @@ fn unlink_disk(node: usize) -> bool {
     tree[node].kind = KIND_DEAD;
     tree[node].children.clear();
     tree[parent].children.retain(|&i| i != node);
+    dentry_bump();
     true
 }
 
@@ -1306,6 +1539,7 @@ pub fn unlink_fifo(node: usize) -> bool {
     tree[node].kind = KIND_DEAD;
     tree[node].freed = true;
     tree[parent].children.retain(|&i| i != node);
+    dentry_bump();
     true
 }
 
@@ -1474,6 +1708,7 @@ pub fn link(old: &[u8], new: &[u8]) -> bool {
     });
     let idx = tree.len() - 1;
     tree[ndir].children.push(idx);
+    dentry_bump();
     true
 }
 
@@ -1528,6 +1763,7 @@ pub fn rename(old: &[u8], new: &[u8]) -> bool {
         }
         let mut tree = TREE.lock();
         tree[onode].name = nname_b;
+        dentry_bump();
         true
     } else {
         if kind == KIND_DIR {
@@ -1569,6 +1805,7 @@ pub fn rename(old: &[u8], new: &[u8]) -> bool {
         tree[ndir].children.push(onode);
         tree[onode].parent = ndir;
         tree[onode].name = nname_b;
+        dentry_bump();
         true
     }
 }
@@ -1598,15 +1835,79 @@ fn resolve_dir(path: &[u8]) -> Option<usize> {
     Some(cur)
 }
 
+// dentry cache: resolved (parent, name) -> child (positive and negative
+// entries). every tree mutation bumps DENTRY_GEN, so stale entries die
+// without per-entry invalidation bookkeeping; capacity is LRU by stamp.
+const DENTRY_SLOTS: usize = 128;
+
+struct DentrySlot {
+    parent: usize,
+    name: [u8; 16],
+    child: Option<usize>,
+    gen: u64,
+    stamp: u64,
+}
+
+static DENTRY: Mutex<Vec<DentrySlot>> = Mutex::new(Vec::new());
+static DENTRY_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+static DENTRY_CLOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+static DENTRY_HITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static DENTRY_MISSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn dentry_bump() {
+    DENTRY_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn dentry_stats() -> (u64, u64, usize) {
+    (
+        DENTRY_HITS.load(core::sync::atomic::Ordering::Relaxed),
+        DENTRY_MISSES.load(core::sync::atomic::Ordering::Relaxed),
+        DENTRY.lock().len(),
+    )
+}
+
 fn find_child_in(dir: usize, name: &[u8; 16]) -> Option<usize> {
-    let children = {
-        let tree = TREE.lock();
-        tree[dir].children.clone()
+    let gen = DENTRY_GEN.load(core::sync::atomic::Ordering::Relaxed);
+    {
+        let mut d = DENTRY.lock();
+        if let Some(slot) = d
+            .iter_mut()
+            .find(|s| s.parent == dir && s.name == *name && s.gen == gen)
+        {
+            slot.stamp = DENTRY_CLOCK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            DENTRY_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return slot.child;
+        }
+    }
+    DENTRY_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let child = {
+        let children = {
+            let tree = TREE.lock();
+            tree[dir].children.clone()
+        };
+        children.into_iter().find(|&c| {
+            let tree = TREE.lock();
+            tree[c].name == *name
+        })
     };
-    children.into_iter().find(|&c| {
-        let tree = TREE.lock();
-        tree[c].name == *name
-    })
+    let mut d = DENTRY.lock();
+    if d.len() >= DENTRY_SLOTS {
+        let mut oldest = 0;
+        for i in 1..d.len() {
+            if d[i].stamp < d[oldest].stamp {
+                oldest = i;
+            }
+        }
+        d.remove(oldest);
+    }
+    d.push(DentrySlot {
+        parent: dir,
+        name: *name,
+        child,
+        gen,
+        stamp: DENTRY_CLOCK.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+    });
+    child
 }
 
 fn split_parent(path: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -1686,6 +1987,7 @@ fn create_node(parent: usize, name: &[u8; 16], kind: u8) -> Option<usize> {
     });
     let new_idx = tree.len() - 1;
     tree[parent].children.push(new_idx);
+    dentry_bump();
     Some(new_idx)
 }
 

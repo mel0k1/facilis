@@ -84,6 +84,7 @@ const F_UMOUNT: u64 = FABI + 38;
 const F_POLL: u64 = FABI + 39;
 const F_MSYNC: u64 = FABI + 40;
 const F_CV_WAITERS: u64 = FABI + 41;
+const F_RAMMOUNT: u64 = FABI + 42;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
@@ -91,7 +92,7 @@ const MAX_PATH: usize = 64;
 
 pub const VERSION: &str = "0.33.14";
 pub const LINUX_SYSCALLS: u64 = 33;
-pub const FACILIS_SYSCALLS: u64 = 41;
+pub const FACILIS_SYSCALLS: u64 = 42;
 
 struct NoPreempt;
 
@@ -215,6 +216,7 @@ pub extern "sysv64" fn syscall_dispatch(
         F_POLL => proc::sys_poll(a1, a2, a3),
         F_MSYNC => proc::sys_msync(a1, a2, a3),
         F_CV_WAITERS => proc::cv_waiters(a1),
+        F_RAMMOUNT => sys_rammount(a1, a2),
         _ => ERR,
     };
     proc::signal_tail(saved_rsp, r)
@@ -588,6 +590,21 @@ fn sys_mount(dev: u64, ptr: u64, len: u64) -> u64 {
         None => return ERR,
     };
     if crate::fs::mount_dev(dev as usize, &path) {
+        0
+    } else {
+        ERR
+    }
+}
+
+fn sys_rammount(ptr: u64, len: u64) -> u64 {
+    if ptr == 0 || len == 0 || len > 64 {
+        return ERR;
+    }
+    let path = match proc::uread_fill(ptr, len as usize) {
+        Some(p) => p,
+        None => return ERR,
+    };
+    if crate::fs::mount_ram(&path) {
         0
     } else {
         ERR
