@@ -962,15 +962,13 @@ pub fn fault_kill(kind: u64, cr2: u64, rip: u64) -> ! {
 pub const SIGSEGV: u64 = 11;
 pub const SIGILL: u64 = 4;
 
-fn vma_resolve(cr2: u64, err: u64) -> bool {
-    let write = err & 2 != 0;
+fn vma_resolve_in(slot: usize, cr2: u64, write: bool) -> bool {
     let (p4, prot, v) = {
         let mut s = SCHED.lock();
-        let id = match s.current[pu_id()] {
-            Some(i) => i,
+        let t = match s.tasks.get_mut(slot) {
+            Some(t) => t,
             None => return false,
         };
-        let t = &mut s.tasks[id as usize];
         let v = match t.vmas.iter().find(|v| v.start <= cr2 && cr2 < v.end) {
             Some(v) => *v,
             None => return false,
@@ -1021,6 +1019,14 @@ fn vma_resolve(cr2: u64, err: u64) -> bool {
         crate::frame::mem::write_frame(frame, 0, data);
     }
     true
+}
+
+fn vma_resolve(cr2: u64, err: u64) -> bool {
+    let slot = match current_slot() {
+        Some(s) => s,
+        None => return false,
+    };
+    vma_resolve_in(slot, cr2, err & 2 != 0)
 }
 
 pub fn fault_dispatch(kind: u64, err: u64, cr2: u64, rip: u64, saved_rsp: u64) -> bool {
@@ -1261,7 +1267,7 @@ pub fn fork_current() -> u64 {
     };
     crate::frame::mem::switch_cr3(s.tasks[cur].cr3);
     let snap = frame::ctx_snapshot(s.tasks[cur].saved_rsp);
-    let fpu_src = s.tasks[cur].fpu.clone();
+    let fpu_src = frame::fpu_snapshot();
     let mut fds = s.tasks[cur].fds.clone();
     for e in &fds {
         if let FdKind::Pipe(h) = e.kind {
@@ -1517,39 +1523,43 @@ pub fn block_for_key(ptr: u64, cap: u64) -> ! {
 }
 
 pub fn key_wake() {
-    let mut s = match SCHED.try_lock() {
-        Some(g) => g,
-        None => return,
-    };
-    let id = loop {
-        let front = KBQ.lock().pop_front();
-        match front {
+    let job = {
+        let mut s = match SCHED.try_lock() {
+            Some(g) => g,
             None => return,
-            Some(tid) => {
-                let ok = s
-                    .tasks
-                    .iter()
-                    .any(|t| t.id == tid && t.state == State::BlockedKey);
-                if ok {
-                    break tid;
+        };
+        let id = loop {
+            let front = KBQ.lock().pop_front();
+            match front {
+                None => return,
+                Some(tid) => {
+                    let ok = s
+                        .tasks
+                        .iter()
+                        .any(|t| t.id == tid && t.state == State::BlockedKey);
+                    if ok {
+                        break tid;
+                    }
                 }
             }
-        }
+        };
+        let idx = match s.tasks.iter().position(|t| t.id == id) {
+            Some(i) => i,
+            None => return,
+        };
+        let (ptr, cap) = {
+            let t = &s.tasks[idx];
+            (t.io_ptr, t.io_cap)
+        };
+        (idx, ptr, cap)
     };
-    let idx = match s.tasks.iter().position(|t| t.id == id) {
-        Some(i) => i,
-        None => return,
-    };
-    let (ptr, cap, cr3, rsp) = {
-        let t = &s.tasks[idx];
-        (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
-    };
+    let (idx, ptr, cap) = job;
     let res = match crate::dev::keyboard::take(cap as usize) {
-        Some(data) => crate::frame::mem::user_write_in(cr3, ptr, &data)
-            .map(|n| n as u64)
-            .unwrap_or(u64::MAX),
+        Some(data) => uwrite_fill_in(idx, ptr, &data).map(|n| n as u64).unwrap_or(u64::MAX),
         None => u64::MAX,
     };
+    let mut s = SCHED.lock();
+    let rsp = s.tasks[idx].saved_rsp;
     set_rax(rsp, res);
     s.tasks[idx].state = State::Ready;
     s.ready.push_back(idx as u64);
@@ -1595,7 +1605,11 @@ pub fn read_fd(fd: u64, ptr: u64, cap: u64) -> u64 {
         }
         FdKind::Pipe(h) if entry.rights & FD_READ != 0 => pipe_read(h, ptr, cap),
         FdKind::File(node) if entry.rights & FD_READ != 0 => {
-            let mut tmp = alloc::vec![0u8; cap as usize];
+            let mut tmp: Vec<u8> = Vec::new();
+            if tmp.try_reserve_exact(cap as usize).is_err() {
+                return err(ENOMEM);
+            }
+            tmp.resize(cap as usize, 0);
             let n = crate::fs::read_at(node, entry.offset, &mut tmp);
             if n == u64::MAX {
                 return err(EIO);
@@ -1622,11 +1636,11 @@ pub fn uread_fill(ptr: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
     match crate::frame::mem::user_read(ptr, len) {
         Some(v) => Some(v),
         None => {
-            let end = ptr.saturating_add(len as u64).saturating_sub(1);
-            let mut a = ptr & !0xFFF;
-            while a <= end {
+            let base = ptr & !0xFFF;
+            let pages = ((ptr & 0xFFF) + len as u64 + 4095) / 4096;
+            for i in 0..pages {
+                let a = base.wrapping_add(i * 4096);
                 let _ = vma_resolve(a, 0);
-                a += 4096;
             }
             crate::frame::mem::user_read(ptr, len)
         }
@@ -1637,13 +1651,47 @@ pub fn uwrite_fill(ptr: u64, data: &[u8]) -> Option<usize> {
     match crate::frame::mem::user_write(ptr, data) {
         Some(v) => Some(v),
         None => {
-            let end = ptr.saturating_add(data.len() as u64).saturating_sub(1);
-            let mut a = ptr & !0xFFF;
-            while a <= end {
+            let base = ptr & !0xFFF;
+            let pages = ((ptr & 0xFFF) + data.len() as u64 + 4095) / 4096;
+            for i in 0..pages {
+                let a = base.wrapping_add(i * 4096);
                 let _ = vma_resolve(a, 2);
-                a += 4096;
             }
             crate::frame::mem::user_write(ptr, data)
+        }
+    }
+}
+
+fn slot_cr3(slot: usize) -> PhysFrame<Size4KiB> {
+    SCHED.lock().tasks[slot].cr3
+}
+
+pub fn uread_fill_in(slot: usize, ptr: u64, len: usize) -> Option<alloc::vec::Vec<u8>> {
+    match crate::frame::mem::user_read_in(slot_cr3(slot), ptr, len) {
+        Some(v) => Some(v),
+        None => {
+            let base = ptr & !0xFFF;
+            let pages = ((ptr & 0xFFF) + len as u64 + 4095) / 4096;
+            for i in 0..pages {
+                let a = base.wrapping_add(i * 4096);
+                let _ = vma_resolve_in(slot, a, false);
+            }
+            crate::frame::mem::user_read_in(slot_cr3(slot), ptr, len)
+        }
+    }
+}
+
+pub fn uwrite_fill_in(slot: usize, ptr: u64, data: &[u8]) -> Option<usize> {
+    match crate::frame::mem::user_write_in(slot_cr3(slot), ptr, data) {
+        Some(v) => Some(v),
+        None => {
+            let base = ptr & !0xFFF;
+            let pages = ((ptr & 0xFFF) + data.len() as u64 + 4095) / 4096;
+            for i in 0..pages {
+                let a = base.wrapping_add(i * 4096);
+                let _ = vma_resolve_in(slot, a, true);
+            }
+            crate::frame::mem::user_write_in(slot_cr3(slot), ptr, data)
         }
     }
 }
@@ -2213,7 +2261,11 @@ pub fn pread_fd(fd: u64, ptr: u64, cap: u64, offset: u64) -> u64 {
     };
     match entry.kind {
         FdKind::File(node) if entry.rights & FD_READ != 0 => {
-            let mut tmp = alloc::vec![0u8; cap as usize];
+            let mut tmp: Vec<u8> = Vec::new();
+            if tmp.try_reserve_exact(cap as usize).is_err() {
+                return err(ENOMEM);
+            }
+            tmp.resize(cap as usize, 0);
             let n = crate::fs::read_at(node, offset, &mut tmp);
             if n == u64::MAX {
                 return err(EIO);
@@ -2683,20 +2735,24 @@ pub fn pipe_write(h: u64, ptr: u64, len: u64) -> u64 {
 }
 
 fn complete_writer(h: u64) {
-    let mut s = SCHED.lock();
     loop {
-        let space = (PIPE_CAP - PIPES.lock()[(h - 1) as usize].buf.len()) as u64;
-        if space == 0 {
-            return;
-        }
-        let idx = match pop_writer(&mut s, h) {
-            Some(i) => i,
-            None => return,
+        let job = {
+            let mut s = SCHED.lock();
+            let space = (PIPE_CAP - PIPES.lock()[(h - 1) as usize].buf.len()) as u64;
+            if space == 0 {
+                return;
+            }
+            let idx = match pop_writer(&mut s, h) {
+                Some(i) => i,
+                None => return,
+            };
+            let (ptr, cap, done) = {
+                let t = &s.tasks[idx];
+                (t.io_ptr, t.io_cap, t.io_done)
+            };
+            (idx, ptr, cap, done)
         };
-        let (ptr, cap, done, cr3, rsp) = {
-            let t = &s.tasks[idx];
-            (t.io_ptr, t.io_cap, t.io_done, t.cr3, t.saved_rsp)
-        };
+        let (idx, ptr, cap, done) = job;
         let wrote = {
             let mut ps = PIPES.lock();
             let p = &mut ps[(h - 1) as usize];
@@ -2705,7 +2761,7 @@ fn complete_writer(h: u64) {
             if m == 0 {
                 0
             } else {
-                match crate::frame::mem::user_read_in(cr3, ptr, m as usize) {
+                match uread_fill_in(idx, ptr, m as usize) {
                     Some(data) => {
                         let l = data.len() as u64;
                         p.buf.extend(data);
@@ -2715,6 +2771,8 @@ fn complete_writer(h: u64) {
                 }
             }
         };
+        let mut s = SCHED.lock();
+        let rsp = s.tasks[idx].saved_rsp;
         if wrote == u64::MAX {
             set_rax(rsp, u64::MAX);
             s.tasks[idx].state = State::Ready;
@@ -2743,29 +2801,33 @@ fn complete_writer(h: u64) {
 }
 
 fn deliver_reader(h: u64) {
-    let mut s = SCHED.lock();
     loop {
-        let has = PIPES.lock()[(h - 1) as usize].buf.len();
-        if has == 0 {
-            return;
-        }
-        let idx = match pop_reader(&mut s, h) {
-            Some(i) => i,
-            None => return,
+        let job = {
+            let mut s = SCHED.lock();
+            let has = PIPES.lock()[(h - 1) as usize].buf.len();
+            if has == 0 {
+                return;
+            }
+            let idx = match pop_reader(&mut s, h) {
+                Some(i) => i,
+                None => return,
+            };
+            let (ptr, cap) = {
+                let t = &s.tasks[idx];
+                (t.io_ptr, t.io_cap)
+            };
+            let data = {
+                let mut ps = PIPES.lock();
+                let p = &mut ps[(h - 1) as usize];
+                let n = p.buf.len().min(cap as usize);
+                p.buf.drain(..n).collect::<Vec<u8>>()
+            };
+            (idx, ptr, data)
         };
-        let (ptr, cap, cr3, rsp) = {
-            let t = &s.tasks[idx];
-            (t.io_ptr, t.io_cap, t.cr3, t.saved_rsp)
-        };
-        let data = {
-            let mut ps = PIPES.lock();
-            let p = &mut ps[(h - 1) as usize];
-            let n = p.buf.len().min(cap as usize);
-            p.buf.drain(..n).collect::<Vec<u8>>()
-        };
-        let res = crate::frame::mem::user_write_in(cr3, ptr, &data)
-            .map(|n| n as u64)
-            .unwrap_or(u64::MAX);
+        let (idx, ptr, data) = job;
+        let res = uwrite_fill_in(idx, ptr, &data).map(|n| n as u64).unwrap_or(u64::MAX);
+        let mut s = SCHED.lock();
+        let rsp = s.tasks[idx].saved_rsp;
         set_rax(rsp, res);
         s.tasks[idx].state = State::Ready;
         s.ready.push_back(idx as u64);
@@ -2794,9 +2856,9 @@ fn stop_current() -> ! {
 pub fn exit_current(code: u64) -> ! {
     let (file_nodes, dead_cr3, chld) = {
     let mut s = SCHED.lock();
-        let cur = s.current[cpu_id()].expect("no current task");
-        let pid = s.tasks[cur as usize].id;
-        let chld_parent = s.tasks[cur as usize].ppid;
+    let cur = s.current[cpu_id()].expect("no current task");
+    let pid = s.tasks[cur as usize].id;
+    let chld_parent = s.tasks[cur as usize].ppid;
         let chld = pid != chld_parent
             && s
                 .tasks

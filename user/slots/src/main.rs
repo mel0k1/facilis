@@ -5,6 +5,10 @@ use vulgaris::{exit, framestat, putnum, puts, spawn, taskstat, wait};
 
 #[no_mangle]
 pub extern "C" fn _start(_argc: u64, _argv: *const *const u8, _envp: *const *const u8) -> ! {
+    let warm = spawn(b"noop");
+    if warm != 0 {
+        let _ = wait(warm);
+    }
     let (live0, spawned0) = taskstat();
     let (total0, free0) = framestat();
     let mut ok = true;
