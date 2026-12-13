@@ -49,6 +49,11 @@ extern "sysv64" fn ap_timer_dispatch(saved_rsp: u64) {
     crate::frame::smp::ap_tick(saved_rsp)
 }
 
+#[unsafe(no_mangle)]
+extern "sysv64" fn ipi_dispatch(saved_rsp: u64) {
+    crate::proc::ipi_dispatch(saved_rsp)
+}
+
 use crate::log;
 use core::sync::atomic::{AtomicU16, Ordering};
 use x86_64::instructions::interrupts;
@@ -161,6 +166,7 @@ unsafe extern "C" {
     fn syscall_stub();
     fn timer_stub();
     fn keyboard_stub();
+    fn ipi_stub();
     fn pf_stub();
     fn gp_stub();
     fn ud_stub();
@@ -254,6 +260,7 @@ pub fn init_protection() {
         idt[0x21].set_handler_addr(stub_addr(keyboard_stub));
         idt[0x50].set_handler_addr(stub_addr(ap_timer_stub));
         idt[0x51].set_handler_addr(stub_addr(ap_timer_stub));
+        idt[0x52].set_handler_addr(stub_addr(ipi_stub));
         idt[0x2e].set_handler_fn(ata_irq_handler);
         idt[0x2f].set_handler_fn(ata2_irq_handler);
         idt[0x80]

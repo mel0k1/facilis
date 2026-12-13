@@ -3291,3 +3291,19 @@ pub extern "sysv64" fn keyboard_irq(saved_rsp: u64) {
         schedule_switch();
     }
 }
+
+// tlb shootdown IPI (vector 0x52): reload cr3 if this cpu still runs the
+// requested space, then ack the request generation. never takes locks and
+// never schedules - safe to land anywhere on either cpu.
+pub extern "sysv64" fn ipi_dispatch(_saved_rsp: u64) {
+    use core::sync::atomic::Ordering;
+    crate::frame::smp::lapic_eoi();
+    let cpu = crate::frame::smp::cpu_id();
+    let req = crate::frame::smp::IPI_REQ_CR3[cpu].load(Ordering::Acquire);
+    let gen = crate::frame::smp::IPI_REQ_GEN[cpu].load(Ordering::Acquire);
+    if req != 0 && req == crate::frame::smp::CURRENT_CR3[cpu].load(Ordering::Acquire) {
+        let (cur, _) = x86_64::registers::control::Cr3::read();
+        crate::frame::mem::switch_cr3(cur);
+    }
+    crate::frame::smp::IPI_ACK[cpu].store(gen, Ordering::Release);
+}

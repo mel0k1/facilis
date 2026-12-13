@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use x86_64::structures::paging::{Page, PageTableFlags, PhysFrame, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
 use x86_64::registers::control::Cr3;
@@ -11,6 +11,91 @@ static AP_TICKS: AtomicU32 = AtomicU32::new(0);
 static BSP_ID: AtomicU8 = AtomicU8::new(0);
 static AP_SLOT: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
+
+// per-cpu current cr3 (physical p4 address), written by mem::switch_cr3.
+// 0 means "this cpu never loaded a user space" (offline or pre-init).
+pub static CURRENT_CR3: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+// tlb shootdown mailbox: the sender posts (cr3, gen) then sends vector 0x52;
+// the handler reloads cr3 if this cpu still runs that space and acks the gen.
+pub static IPI_REQ_CR3: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+pub static IPI_REQ_GEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+pub static IPI_ACK: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+pub static IPI_GEN: AtomicU64 = AtomicU64::new(0);
+static IPI_LOCK: AtomicU64 = AtomicU64::new(0);
+static AP_APIC_ID: AtomicU8 = AtomicU8::new(0);
+
+pub const IPI_VECTOR: u32 = 0x52;
+
+pub fn note_cr3(f: PhysFrame<Size4KiB>) {
+    CURRENT_CR3[cpu_id()].store(f.start_address().as_u64(), Ordering::Release);
+}
+
+pub fn lapic_eoi() {
+    write32(lapic_base() + 0xB0, 0);
+}
+
+fn apic_id_of(cpu: usize) -> u8 {
+    if cpu == 1 {
+        AP_APIC_ID.load(Ordering::Relaxed)
+    } else {
+        BSP_ID.load(Ordering::Relaxed)
+    }
+}
+
+// send a TLB shootdown IPI to `cpu` if it still runs `cr3`, bounded ack wait.
+// correctness does not depend on the ack: a pended IPI (IF=0 inside a syscall)
+// delivers at the next iretq, before any userland runs on that cpu; and every
+// cr3 load is itself a full non-global flush, so a task resumed from blocked
+// state always starts with a fresh TLB. the ack only shrinks the stale window.
+pub fn shootdown(p4: PhysFrame<Size4KiB>) {
+    let me = cpu_id();
+    let cr3v = p4.start_address().as_u64();
+    let mut n = 0usize;
+    let mut targets = [0usize; 2];
+    for cpu in 0..2usize {
+        if cpu == me {
+            continue;
+        }
+        if CURRENT_CR3[cpu].load(Ordering::Acquire) == cr3v {
+            targets[n] = cpu;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    let gen = IPI_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    while IPI_LOCK.swap(1, Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
+    for i in 0..n {
+        let cpu = targets[i];
+        IPI_REQ_CR3[cpu].store(cr3v, Ordering::Relaxed);
+        IPI_REQ_GEN[cpu].store(gen, Ordering::Relaxed);
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let base = lapic_base();
+    for i in 0..n {
+        let dest = (apic_id_of(targets[i]) as u32) << 24;
+        write32(base + 0x310, dest);
+        write32(base + 0x300, IPI_VECTOR << 8);
+    }
+    let mut budget = 2_000_000usize;
+    loop {
+        let mut done = true;
+        for i in 0..n {
+            if IPI_ACK[targets[i]].load(Ordering::Acquire) != gen {
+                done = false;
+            }
+        }
+        if done || budget == 0 {
+            break;
+        }
+        budget -= 1;
+        core::hint::spin_loop();
+    }
+    IPI_LOCK.store(0, Ordering::Release);
+}
 
 core::arch::global_asm!(
     ".intel_syntax noprefix",
@@ -128,6 +213,8 @@ pub extern "sysv64" fn ap_worker() -> ! {
     write32(base + 0x3E0, 0x3);
     write32(base + 0x320, 0x20050);
     write32(base + 0x380, 625_000);
+    let (f, _) = Cr3::read();
+    CURRENT_CR3[1].store(f.start_address().as_u64(), Ordering::Release);
     loop {
         x86_64::instructions::interrupts::enable();
         x86_64::instructions::hlt();
@@ -370,6 +457,9 @@ pub fn init() {
     let mut targets: Vec<u8> = targets.into_iter().filter(|t| *t != bsp_id as u8).collect();
     if targets.len() > 1 {
         targets.truncate(1);
+    }
+    if let Some(&ap) = targets.first() {
+        AP_APIC_ID.store(ap, Ordering::Relaxed);
     }
     let total = targets.len() + 1;
     if targets.is_empty() {

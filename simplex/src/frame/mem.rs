@@ -684,6 +684,7 @@ pub fn user_write_in(
 }
 
 pub fn switch_cr3(f: PhysFrame<Size4KiB>) {
+    crate::frame::smp::note_cr3(f);
     unsafe { Cr3::write(f, Cr3Flags::empty()) };
 }
 
@@ -836,6 +837,10 @@ pub fn cow_resolve_at(p4: PhysFrame<Size4KiB>, virt: u64) -> bool {
     drop(fa);
     if cur.start_address() == p4.start_address() {
         x86_64::instructions::tlb::flush(page.start_address());
+    } else {
+        // the flip touched another task's tables: whichever cpu still runs
+        // that space keeps stale translations until an IPI reloads its cr3.
+        crate::frame::smp::shootdown(p4);
     }
     true
 }
