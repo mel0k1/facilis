@@ -571,7 +571,10 @@ fn entry_frame(entry: &PageTableEntry) -> PhysFrame<Size4KiB> {
 }
 
 pub fn user_read(virt: u64, len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(len).is_err() {
+        return None;
+    }
     let mut addr = virt;
     let mut left = len as u64;
     while left > 0 {
@@ -594,7 +597,10 @@ pub fn user_read(virt: u64, len: usize) -> Option<Vec<u8>> {
 }
 
 pub fn user_read_in(p4: PhysFrame<Size4KiB>, virt: u64, len: usize) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(len).is_err() {
+        return None;
+    }
     let mut addr = virt;
     let mut left = len as u64;
     while left > 0 {

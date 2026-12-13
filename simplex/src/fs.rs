@@ -338,6 +338,15 @@ fn cache_read(dev: u8, lba: u64, buf: &mut [u8; 512]) -> bool {
         return false;
     }
     let mut cache = CACHE.lock();
+    if let Some(i) = cache
+        .iter()
+        .position(|s| s.used && s.dev == dev && s.lba == lba)
+    {
+        *buf = cache[i].data;
+        cache[i].stamp = CACHE_CLOCK.fetch_add(1, Ordering::Relaxed);
+        CACHE_STATS.lock().0 += 1;
+        return true;
+    }
     let victim = cache_pick_victim(&mut cache);
     let (flushed, fdev, dirty_lba, dirty_data) = if cache[victim].used && cache[victim].dirty {
         (true, cache[victim].dev, cache[victim].lba, cache[victim].data)
