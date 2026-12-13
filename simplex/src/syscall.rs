@@ -657,10 +657,6 @@ fn sys_sendto(fd: u64, ptr: u64, len: u64, ip: u64, port: u64) -> u64 {
     if ptr == 0 || len == 0 || len > MAX_IO {
         return ERR;
     }
-    let data = match proc::uread_fill(ptr, len as usize) {
-        Some(d) => d,
-        None => return ERR,
-    };
     let id = match proc::fd_socket(fd) {
         Some(i) => i,
         None => return ERR,
@@ -668,8 +664,8 @@ fn sys_sendto(fd: u64, ptr: u64, len: u64, ip: u64, port: u64) -> u64 {
     if ip > 0xFFFF_FFFF || port == 0 || port > 0xFFFF {
         return ERR;
     }
-    match crate::net::sock_send(id, &data, ip as u32, port as u16) {
-        n if n >= 0 => n as u64,
+    match crate::net::sock_send(id, ptr, len, ip as u32, port as u16) {
+        n if n > 0 && n <= len => n,
         _ => ERR,
     }
 }
@@ -683,26 +679,7 @@ fn sys_recvfrom(fd: u64, ptr: u64, len: u64, ip_out: u64, port_out: u64) -> u64 
         Some(i) => i,
         None => return ERR,
     };
-    let mut buf = alloc::vec![0u8; len as usize];
-    let mut src_ip = 0u32;
-    let mut src_port = 0u16;
-    match crate::net::sock_recv(id, &mut buf, Some((&mut src_ip, &mut src_port))) {
-        0 => 0,
-        n if n > 0 => {
-            let k = proc::uwrite_fill(ptr, &buf[..n as usize]);
-            if ip_out != 0 {
-                let _ = proc::uwrite_fill(ip_out, &src_ip.to_be_bytes());
-            }
-            if port_out != 0 {
-                let _ = proc::uwrite_fill(port_out, &src_port.to_be_bytes());
-            }
-            match k {
-                Some(v) => v as u64,
-                None => ERR,
-            }
-        }
-        _ => ERR,
-    }
+    crate::net::sock_recv(id, ptr, len, ip_out, port_out)
 }
 
 fn sys_unlink(path_ptr: u64) -> u64 {

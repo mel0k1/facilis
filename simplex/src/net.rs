@@ -1,8 +1,11 @@
 // network stack: e1000 NIC driver over PCI, smoltcp for ARP/IPv4/UDP/TCP,
 // sockets exposed as file descriptors. the device is polling-only (no
-// IRQ): every socket syscall drives iface.poll(). DMA memory (rings and
-// packet buffers) comes from a physically contiguous frame block managed
-// by a second allocator - buddy_system_allocator - so descriptors never
+// IRQ): every iface.poll() runs under the net lock, and socket syscalls
+// that need to wait park the task with State::BlockedNet - the scheduler
+// idle path pumps the queue after each poll, completing parked syscalls
+// through the pipe-style set_rax handshake. DMA memory (rings and packet
+// buffers) comes from a physically contiguous frame block managed by a
+// second allocator - buddy_system_allocator - so descriptors never
 // straddle a physical page boundary.
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +58,14 @@ const REG_RAH: u64 = 0x5404;
 const RX_RING_N: usize = 32;
 const TX_RING_N: usize = 32;
 const BUF_SIZE: usize = 2048;
+// wall-clock cap for parked socket syscalls; the idle pump runs on every
+// timer tick, a single slirp echo round trip needs at most a few
+const NET_WAIT_MS: u64 = 5000;
+// smoltcp socket buffers are 8KB, no recv or send chunk can exceed that
+const RX_CHUNK: u64 = 8192;
+const SEND_CHUNK: u64 = 8192;
+// the syscall-level error encoding the pump delivers to parked tasks
+const NET_ERR: u64 = u64::MAX;
 // rings (2 x 512B) + 64 packet buffers (2KB each) = ~132KB, padded to 256KB
 const DMA_FRAMES: u64 = 64;
 const DMA_BYTES: usize = 256 * 1024;
@@ -272,11 +283,27 @@ pub struct SockEntry {
     kind: u8, // 1 tcp, 2 udp, 0 closed tombstone
 }
 
+// a parked socket syscall: the idle pump completes it by doing the
+// socket work on the task's behalf and delivering the result through
+// proc::net_wake, mirroring how pipes complete blocked readers
+#[derive(Clone, Copy)]
+struct NetWait {
+    tid: u64,
+    slot: usize,
+    sock: u64,
+    kind: u8, // 1 connect, 2 send, 3 recv
+    deadline: u64,
+    total: u64,
+    ip_out: u64,
+    port_out: u64,
+}
+
 pub struct NetState {
     iface: Interface,
     dev: EthDev,
     sockets: SocketSet<'static>,
     socks: Vec<SockEntry>,
+    waiters: Vec<NetWait>,
 }
 
 static NET: Mutex<Option<NetState>> = Mutex::new(None);
@@ -444,6 +471,7 @@ pub fn init() -> bool {
         dev,
         sockets: SocketSet::new(Vec::new()),
         socks: Vec::new(),
+        waiters: Vec::new(),
     });
     log!(
         "net: e1000 dev0 eth {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ip 10.0.2.15/24 gw 10.0.2.2",
@@ -474,8 +502,8 @@ fn get_entry(n: &NetState, id: u64) -> Option<SockEntry> {
     n.socks.get(id as usize).copied()
 }
 
-// kind: 1 = TCP, 2 = UDP; udp binds (0.0.0.0, port) when port != 0.
-// returns socket id or -1
+// kind: 1 = TCP, 2 = UDP; udp binds the bare port when port != 0
+// (wildcard listen). returns socket id or -1
 pub fn socket_open(kind: u64, port: u16) -> i64 {
     let mut g = NET.lock();
     let n = match g.as_mut() {
@@ -504,16 +532,16 @@ pub fn socket_open(kind: u64, port: u16) -> i64 {
     let id = n.socks.len() as i64;
     n.socks.push(SockEntry { h, kind: kind as u8 });
     if kind == 2 {
-        // udp: bind right away - an explicit port makes the guest a server
+        // udp: bind right away - an explicit port makes the guest a server.
+        // binding the bare port is the wildcard listen: a bind of
+        // 0.0.0.0 is a literal address in smoltcp 0.14 and would only
+        // match datagrams addressed to 0.0.0.0
         let local = if port != 0 {
             port
         } else {
             (49152 + id as u16)
         };
-        let _ = n.sockets.get_mut::<udp::Socket>(h).bind((
-            IpAddress::Ipv4(Ipv4Address::UNSPECIFIED),
-            local,
-        ));
+        let _ = n.sockets.get_mut::<udp::Socket>(h).bind(local);
     }
     NET_SOCKS.store(n.socks.iter().filter(|e| e.kind != 0).count() as u64, Ordering::Relaxed);
     id
@@ -541,192 +569,570 @@ pub fn sock_close(id: u64) {
     NET_SOCKS.store(n.socks.iter().filter(|x| x.kind != 0).count() as u64, Ordering::Relaxed);
 }
 
-// TCP connect with a bounded in-kernel handshake wait. ip is host order
-// packed (10.0.2.2 = 0x0A000202)
-pub fn sock_connect(id: u64, ip: u32, port: u16) -> i64 {
-    crate::log!("net: sock_connect id={} pid={}", id, crate::proc::current_id());
-    let mut g = NET.lock();
-    let n = match g.as_mut() {
-        Some(n) => n,
-        None => return -1,
-    };
-    let e = match get_entry(n, id) {
-        Some(e) if e.kind == 1 => e,
-        _ => return -1,
-    };
+// TCP connect: issue the handshake under the lock, then park the task
+// with State::BlockedNet - the pump completes it once the state leaves
+// SynSent (or the deadline expires). ip is host order packed
+// (10.0.2.2 = 0x0A000202)
+pub fn sock_connect(id: u64, ip: u32, port: u16) -> u64 {
     let remote = IpAddress::Ipv4(Ipv4Address::from_octets(ip.to_be_bytes()));
     {
+        let mut g = NET.lock();
+        let n = match g.as_mut() {
+            Some(n) => n,
+            None => return NET_ERR,
+        };
+        let e = match get_entry(n, id) {
+            Some(e) if e.kind == 1 => e,
+            _ => return NET_ERR,
+        };
         let sock = n.sockets.get_mut::<tcp::Socket>(e.h);
         if sock.is_open() {
-            return -1;
+            return NET_ERR;
         }
         let cx = n.iface.context();
         if sock.connect(cx, (remote, port), 49152 + id as u16).is_err() {
-            return -1;
+            return NET_ERR;
         }
-    }
-    let t0 = now_ms();
-    // each iteration runs a full iface.poll - thousands of instructions -
-    // so the spin cap is small; ticks may not advance during syscalls
-    // (interrupts are off), which is why the cap is iteration-based
-    let mut iters = 0u64;
-    loop {
         net_poll(n);
-        iters += 1;
-        match n.sockets.get::<tcp::Socket>(e.h).state() {
-            tcp::State::Established => return 0,
-            tcp::State::Closed => return -1,
+    }
+    loop {
+        let st = {
+            let mut g = NET.lock();
+            let n = match g.as_mut() {
+                Some(n) => n,
+                None => return NET_ERR,
+            };
+            net_poll(n);
+            let e = match get_entry(n, id) {
+                Some(e) if e.kind == 1 => e,
+                _ => return NET_ERR,
+            };
+            n.sockets.get::<tcp::Socket>(e.h).state()
+        };
+        match st {
+            tcp::State::Established => {
+                pump();
+                return 0;
+            }
+            tcp::State::Closed => {
+                pump();
+                return NET_ERR;
+            }
             _ => {}
         }
-        if iters > 8000 {
-            log!(
-                "net: connect spin cap iters={} t={} rx={} tx={}",
-                iters,
-                now_ms() - t0,
-                n.dev.rx_count,
-                n.dev.tx_count
-            );
-            n.sockets.get_mut::<tcp::Socket>(e.h).abort();
-            return -1;
+        if !park_wait(id, 1, 0, 0, 0, 0, 0, 0) {
+            continue;
         }
-        core::hint::spin_loop();
+        loop {
+            crate::proc::schedule_switch();
+        }
     }
 }
 
-// poll readiness for the SYS_POLL path: fresh data waiting on the socket
+// poll readiness for the SYS_POLL path: fresh data waiting on the socket,
+// or a closed receive half so the read sees EOF
 pub fn sock_ready(id: u64) -> bool {
+    let ready = {
+        let mut g = NET.lock();
+        let n = match g.as_mut() {
+            Some(n) => n,
+            None => return false,
+        };
+        let e = match get_entry(n, id) {
+            Some(e) if e.kind != 0 => e,
+            _ => return false,
+        };
+        net_poll(n);
+        match e.kind {
+            1 => {
+                let sock = n.sockets.get::<tcp::Socket>(e.h);
+                sock.can_recv() || !sock.may_recv()
+            }
+            2 => n.sockets.get::<udp::Socket>(e.h).can_recv(),
+            _ => false,
+        }
+    };
+    pump();
+    ready
+}
+
+// TCP send queues what fits and parks until ACKs free buffer space (the
+// pump re-reads the remaining bytes from the task's user buffer);
+// UDP is single-shot
+pub fn sock_send(id: u64, ptr: u64, len: u64, ip: u32, port: u16) -> u64 {
+    let remote = IpAddress::Ipv4(Ipv4Address::from_octets(ip.to_be_bytes()));
+    let kind = {
+        let mut g = NET.lock();
+        let n = match g.as_mut() {
+            Some(n) => n,
+            None => return NET_ERR,
+        };
+        match get_entry(n, id) {
+            Some(e) if e.kind != 0 => e.kind,
+            _ => return NET_ERR,
+        }
+    };
+    match kind {
+        1 => {
+            let mut sent = 0u64;
+            loop {
+                let chunk = match crate::proc::uread_fill(
+                    ptr + sent,
+                    (len - sent).min(SEND_CHUNK) as usize,
+                ) {
+                    Some(c) => c,
+                    None => return NET_ERR,
+                };
+                let full = {
+                    let mut g = NET.lock();
+                    let n = match g.as_mut() {
+                        Some(n) => n,
+                        None => return NET_ERR,
+                    };
+                    let e = match get_entry(n, id) {
+                        Some(e) if e.kind == 1 => e,
+                        _ => return NET_ERR,
+                    };
+                    let sock = n.sockets.get_mut::<tcp::Socket>(e.h);
+                    if !sock.may_send() {
+                        return NET_ERR;
+                    }
+                    let k = match sock.send_slice(&chunk) {
+                        Ok(k) => k,
+                        Err(_) => 0,
+                    };
+                    sent += k as u64;
+                    net_poll(n);
+                    sent == len
+                };
+                if full {
+                    pump();
+                    return sent;
+                }
+                if !park_wait(id, 2, ptr + sent, len - sent, sent, len, 0, 0) {
+                    continue;
+                }
+                loop {
+                    crate::proc::schedule_switch();
+                }
+            }
+        }
+        2 => {
+            let data = match crate::proc::uread_fill(ptr, len as usize) {
+                Some(d) => d,
+                None => return NET_ERR,
+            };
+            let ok = {
+                let mut g = NET.lock();
+                let n = match g.as_mut() {
+                    Some(n) => n,
+                    None => return NET_ERR,
+                };
+                let e = match get_entry(n, id) {
+                    Some(e) if e.kind == 2 => e,
+                    _ => return NET_ERR,
+                };
+                let sock = n.sockets.get_mut::<udp::Socket>(e.h);
+                let sent = sock.send_slice(&data, (remote, port)).is_ok();
+                net_poll(n);
+                sent
+            };
+            pump();
+            if ok {
+                len
+            } else {
+                NET_ERR
+            }
+        }
+        _ => NET_ERR,
+    }
+}
+
+// returns bytes read, 0 on EOF, NET_ERR on timeout/error; for udp the
+// sender's endpoint is written back through ip_out/port_out so the caller
+// can reply. a task with nothing to read parks as State::BlockedNet and
+// the pump completes it, writing the data into the task's user buffer
+enum RecvStep {
+    Done(u64),
+    Data(Vec<u8>, Option<(u32, u16)>),
+    Wait,
+}
+
+pub fn sock_recv(id: u64, ptr: u64, cap: u64, ip_out: u64, port_out: u64) -> u64 {
+    loop {
+        let step = {
+            let mut g = NET.lock();
+            let n = match g.as_mut() {
+                Some(n) => n,
+                None => return NET_ERR,
+            };
+            net_poll(n);
+            let e = match get_entry(n, id) {
+                Some(e) if e.kind != 0 => e,
+                _ => return NET_ERR,
+            };
+            match e.kind {
+                1 => {
+                    let sock = n.sockets.get_mut::<tcp::Socket>(e.h);
+                    if !sock.may_recv() {
+                        RecvStep::Done(0)
+                    } else if sock.can_recv() {
+                        let mut tmp = alloc::vec![0u8; cap.min(RX_CHUNK) as usize];
+                        let k = sock.recv_slice(&mut tmp).unwrap_or(0);
+                        if k > 0 {
+                            RecvStep::Data(tmp[..k].to_vec(), None)
+                        } else {
+                            RecvStep::Wait
+                        }
+                    } else {
+                        RecvStep::Wait
+                    }
+                }
+                2 => {
+                    let sock = n.sockets.get_mut::<udp::Socket>(e.h);
+                    if !sock.is_open() {
+                        RecvStep::Wait
+                    } else {
+                        let mut tmp = alloc::vec![0u8; cap.min(RX_CHUNK) as usize];
+                        match sock.recv_slice(&mut tmp) {
+                            Ok((k, meta)) if k > 0 => {
+                                let ep = match meta.endpoint.addr {
+                                    IpAddress::Ipv4(v) => {
+                                        Some((u32::from_be_bytes(v.octets()), meta.endpoint.port))
+                                    }
+                                    _ => Some((0, 0)),
+                                };
+                                RecvStep::Data(tmp[..k].to_vec(), ep)
+                            }
+                            _ => RecvStep::Wait,
+                        }
+                    }
+                }
+                _ => RecvStep::Done(NET_ERR),
+            }
+        };
+        match step {
+            RecvStep::Done(r) => {
+                pump();
+                return r;
+            }
+            RecvStep::Data(data, ep) => {
+                if crate::proc::uwrite_fill(ptr, &data).is_none() {
+                    return NET_ERR;
+                }
+                if let Some((a, p)) = ep {
+                    if ip_out != 0 {
+                        let _ = crate::proc::uwrite_fill(ip_out, &a.to_be_bytes());
+                    }
+                    if port_out != 0 {
+                        let _ = crate::proc::uwrite_fill(port_out, &p.to_be_bytes());
+                    }
+                }
+                pump();
+                return data.len() as u64;
+            }
+            RecvStep::Wait => {
+                if !park_wait(id, 3, ptr, cap, 0, 0, ip_out, port_out) {
+                    continue;
+                }
+                loop {
+                    crate::proc::schedule_switch();
+                }
+            }
+        }
+    }
+}
+
+// register the current task as a waiter on socket id; false means the
+// socket turned actionable during registration, so the caller re-checks
+fn park_wait(
+    id: u64,
+    kind: u8,
+    ptr: u64,
+    cap: u64,
+    done: u64,
+    total: u64,
+    ip_out: u64,
+    port_out: u64,
+) -> bool {
+    let slot = match crate::proc::net_cur_slot() {
+        Some(s) => s,
+        None => return false,
+    };
+    crate::proc::net_block(slot, id, ptr, cap, done);
     let mut g = NET.lock();
     let n = match g.as_mut() {
         Some(n) => n,
         None => return false,
     };
-    let e = match get_entry(n, id) {
-        Some(e) if e.kind != 0 => e,
-        _ => return false,
-    };
     net_poll(n);
-    match e.kind {
-        1 => n.sockets.get::<tcp::Socket>(e.h).can_recv(),
-        2 => n.sockets.get::<udp::Socket>(e.h).can_recv(),
+    let w = NetWait {
+        tid: crate::proc::current_id_raw(),
+        slot,
+        sock: id,
+        kind,
+        deadline: now_ms() + NET_WAIT_MS,
+        total,
+        ip_out,
+        port_out,
+    };
+    n.waiters.retain(|x| x.tid != w.tid);
+    if wait_status(n, &w) != 0 {
+        drop(g);
+        crate::proc::net_unblock(slot);
+        return false;
+    }
+    n.waiters.push(w);
+    true
+}
+
+// 0 = keep waiting, 1 = actionable, 2 = deadline passed, 3 = socket gone
+fn wait_status(n: &NetState, w: &NetWait) -> u8 {
+    let e = match get_entry(n, w.sock) {
+        Some(e) if e.kind != 0 => e,
+        _ => return 3,
+    };
+    if now_ms() >= w.deadline {
+        return 2;
+    }
+    match (w.kind, e.kind) {
+        (1, 1) => {
+            let st = n.sockets.get::<tcp::Socket>(e.h).state();
+            if matches!(st, tcp::State::Established | tcp::State::Closed) {
+                1
+            } else {
+                0
+            }
+        }
+        (2, 1) => {
+            let sock = n.sockets.get::<tcp::Socket>(e.h);
+            if !sock.may_send() || sock.can_send() {
+                1
+            } else {
+                0
+            }
+        }
+        (3, 1) => {
+            let sock = n.sockets.get::<tcp::Socket>(e.h);
+            if sock.can_recv() || !sock.may_recv() {
+                1
+            } else {
+                0
+            }
+        }
+        (3, 2) => {
+            if n.sockets.get::<udp::Socket>(e.h).can_recv() {
+                1
+            } else {
+                0
+            }
+        }
+        _ => 3,
+    }
+}
+
+// drive one parked syscall forward: do the socket work on the parked
+// task's behalf, write the data into its user buffer and deliver the
+// result through proc::net_wake (pipe-style completion)
+fn complete_one() -> bool {
+    let (w, st) = {
+        let mut g = NET.lock();
+        let n = match g.as_mut() {
+            Some(n) => n,
+            None => return false,
+        };
+        net_poll(n);
+        let idx = match n.waiters.iter().position(|x| wait_status(n, x) != 0) {
+            Some(i) => i,
+            None => return false,
+        };
+        let st = wait_status(n, &n.waiters[idx]);
+        (n.waiters.remove(idx), st)
+    };
+    if st == 3 {
+        crate::proc::net_wake(w.slot, w.tid, NET_ERR);
+        return true;
+    }
+    if st == 2 {
+        match w.kind {
+            1 => {
+                let mut g = NET.lock();
+                if let Some(n) = g.as_mut() {
+                    if let Some(e) = get_entry(n, w.sock) {
+                        n.sockets.get_mut::<tcp::Socket>(e.h).abort();
+                    }
+                }
+            }
+            2 => {
+                if let Some((_, _, done)) = crate::proc::net_io(w.slot, w.tid) {
+                    crate::proc::net_wake(w.slot, w.tid, if done > 0 { done } else { NET_ERR });
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        crate::proc::net_wake(w.slot, w.tid, NET_ERR);
+        return true;
+    }
+    match w.kind {
+        1 => {
+            let est = {
+                let mut g = NET.lock();
+                let n = match g.as_mut() {
+                    Some(n) => n,
+                    None => return false,
+                };
+                let e = match get_entry(n, w.sock) {
+                    Some(e) if e.kind == 1 => e,
+                    _ => return false,
+                };
+                matches!(
+                    n.sockets.get::<tcp::Socket>(e.h).state(),
+                    tcp::State::Established
+                )
+            };
+            crate::proc::net_wake(w.slot, w.tid, if est { 0 } else { NET_ERR });
+            true
+        }
+        2 => {
+            let (ptr, cap, done) = match crate::proc::net_io(w.slot, w.tid) {
+                Some(v) => v,
+                None => return true,
+            };
+            let k = {
+                let mut g = NET.lock();
+                let n = match g.as_mut() {
+                    Some(n) => n,
+                    None => return false,
+                };
+                let e = match get_entry(n, w.sock) {
+                    Some(e) if e.kind == 1 => e,
+                    _ => return false,
+                };
+                let sock = n.sockets.get_mut::<tcp::Socket>(e.h);
+                if !sock.may_send() {
+                    crate::proc::net_wake(w.slot, w.tid, NET_ERR);
+                    return true;
+                }
+                let m = cap.min(SEND_CHUNK);
+                let chunk = match crate::proc::uread_fill_in(w.slot, ptr, m as usize) {
+                    Some(c) => c,
+                    None => {
+                        crate::proc::net_wake(w.slot, w.tid, NET_ERR);
+                        return true;
+                    }
+                };
+                let sent = match sock.send_slice(&chunk) {
+                    Ok(s) => s,
+                    Err(_) => 0,
+                };
+                net_poll(n);
+                sent
+            };
+            if done + (k as u64) >= w.total {
+                crate::proc::net_wake(w.slot, w.tid, done + k as u64);
+                return true;
+            }
+            if k == 0 {
+                let mut g = NET.lock();
+                if let Some(n) = g.as_mut() {
+                    n.waiters.push(w);
+                }
+                return true;
+            }
+            let total = done + k as u64;
+            crate::proc::net_io_set(w.slot, w.tid, ptr + k as u64, cap - k as u64, total);
+            let mut g = NET.lock();
+            if let Some(n) = g.as_mut() {
+                n.waiters.push(w);
+            }
+            true
+        }
+        3 => {
+            let (ptr, cap) = match crate::proc::net_io(w.slot, w.tid) {
+                Some((p, c, _)) => (p, c),
+                None => return true,
+            };
+            let (data, ep, eof) = {
+                let mut g = NET.lock();
+                let n = match g.as_mut() {
+                    Some(n) => n,
+                    None => return false,
+                };
+                let e = match get_entry(n, w.sock) {
+                    Some(e) if e.kind != 0 => e,
+                    _ => return false,
+                };
+                match e.kind {
+                    1 => {
+                        let sock = n.sockets.get_mut::<tcp::Socket>(e.h);
+                        if !sock.may_recv() {
+                            (Vec::new(), None, true)
+                        } else if sock.can_recv() {
+                            let mut tmp = alloc::vec![0u8; cap.min(RX_CHUNK) as usize];
+                            let k = sock.recv_slice(&mut tmp).unwrap_or(0);
+                            if k > 0 {
+                                (tmp[..k].to_vec(), None, false)
+                            } else {
+                                (Vec::new(), None, false)
+                            }
+                        } else {
+                            (Vec::new(), None, false)
+                        }
+                    }
+                    _ => {
+                        let sock = n.sockets.get_mut::<udp::Socket>(e.h);
+                        let mut tmp = alloc::vec![0u8; cap.min(RX_CHUNK) as usize];
+                        match sock.recv_slice(&mut tmp) {
+                            Ok((k, meta)) if k > 0 => {
+                                let ep = match meta.endpoint.addr {
+                                    IpAddress::Ipv4(v) => {
+                                        Some((u32::from_be_bytes(v.octets()), meta.endpoint.port))
+                                    }
+                                    _ => Some((0, 0)),
+                                };
+                                (tmp[..k].to_vec(), ep, false)
+                            }
+                            _ => (Vec::new(), None, false),
+                        }
+                    }
+                }
+            };
+            if !eof && data.is_empty() {
+                let mut g = NET.lock();
+                if let Some(n) = g.as_mut() {
+                    n.waiters.push(w);
+                }
+                return true;
+            }
+            let result = if eof {
+                0
+            } else if crate::proc::uwrite_fill_in(w.slot, ptr, &data).is_none() {
+                NET_ERR
+            } else {
+                if let Some((a, p)) = ep {
+                    if w.ip_out != 0 {
+                        let _ = crate::proc::uwrite_fill_in(w.slot, w.ip_out, &a.to_be_bytes());
+                    }
+                    if w.port_out != 0 {
+                        let _ = crate::proc::uwrite_fill_in(w.slot, w.port_out, &p.to_be_bytes());
+                    }
+                }
+                data.len() as u64
+            };
+            crate::proc::net_wake(w.slot, w.tid, result);
+            true
+        }
         _ => false,
     }
 }
 
-pub fn sock_send(id: u64, data: &[u8], ip: u32, port: u16) -> i64 {
-    let mut g = NET.lock();
-    let n = match g.as_mut() {
-        Some(n) => n,
-        None => return -1,
-    };
-    let e = match get_entry(n, id) {
-        Some(e) if e.kind != 0 => e,
-        _ => return -1,
-    };
-    let remote = IpAddress::Ipv4(Ipv4Address::from_octets(ip.to_be_bytes()));
-    let t0 = now_ms();
-    match e.kind {
-        1 => {
-            let mut sent = 0usize;
-            let mut polls = 0u64;
-            loop {
-                let sock = n.sockets.get_mut::<tcp::Socket>(e.h);
-                if !sock.can_send() {
-                    return -1;
-                }
-                match sock.send_slice(&data[sent..]) {
-                    Ok(k) if k > 0 => sent += k,
-                    _ => {}
-                }
-                net_poll(n);
-                polls += 1;
-                if sent == data.len() {
-                    return sent as i64;
-                }
-                if polls > 8000 {
-                    log!("net: send spin cap");
-                    return -1;
-                }
-            }
+// complete every actionable waiter; the scheduler idle path calls this
+// after each poll round, socket syscalls after their own poll
+pub fn pump() {
+    for _ in 0..64 {
+        if !complete_one() {
+            break;
         }
-        2 => {
-            let sock = n.sockets.get_mut::<udp::Socket>(e.h);
-            match sock.send_slice(data, (remote, port)) {
-                Ok(()) => {
-                    net_poll(n);
-                    log!("net: udp queued tx={}", n.dev.tx_count);
-                    data.len() as i64
-                }
-                Err(_) => {
-                    log!("net: udp send err");
-                    -1
-                }
-            }
-        }
-        _ => -1,
-    }
-}
-
-// returns bytes read, 0 on EOF, -1 on timeout/error. for udp, the
-// sender's endpoint is written back through src (ip big-endian packed +
-// port) so the caller can reply
-pub fn sock_recv(id: u64, buf: &mut [u8], src: Option<(&mut u32, &mut u16)>) -> i64 {
-    let mut g = NET.lock();
-    let n = match g.as_mut() {
-        Some(n) => n,
-        None => return -1,
-    };
-    let e = match get_entry(n, id) {
-        Some(e) if e.kind != 0 => e,
-        _ => return -1,
-    };
-    let t0 = now_ms();
-    let mut iters = 0u64;
-    loop {
-        net_poll(n);
-        iters += 1;
-        match e.kind {
-            1 => {
-                let sock = n.sockets.get_mut::<tcp::Socket>(e.h);
-                if !sock.may_recv() {
-                    return 0; // eof / closed
-                }
-                if sock.can_recv() {
-                    return match sock.recv_slice(buf) {
-                        Ok(k) => k as i64,
-                        Err(_) => -1,
-                    };
-                }
-            }
-            2 => {
-                let sock = n.sockets.get_mut::<udp::Socket>(e.h);
-                if sock.is_open() {
-                    let got = match sock.recv_slice(buf) {
-                        Ok((k, meta)) => {
-                            let (a, p) = match meta.endpoint.addr {
-                                IpAddress::Ipv4(v) => {
-                                    (u32::from_be_bytes(v.octets()), meta.endpoint.port)
-                                }
-                                _ => (0, 0),
-                            };
-                            Some((k, a, p))
-                        }
-                        Err(_) => None,
-                    };
-                    if let Some((k, a, p)) = got {
-                        if let Some((ip, port)) = src {
-                            *ip = a;
-                            *port = p;
-                        }
-                        return k as i64;
-                    }
-                }
-            }
-            _ => return -1,
-        }
-        if iters > 8000 {
-            log!("net: recv spin cap");
-            return -1;
-        }
-        core::hint::spin_loop();
     }
 }

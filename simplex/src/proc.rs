@@ -114,6 +114,7 @@ enum State {
     BlockedSem(u64),
     BlockedMutex(u64),
     BlockedCv(u64),
+    BlockedNet(u64),
     Sleeping(u64),
     Stopped,
     Done(u64),
@@ -517,6 +518,7 @@ pub fn state_name(s: &State) -> &'static str {
         State::BlockedSem(_) => "blocked-sem",
         State::BlockedMutex(_) => "blocked-mutex",
         State::BlockedCv(_) => "blocked-cv",
+        State::BlockedNet(_) => "blocked-net",
         State::Sleeping(_) => "sleeping",
         State::Stopped => "stopped",
         State::Done(_) => "done",
@@ -528,7 +530,7 @@ fn state_payload(s: &State) -> u64 {
         State::Ready | State::BlockedKey | State::Stopped => 0,
         State::BlockedOn(x) | State::BlockedPipeR(x) | State::BlockedPipeW(x)
         | State::BlockedSem(x) | State::BlockedMutex(x) | State::BlockedCv(x)
-        | State::Sleeping(x) | State::Done(x) => *x,
+        | State::BlockedNet(x) | State::Sleeping(x) | State::Done(x) => *x,
     }
 }
 
@@ -727,6 +729,7 @@ pub fn schedule_switch() {
                 }
                 if s.current[cpu_id()].is_none() {
                     drop(s);
+                    crate::net::pump();
                     crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
                     return;
                 }
@@ -739,6 +742,7 @@ pub fn schedule_switch() {
                 let rsp = ftask::idle_rsp(cpu_id());
                 frame::set_kernel_stack(VirtAddr::new(rsp));
                 drop(s);
+                crate::net::pump();
                 crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
                 if !prev_fpu.is_null() {
                     frame::fpu_save(prev_fpu);
@@ -1108,6 +1112,7 @@ fn wake_sig_locked(s: &mut Scheduler, slot: usize, sig: u64) {
             | State::BlockedSem(_)
             | State::BlockedMutex(_)
             | State::BlockedCv(_)
+            | State::BlockedNet(_)
             | State::BlockedOn(_)
     );
     if !blocked {
@@ -1418,6 +1423,14 @@ pub fn wake_sleepers(now: u64) {
     }
 }
 
+pub fn sig_pending() -> bool {
+    let mut s = SCHED.lock();
+    match s.current[cpu_id()] {
+        Some(i) => s.tasks[i as usize].pending & !s.tasks[i as usize].sigmask != 0,
+        None => false,
+    }
+}
+
 fn sleep_chunk(ms: u64) {
     let deadline = crate::dev::legacy::uptime_ms() + ms;
     {
@@ -1507,14 +1520,7 @@ pub fn sys_poll(ptr: u64, nfds: u64, timeout_ms: u64) -> u64 {
         let now = crate::dev::legacy::uptime_ms();
         let chunk = deadline.saturating_sub(now).min(10).max(1);
         sleep_chunk(chunk);
-        let intr = {
-            let mut s = SCHED.lock();
-            match s.current[cpu_id()] {
-                Some(i) => s.tasks[i as usize].pending & !s.tasks[i as usize].sigmask != 0,
-                None => false,
-            }
-        };
-        if intr {
+        if sig_pending() {
             return err(EINTR);
         }
     }
@@ -2893,6 +2899,77 @@ pub fn yield_now() {
     set_rax(rsp, 0);
     drop(s);
     schedule_switch();
+}
+
+// helpers for net.rs socket parking: a parked syscall resumes at its
+// syscall-entry frame, so the waker delivers the result through set_rax
+// the same way pipe readers and writers are completed
+
+pub fn net_cur_slot() -> Option<usize> {
+    let s = SCHED.lock();
+    s.current[cpu_id()].map(|v| v as usize)
+}
+
+pub fn net_block(slot: usize, sock: u64, ptr: u64, cap: u64, done: u64) -> bool {
+    let mut s = SCHED.lock();
+    if s.current[cpu_id()] != Some(slot as u64) {
+        return false;
+    }
+    match s.tasks.get_mut(slot) {
+        Some(t) => {
+            t.io_ptr = ptr;
+            t.io_cap = cap;
+            t.io_done = done;
+            t.state = State::BlockedNet(sock);
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn net_unblock(slot: usize) {
+    let mut s = SCHED.lock();
+    if let Some(t) = s.tasks.get_mut(slot) {
+        if matches!(t.state, State::BlockedNet(_)) {
+            t.state = State::Ready;
+        }
+    }
+}
+
+pub fn net_wake(slot: usize, tid: u64, result: u64) -> bool {
+    let mut s = SCHED.lock();
+    let hit = match s.tasks.get(slot) {
+        Some(t) if t.id == tid && matches!(t.state, State::BlockedNet(_)) => {
+            let rsp = t.saved_rsp;
+            set_rax(rsp, result);
+            true
+        }
+        _ => false,
+    };
+    if hit {
+        s.tasks[slot].state = State::Ready;
+        s.ready.push_back(slot as u64);
+    }
+    hit
+}
+
+pub fn net_io(slot: usize, tid: u64) -> Option<(u64, u64, u64)> {
+    let s = SCHED.lock();
+    match s.tasks.get(slot) {
+        Some(t) if t.id == tid => Some((t.io_ptr, t.io_cap, t.io_done)),
+        _ => None,
+    }
+}
+
+pub fn net_io_set(slot: usize, tid: u64, ptr: u64, cap: u64, done: u64) {
+    let mut s = SCHED.lock();
+    if let Some(t) = s.tasks.get_mut(slot) {
+        if t.id == tid {
+            t.io_ptr = ptr;
+            t.io_cap = cap;
+            t.io_done = done;
+        }
+    }
 }
 
 fn stop_current() -> ! {

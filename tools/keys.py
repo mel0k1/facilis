@@ -86,7 +86,7 @@ time.sleep(3)
 type_keys(s, list("hi there") + ["ret"])
 wait_prompt(120, start)
 
-for cmd in ["csig", "crash", "crashgp", "adv", "csgv", "cill"]:
+for cmd in ["csig", "nettest", "crash", "crashgp", "adv", "csgv", "cill"]:
     run(cmd)
 
 # spin loops forever; interrupt it with ^C
