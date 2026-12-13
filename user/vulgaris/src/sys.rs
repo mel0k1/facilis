@@ -45,6 +45,10 @@ pub const SYS_RMDIR: u64 = 84;
 pub const SYS_LINK: u64 = 86;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_BRK: u64 = 12;
+pub const SYS_SOCKET: u64 = 41;
+pub const SYS_CONNECT: u64 = 42;
+pub const SYS_SENDTO: u64 = 43;
+pub const SYS_RECVFROM: u64 = 44;
 
 pub const FABI: u64 = 4096;
 pub const F_SPAWN: u64 = FABI;
@@ -446,6 +450,42 @@ pub fn link(old: &[u8], new: &[u8]) -> u64 {
         (Some(o), Some(n)) => sys6(SYS_LINK, o.as_ptr() as u64, n.as_ptr() as u64, 0, 0, 0, 0),
         _ => u64::MAX,
     }
+}
+
+// sockets: kind 1 = TCP, 2 = UDP (port = udp bind port, 0 = ephemeral);
+// returns a socket fd
+pub fn socket(kind: u64, port: u64) -> u64 {
+    sys3(SYS_SOCKET, kind, port, 0)
+}
+
+pub fn connect(fd: u64, ip: u32, port: u16) -> u64 {
+    sys3(SYS_CONNECT, fd, ip as u64, port as u64)
+}
+
+pub fn sendto(fd: u64, data: &[u8], ip: u32, port: u16) -> u64 {
+    sys6(
+        SYS_SENDTO,
+        fd,
+        data.as_ptr() as u64,
+        data.len() as u64,
+        ip as u64,
+        port as u64,
+        0,
+    )
+}
+
+// buf gets the datagram, aux[0..4] the sender ip (big-endian packed),
+// aux[4..6] the sender port (big-endian)
+pub fn recvfrom(fd: u64, buf: &mut [u8], aux: &mut [u8; 6]) -> u64 {
+    sys6(
+        SYS_RECVFROM,
+        fd,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        aux.as_mut_ptr() as u64,
+        (&aux[4] as *const u8 as u64),
+        0,
+    )
 }
 
 pub fn rename(old: &[u8], new: &[u8]) -> u64 {

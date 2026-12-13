@@ -13,6 +13,7 @@ mod frame;
 mod fs;
 #[forbid(unsafe_code)]
 mod proc;
+mod net;
 #[forbid(unsafe_code)]
 mod syscall;
 
@@ -64,6 +65,7 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
     }
     frame::mem::heap_init();
     frame::mem::frames_bitmap_init();
+    frame::mem::reserve_page_tables();
     frame::flush_global_tlb();
     log!("heap ready");
     dev::legacy::init();
@@ -77,6 +79,9 @@ extern "C" fn kernel_run(boot_info: &'static mut BootInfo) -> ! {
         }
     } else {
         log!("ata: no drive, only embedded programs");
+    }
+    if crate::net::init() {
+        log!("net ready");
     }
     proc::boot();
 }

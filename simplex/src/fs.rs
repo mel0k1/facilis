@@ -120,6 +120,15 @@ impl PseudoFile for Dentry {
     }
 }
 
+struct Net;
+impl PseudoFile for Net {
+    fn generate(&self) -> Vec<u8> {
+        let (rx, tx, socks) = crate::net::stats();
+        alloc::format!("net rx {} tx {} socks {}
+", rx, tx, socks).into_bytes()
+    }
+}
+
 struct Null;
 impl PseudoFile for Null {
     fn generate(&self) -> Vec<u8> {
@@ -1159,6 +1168,7 @@ pub fn mount_pseudo_boot() {
                 ("version", Box::new(Version)),
                 ("tasks", Box::new(Tasks)),
                 ("dentry", Box::new(Dentry)),
+                ("net", Box::new(Net)),
             ],
         );
         PSEUDO.lock().push(Box::new(ProcStatusStub));

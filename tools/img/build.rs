@@ -53,10 +53,25 @@ fn main() {
     );
     let kernel = PathBuf::from(env::var_os("IMG_KERNEL").expect("IMG_KERNEL not set"));
     let out = PathBuf::from(env::var_os("IMG_OUT").expect("IMG_OUT not set"));
-    bootloader::DiskImageBuilder::new(kernel)
+    bootloader::DiskImageBuilder::new(kernel.clone())
         .create_bios_image(&out)
         .expect("failed to create bios image");
+    let bios = fs::read(&out).expect("read bios image");
+    fs::write(&out, patch_fs(bios)).expect("write image");
+    if let Some(uefi_out) = env::var_os("IMG_UEFI_OUT") {
+        let uefi_out = PathBuf::from(uefi_out);
+        bootloader::DiskImageBuilder::new(kernel)
+            .create_uefi_image(&uefi_out)
+            .expect("failed to create uefi image");
+        let uefi = fs::read(&uefi_out).expect("read uefi image");
+        fs::write(&uefi_out, patch_fs(uefi)).expect("write uefi image");
+    }
+}
 
+// lay the FCFSv3 filesystem over a bootloader disk image. the FS lives at
+// LBA 8192 (byte 4MiB), which must stay clear of the bootloader payload -
+// the kernel is stripped before imaging for exactly this reason
+fn patch_fs(base: Vec<u8>) -> Vec<u8> {
     let embed = PathBuf::from(env::var_os("IMG_EMBED_DIR").expect("IMG_EMBED_DIR not set"));
     let mut names: Vec<String> = fs::read_dir(&embed)
         .expect("embed dir missing")
@@ -102,8 +117,10 @@ fn main() {
     let bin_c = alloc_clusters(&mut fat, &mut cursor, bin_chunks);
     let etc_c = alloc_clusters(&mut fat, &mut cursor, 1);
 
-    let mut img = vec![0u8; IMG_SIZE.max((DATA_START + cursor as u64) * SECTOR) as usize];
-    fs::read(&out).expect("read bios image").into_iter().enumerate().for_each(|(i, b)| img[i] = b);
+    let mut img = vec![0u8; IMG_SIZE
+        .max((DATA_START + cursor as u64) * SECTOR)
+        .max(base.len() as u64) as usize];
+    base.into_iter().enumerate().for_each(|(i, b)| img[i] = b);
 
     for f in bin_files.iter().chain(core::iter::once(&motd)) {
         let off = ((DATA_START + f.start as u64) * SECTOR) as usize;
@@ -140,10 +157,10 @@ fn main() {
     img[sb + 20..sb + 24].copy_from_slice(&(DATA_START as u32).to_le_bytes());
     img[sb + 24..sb + 28].copy_from_slice(&(JOURNAL_LBA as u32).to_le_bytes());
 
-    fs::write(&out, &img).expect("write image");
     println!(
         "cargo:warning=fs: {} files in bin/, {} clusters used",
         bin_files.len(),
         cursor
     );
+    img
 }

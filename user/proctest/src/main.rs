@@ -66,6 +66,11 @@ pub extern "C" fn _start() -> ! {
         fail("dentry");
     }
     puts("proctest: dentry ok\n");
+    let n = read_all(b"/proc/net", &mut buf);
+    if !contains(&buf[..n], b"net") {
+        fail("net");
+    }
+    puts("proctest: net ok\n");
     let fd = open(b"/dev/null", WR);
     if fd == u64::MAX {
         fail("null open");

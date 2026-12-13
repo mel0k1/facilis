@@ -22,6 +22,8 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | процессы | fork CoW (PTE bit 9, refcount кадров), spawn с argv/envp и пайпами, зомби до wait, группы и сессии |
 | память | bitmap кадров с refcount, brk, mmap: anon/file/shared, ленивые anon-страницы и ELF-сегменты по фолту, рост стека до 2 МиБ, mprotect, munmap |
 | файлы | FCFSv3 за VFS-слоем: суперблоки в реестре SUPERBLOCKS, узлы ссылаются на свой sb, драйвер-том (trait Volume) - FatVolume (FCFSv3 на ATA) и RamVolume (куча без блочного устройства, rammount); форматная логика общая (vol_*), shared-кеш и журнал под интерфейсом общие для всех томов; dentry-кеш (parent, name) с генерацией-инвалидацией и /proc/dentry |
+| сеть | e1000 (PCI-скан, polling, без IRQ) + smoltcp (ARP/IPv4/UDP/TCP), сокеты как fd (SYS_SOCKET/CONNECT/SENDTO/RECVFROM, fdinfo kind=5, poll, закрытие на exit); DMA-пул - второй аллокатор buddy_system_allocator над непрерывным блоком фреймов (32+32 дескриптора, 2КБ буферы), регистры через bitflags; статус в /proc/net; TCP echo через slirp проверен, UDP-сервер через hostfwd в работе |
+| boot | BIOS (bootloader 0.11) и UEFI - тот же образ через create_uefi_image + OVMF; build/facilis-uefi.img собирается рядом; фреймы действующих таблиц страниц резервируются при старте (под UEFI их память карта отдаёт как свободную) |
 | монтирование | до трёх устройств, mount поверх непустого каталога с тенью, EBUSY на открытых fd |
 | кэш | write-back, 128 секторов, LRU, сброс по возрасту, fsync, одношаговый журнал с реплеем |
 | пайпы | буфер 4096, FIFO ждущих, eof по счётчику писателей, named FIFO через mknod |
@@ -163,8 +165,10 @@ build.sh        сборка всего и образа
 
 Ближайшее:
 
-- Сетевой стек: драйвер NIC (virtio-net/e1000), ARP/IP/UDP снизу вверх, сокеты как ещё один тип файловых дескрипторов поверх существующих прав.
+- Добить сетевой прогон до 100%: TCP-echo через slirp проходил, но при длинных syscall-спинах (UDP-сервер ждёт пакет) ядро перезапускает syscall заново - нужны нормальные sleep/wake для сетевых ожиданий; паттерны net-тестов войдут в сюиту, когда он стабилен.
+- UEFI-прогон в CI: образ собирается и грузится до шелла с OVMF локально, в CI добавить шаг с OVMF.
 
 Дальше:
 
-- UEFI вместо BIOS: gop вместо vbe, таблицы EFI вместо memory-map из прерываний, уход от 16-битной стадии DiskImageBuilder.
+- Аппаратные прерывания NIC (сейчас polling), TCP через hostfwd, ICMP.
+- Собственная UEFI-стадия вместо DiskImageBuilder.

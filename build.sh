@@ -7,7 +7,7 @@ IMAGE=$ROOT/build/facilis.img
 (cd user && RUSTFLAGS="-C relocation-model=static -C link-arg=-T$PWD/link.ld" cargo build --release --target "$PWD/x86_64-facilis.json")
 mkdir -p simplex/embed
 rm -f simplex/embed/*
-for prog in init fetch hello clock shell gen sum fdump probe ls cat mkfile counter race zap zapkill cv cvwaiter noop pw lnk mux muxchild slots crash crashgp adv advchild heap smash err spin sigok iov fuzz forktest pipeq mount rammount sigrestart wpfork proctest memmap pgrp ttin rt umnt sigmask shm stp proc fifo mmapf poll sgrow; do
+for prog in init fetch hello clock shell gen sum fdump probe ls cat mkfile counter race zap zapkill cv cvwaiter noop pw lnk mux muxchild slots crash crashgp adv advchild heap smash err spin sigok iov fuzz forktest pipeq mount rammount nettest sigrestart wpfork proctest memmap pgrp ttin rt umnt sigmask shm stp proc fifo mmapf poll sgrow; do
     cp user/target/x86_64-facilis/release/$prog simplex/embed/$prog
 done
 CW=$ROOT/user/target/x86_64-facilis/release/libvulgaris.a
@@ -34,7 +34,7 @@ strip --strip-debug -o "$ROOT/target/x86_64-simplex/simplex-strip" "$KERNEL"
 KERNEL=$ROOT/target/x86_64-simplex/simplex-strip
 img() {
     rm -rf tools/img/target
-    (cd tools/img && IMG_KERNEL="$KERNEL" IMG_KERNEL_MTIME="X$RANDOM" IMG_EMBED_DIR="$ROOT/simplex/embed" IMG_OUT="$IMAGE" cargo build --release)
+    (cd tools/img && IMG_KERNEL="$KERNEL" IMG_KERNEL_MTIME="X$RANDOM" IMG_EMBED_DIR="$ROOT/simplex/embed" IMG_OUT="$IMAGE" IMG_UEFI_OUT="$ROOT/build/facilis-uefi.img" cargo build --release)
 }
 img || (sleep 3 && img) || (sleep 5 && img)
 cargo build --release --quiet -p mkdata

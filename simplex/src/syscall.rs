@@ -86,6 +86,11 @@ const F_MSYNC: u64 = FABI + 40;
 const F_CV_WAITERS: u64 = FABI + 41;
 const F_RAMMOUNT: u64 = FABI + 42;
 
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_SENDTO: u64 = 43;
+const SYS_RECVFROM: u64 = 44;
+
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
@@ -135,6 +140,10 @@ pub extern "sysv64" fn syscall_dispatch(
         SYS_GETPID => proc::current_id(),
         SYS_EXIT => proc::exit_current(a1),
         SYS_RENAME => sys_rename(a1, a2),
+        SYS_SOCKET => sys_socket(a1, a2),
+        SYS_CONNECT => sys_connect(a1, a2, a3),
+        SYS_SENDTO => sys_sendto(a1, a2, a3, a4, a5),
+        SYS_RECVFROM => sys_recvfrom(a1, a2, a3, a4, a5),
         SYS_MKDIR => sys_mkdir(a1),
         SYS_RMDIR => sys_rmdir(a1),
         SYS_LINK => sys_link(a1, a2),
@@ -608,6 +617,91 @@ fn sys_rammount(ptr: u64, len: u64) -> u64 {
         0
     } else {
         ERR
+    }
+}
+
+// network sockets: kind 1 = TCP, 2 = UDP (a2 = udp bind port, 0 =
+// ephemeral); success returns a socket fd
+fn sys_socket(kind: u64, port: u64) -> u64 {
+    crate::log!("net: sys_socket kind={} port={}", kind, port);
+    let id = crate::net::socket_open(kind, port as u16);
+    if id < 0 {
+        return ERR;
+    }
+    proc::socket_fd(id as u64)
+}
+
+fn sys_connect(fd: u64, ip: u64, port: u64) -> u64 {
+    crate::log!(
+        "net: sys_connect fd={} ip={:#x} port={} pid={}",
+        fd,
+        ip,
+        port,
+        proc::current_id()
+    );
+    let id = match proc::fd_socket(fd) {
+        Some(i) => i,
+        None => return ERR,
+    };
+    if ip > 0xFFFF_FFFF || port == 0 || port > 0xFFFF {
+        return ERR;
+    }
+    match crate::net::sock_connect(id, ip as u32, port as u16) {
+        0 => 0,
+        _ => ERR,
+    }
+}
+
+fn sys_sendto(fd: u64, ptr: u64, len: u64, ip: u64, port: u64) -> u64 {
+    crate::log!("net: sys_sendto fd={} len={} ip={:#x} port={}", fd, len, ip, port);
+    if ptr == 0 || len == 0 || len > MAX_IO {
+        return ERR;
+    }
+    let data = match proc::uread_fill(ptr, len as usize) {
+        Some(d) => d,
+        None => return ERR,
+    };
+    let id = match proc::fd_socket(fd) {
+        Some(i) => i,
+        None => return ERR,
+    };
+    if ip > 0xFFFF_FFFF || port == 0 || port > 0xFFFF {
+        return ERR;
+    }
+    match crate::net::sock_send(id, &data, ip as u32, port as u16) {
+        n if n >= 0 => n as u64,
+        _ => ERR,
+    }
+}
+
+fn sys_recvfrom(fd: u64, ptr: u64, len: u64, ip_out: u64, port_out: u64) -> u64 {
+    crate::log!("net: sys_recvfrom fd={} len={}", fd, len);
+    if ptr == 0 || len == 0 || len > MAX_IO {
+        return ERR;
+    }
+    let id = match proc::fd_socket(fd) {
+        Some(i) => i,
+        None => return ERR,
+    };
+    let mut buf = alloc::vec![0u8; len as usize];
+    let mut src_ip = 0u32;
+    let mut src_port = 0u16;
+    match crate::net::sock_recv(id, &mut buf, Some((&mut src_ip, &mut src_port))) {
+        0 => 0,
+        n if n > 0 => {
+            let k = proc::uwrite_fill(ptr, &buf[..n as usize]);
+            if ip_out != 0 {
+                let _ = proc::uwrite_fill(ip_out, &src_ip.to_be_bytes());
+            }
+            if port_out != 0 {
+                let _ = proc::uwrite_fill(port_out, &src_port.to_be_bytes());
+            }
+            match k {
+                Some(v) => v as u64,
+                None => ERR,
+            }
+        }
+        _ => ERR,
     }
 }
 

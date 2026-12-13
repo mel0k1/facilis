@@ -17,6 +17,14 @@ pub fn outw(p: u16, v: u16) {
     unsafe { Port::<u16>::new(p).write(v) }
 }
 
+pub fn inl(p: u16) -> u32 {
+    unsafe { Port::<u32>::new(p).read() }
+}
+
+pub fn outl(p: u16, v: u32) {
+    unsafe { Port::<u32>::new(p).write(v) }
+}
+
 pub fn uart_init() -> SerialPort {
     let mut p = unsafe { SerialPort::new(0x3F8) };
     p.init();

@@ -167,6 +167,60 @@ impl Frames {
         }
     }
 
+    // physically contiguous block of frames for DMA buffers (NIC rings and
+    // packet buffers must not straddle a physical page boundary)
+    pub fn alloc_contig(&mut self, count: u64) -> Option<u64> {
+        if count == 0 {
+            return None;
+        }
+        let want = count * 4096;
+        if self.mode == AllocMode::Bump {
+            if self.bump_next + want <= self.bump_end {
+                let base = self.bump_next;
+                self.bump_next += want;
+                return Some(base);
+            }
+            self.refill();
+            if self.bump_next + want <= self.bump_end {
+                let base = self.bump_next;
+                self.bump_next += want;
+                return Some(base);
+            }
+            return None;
+        }
+        let total = self.bitmap.len() * 64;
+        let need = count as usize;
+        let mut run = 0usize;
+        let mut start = 0usize;
+        let mut idx = 0usize;
+        while idx < total {
+            let used = self.bitmap[idx / 64] >> (idx % 64) & 1 == 1;
+            if !used {
+                if run == 0 {
+                    start = idx;
+                }
+                run += 1;
+                if run == need {
+                    for i in 0..need {
+                        let i2 = start + i;
+                        self.bitmap[i2 / 64] |= 1u64 << (i2 % 64);
+                        self.mark_refs(i2 as u64);
+                    }
+                    self.used_frames += need as u64;
+                    self.free_frames -= need as u64;
+                    self.hint = (start / 64) % self.bitmap.len();
+                    // frame index -> physical address, same contract as the
+                    // bump path
+                    return Some(start as u64 * 4096);
+                }
+            } else {
+                run = 0;
+            }
+            idx += 1;
+        }
+        None
+    }
+
     pub fn release(&mut self, frame: PhysFrame<Size4KiB>) {
         if self.mode != AllocMode::Bitmap {
             return;
@@ -279,6 +333,53 @@ pub fn reserve_frames(start: u64, count: u64) {
 
 pub fn frames_bitmap_init() {
     FRAMES.lock().init_bitmap();
+}
+
+// mark every frame currently backing a page table in the active root as
+// allocated. under UEFI the bootloader's tables live in memory the frame
+// map reports as free: reusing them (for DMA buffers, user frames, ...)
+// silently corrupts kernel address space. the BIOS path hides this because
+// its tables land in a reserved region.
+pub fn reserve_page_tables() {
+    let (p4, _) = Cr3::read();
+    let mut marked = 0u64;
+    {
+        let mut fa = FRAMES.lock();
+        fa.reserve(p4.start_address().as_u64(), 1);
+        marked += 1;
+        // low legacy page: AP startup trampoline and real-mode leftovers
+        fa.reserve(0, 256);
+        let p4t = tables::ptable(p4.start_address());
+        for i in 0..512 {
+            let e = &p4t[i];
+            if !present(e) {
+                continue;
+            }
+            let p3a = e.addr().as_u64();
+            fa.reserve(p3a, 1);
+            marked += 1;
+            let p3t = tables::ptable(PhysAddr::new(p3a));
+            for j in 0..512 {
+                let e3 = &p3t[j];
+                if !present(e3) || e3.flags().contains(PageTableFlags::HUGE_PAGE) {
+                    continue;
+                }
+                let p2a = e3.addr().as_u64();
+                fa.reserve(p2a, 1);
+                marked += 1;
+                let p2t = tables::ptable(PhysAddr::new(p2a));
+                for k in 0..512 {
+                    let e2 = &p2t[k];
+                    if !present(e2) || e2.flags().contains(PageTableFlags::HUGE_PAGE) {
+                        continue;
+                    }
+                    fa.reserve(e2.addr().as_u64(), 1);
+                    marked += 1;
+                }
+            }
+        }
+    }
+    crate::log!("ptables: {} table frames reserved", marked);
 }
 
 pub fn alloc_frame() -> Option<PhysFrame<Size4KiB>> {

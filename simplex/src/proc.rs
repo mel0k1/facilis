@@ -126,6 +126,7 @@ enum FdKind {
     Console,
     Pipe(u64),
     File(usize),
+    Socket(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -298,6 +299,33 @@ fn open_proc_status(pid: u64) -> u64 {
     s.tasks[id as usize].fds[fd as usize] =
         FdEntry { kind: FdKind::File(node), rights, offset: 0 };
     fd
+}
+
+// allocate an fd for a freshly created socket (id from net::socket_open)
+pub fn socket_fd(id: u64) -> u64 {
+    let mut s = SCHED.lock();
+    let slot = match s.current[cpu_id()] {
+        Some(i) => i,
+        None => return err(EBADF),
+    };
+    let fd = s.tasks[slot as usize].alloc_fd();
+    s.tasks[slot as usize].fds[fd as usize] = FdEntry {
+        kind: FdKind::Socket(id),
+        rights: FD_READ | FD_WRITE,
+        offset: 0,
+    };
+    fd
+}
+
+// the socket id behind an fd, if it is one
+pub fn fd_socket(fd: u64) -> Option<u64> {
+    let s = SCHED.lock();
+    let id = s.current[cpu_id()]?;
+    let e = s.tasks[id as usize].fds.get(fd as usize)?;
+    match e.kind {
+        FdKind::Socket(x) => Some(x),
+        _ => None,
+    }
 }
 
 pub fn fifo_open_reset(h: u64) {
@@ -1438,6 +1466,7 @@ fn fd_ready(fd: u64) -> bool {
             }
         }
         FdKind::File(_) => true,
+        FdKind::Socket(id) => crate::net::sock_ready(id),
         FdKind::Closed => false,
     }
 }
@@ -1754,6 +1783,7 @@ pub fn fd_info(fd: u64) -> u64 {
             FdKind::Console => 2 | ((e.rights as u64) << 8),
             FdKind::Pipe(h) => 3 | ((e.rights as u64) << 8) | (h << 16),
             FdKind::File(node) => 4 | ((e.rights as u64) << 8) | ((node as u64) << 16),
+            FdKind::Socket(id) => 5 | ((e.rights as u64) << 8) | (id << 16),
         },
         None => err(EBADF),
     }
@@ -2110,7 +2140,7 @@ fn pipe_writer_gone_locked(s: &mut Scheduler, h: u64) {
 }
 
 pub fn fd_close(fd: u64) -> u64 {
-    let closed_node = {
+    let (closed_node, closed_sock) = {
         let mut s = SCHED.lock();
         let id = match s.current[cpu_id()] {
             Some(i) => i,
@@ -2132,13 +2162,20 @@ pub fn fd_close(fd: u64) -> u64 {
             FdKind::File(n) => Some(n),
             _ => None,
         };
+        let sock = match e.kind {
+            FdKind::Socket(id) => Some(id),
+            _ => None,
+        };
         s.tasks[id as usize].fds[fd as usize] = FdEntry::closed();
-        node
+        (node, sock)
     };
     if let Some(node) = closed_node {
         if fd_count_on(node) == 0 {
             crate::fs::on_last_close(node);
         }
+    }
+    if let Some(sid) = closed_sock {
+        crate::net::sock_close(sid);
     }
     0
 }
@@ -2869,7 +2906,7 @@ fn stop_current() -> ! {
 }
 
 pub fn exit_current(code: u64) -> ! {
-    let (file_nodes, dead_cr3, chld) = {
+    let (file_nodes, sock_ids, dead_cr3, chld) = {
     let mut s = SCHED.lock();
     let cur = s.current[cpu_id()].expect("no current task");
     let pid = s.tasks[cur as usize].id;
@@ -2887,8 +2924,19 @@ pub fn exit_current(code: u64) -> ! {
                 _ => None,
             })
             .collect();
+        let sock_ids: Vec<u64> = s.tasks[cur as usize]
+            .fds
+            .iter()
+            .filter_map(|e| match e.kind {
+                FdKind::Socket(id) => Some(id),
+                _ => None,
+            })
+            .collect();
         for fd in 0..s.tasks[cur as usize].fds.len() {
-            if matches!(s.tasks[cur as usize].fds[fd].kind, FdKind::File(_)) {
+            if matches!(
+                s.tasks[cur as usize].fds[fd].kind,
+                FdKind::File(_) | FdKind::Socket(_)
+            ) {
                 s.tasks[cur as usize].fds[fd] = FdEntry::closed();
             }
         }
@@ -2927,7 +2975,7 @@ pub fn exit_current(code: u64) -> ! {
                 s.free_slots.push(cur as usize);
             }
         }
-        (file_nodes, s.tasks[cur as usize].cr3, (chld, chld_parent))
+        (file_nodes, sock_ids, s.tasks[cur as usize].cr3, (chld, chld_parent))
     };
     if chld.1 != 0 && chld.0 {
         sig_send(chld.1, SIGCHLD);
@@ -2936,6 +2984,9 @@ pub fn exit_current(code: u64) -> ! {
         if fd_count_on(node) == 0 {
             crate::fs::on_last_close(node);
         }
+    }
+    for sid in sock_ids {
+        crate::net::sock_close(sid);
     }
     x86_64::instructions::interrupts::disable();
     crate::frame::mem::destroy_space(dead_cr3);
