@@ -141,7 +141,7 @@ pub fn raw6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u
     let ret;
     unsafe {
         asm!(
-            "int 0x80",
+            "syscall",
             inlateout("rax") num => ret,
             in("rdi") a1,
             in("rsi") a2,
@@ -161,7 +161,7 @@ fn sys6(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
     let ret;
     unsafe {
         asm!(
-            "int 0x80",
+            "syscall",
             inlateout("rax") num => ret,
             in("rdi") a1,
             in("rsi") a2,
@@ -647,7 +647,7 @@ pub fn putnum(n: u64) {
 pub fn exit(code: u64) -> ! {
     unsafe {
         asm!(
-            "int 0x80",
+            "syscall",
             in("rax") SYS_EXIT,
             in("rdi") code,
             options(noreturn, nostack)
@@ -821,7 +821,7 @@ core::arch::global_asm!(
     "__vulgaris_sigtramp:",
     "mov rdi, [rsp]",
     "mov eax, {num}",
-    "int 0x80",
+    "syscall",
     num = const F_SIGRETURN,
 );
 

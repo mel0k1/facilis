@@ -473,7 +473,6 @@ core::arch::global_asm!(
         "push rax",
         "push qword ptr [rsp + 56]",
         "and rsp, -16",
-        "sti",
         "call syscall_dispatch",
         "mov rsp, rbp",
         "mov [rsp + 112], rax",

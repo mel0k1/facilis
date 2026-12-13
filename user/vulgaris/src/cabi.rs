@@ -386,7 +386,7 @@ core::arch::global_asm!(
     "__vulgaris_cabi_sigtramp:",
     "mov rdi, [rsp]",
     "mov eax, {num}",
-    "int 0x80",
+    "syscall",
     num = const F_SIGRETURN,
 );
 
