@@ -49,5 +49,5 @@ jobs:
             fi
             echo "attempt $attempt failed, retrying with clean image"
           done
-          echo "boot test failed after 3 attempts"
+          echo "boot test failed after 2 attempts"
           exit 1
