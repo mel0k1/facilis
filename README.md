@@ -15,22 +15,22 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 
 ## Что умеет
 
-| блок | детали |
+| блок | что есть |
 | --- | --- |
-| планировщик | вытесняющий, тик 10 мс, 64 слота задач с переиспользованием, локальные очереди на каждый CPU, idle через hlt |
-| процессы | fork с copy-on-write (PTE bit 9, refcount на кадрах), spawn-семейство с argv/envp и перенаправлением концов пайпа, зомби до wait, монотонные pid |
-| память | bitmap-аллокатор кадров с refcount, адресное пространство на задачу, brk, mmap с VMA-трекером, ленивое выделение anon-страниц по фолту, MAP_SHARED file mmap с записью обратно при munmap и msync, ELF-сегменты по требованию, авто-рост стека до 2 МиБ по fault, mprotect со сплитом регионов, munmap частями, MAP_SHARED и MAP_PRIVATE, mmap файлов с чтением постранично |
-| файлы | FCFSv3: суперблок, FAT-цепочки, каталоги по 17 записей, hard links, rename, rmtree, unlink tombstone с мягким удалением при открытых fd |
-| монтирование | до трёх устройств, mount поверх непустого каталога с тенью и возвратом при umount, EBUSY на открытых fd |
-| кэш | write-back, 128 секторов, LRU, сброс по возрасту из idle, fsync, одношаговый журнал сектора с реплеем при монтировании, статистика через cachestat |
-| пайпы | буфер 4096 байт, FIFO-очереди ждущих, счётчик писателей с eof, named FIFO через mknod S_IFIFO |
-| сигналы | sigaction, kill, sigreturn, SA_RESTART с отмоткой RIP на int 0x80, rt-сигналы 32-63 со значением, sigprocmask с маской на время хендлера, sigaltstack, kill группы через отрицательный pid, SIGCHLD при выходе ребёнка, poll для пайпов и клавиатуры, wait с WNOHANG, SIGSTOP и SIGCONT, ^C как SIGINT, фолты ring 3 как SIGSEGV и SIGILL |
-| tty | группы процессов и сессии, setpgid, getpgid, setsid, tcsetpgrp, tcgetpgrp, SIGTTIN на чтение из фоновой группы |
-| псевдо-ФС | /proc: uptime, meminfo, version, tasks, /proc/<pid> с живым статусом; /dev: null, zero |
-| синхронизация | семафоры, рекурсивные мьютексы с владением по pid, condition variables |
-| загрузка образа | ELF64 в ring 3, guard-страница стека, #PF, #GP и #UD убивают задачу кодами 139, 135, 132 |
-| консоль | framebuffer с шрифтом 8x16, серийный COM1 через 16550 для логов |
-| SMP | trampoline в реальном режиме на 0x8000, INIT-SIPI, per-CPU идентификация через TR, AP-тик от LAPIC |
+| планировщик | вытесняющий, тик 10 мс, 64 слота с переиспользованием, локальные очереди CPU |
+| процессы | fork CoW (PTE bit 9, refcount кадров), spawn с argv/envp и пайпами, зомби до wait, группы и сессии |
+| память | bitmap кадров с refcount, brk, mmap: anon/file/shared, ленивые anon-страницы и ELF-сегменты по фолту, рост стека до 2 МиБ, mprotect, munmap |
+| файлы | FCFSv3: суперблок, FAT-цепочки, каталоги по 17 записей, hard links, rename, rmtree, tombstone при открытых fd |
+| монтирование | до трёх устройств, mount поверх непустого каталога с тенью, EBUSY на открытых fd |
+| кэш | write-back, 128 секторов, LRU, сброс по возрасту, fsync, одношаговый журнал с реплеем |
+| пайпы | буфер 4096, FIFO ждущих, eof по счётчику писателей, named FIFO через mknod |
+| сигналы | sigaction, SA_RESTART, rt-сигналы 32-63 со значением, маска, sigaltstack, SIGCHLD, SIGSTOP/CONT, ^C, фолты как SIGSEGV/SIGILL, poll |
+| tty | setpgid, setsid, tcsetpgrp/tcgetpgrp, SIGTTIN фоновой группе |
+| псевдо-ФС | /proc: uptime, meminfo, version, tasks, /proc/<pid>; /dev: null, zero |
+| синхронизация | семафоры, рекурсивные мьютексы по pid, condition variables |
+| загрузка | ELF64 ring 3, guard-страница, #PF/#GP/#UD убивают задачу кодами 139/135/132 |
+| консоль | framebuffer 8x16, COM1 16550 для логов |
+| SMP | trampoline на 0x8000, INIT-SIPI, per-CPU через TR, AP-тик от LAPIC, per-CPU fpu-scratch и стек syscall-входа |
 
 ## ABI
 
@@ -119,6 +119,8 @@ Linux-блок, номера совпадают с x86_64 Linux:
 | 4132 | tcgetpgrp | - |
 | 4133 | sigqueue | pid, sig, value |
 | 4134 | umount | path, len |
+| 4135 | poll | fds, nfds, timeout ms |
+| 4136 | msync | addr, len, flags |
 
 ## vulgaris
 
@@ -131,7 +133,7 @@ Linux-блок, номера совпадают с x86_64 Linux:
 qemu-system-x86_64 -drive format=raw,file=build/facilis.img -display none -serial stdio -m 256 -smp 2
 ```
 
-Нужен nightly Rust с `rust-src` и `llvm-tools-preview` (`rust-toolchain.toml`) и gcc для C-программ. `build.sh` собирает юзерленд, вшивает `init` в ядро, остальные ELF раскладывает в FAT (`bin/`, `etc/motd`), создаёт `data.img` и `extra.img`. Ввод клавиш в QEMU идёт через монитор и `sendkey`, так же работает CI: он грузит образ с `-smp 2`, вбивает команды через `tools/keys.py` и сверяет serial-вывод со 172 паттернами, по одному на каждый тест.
+Нужен nightly Rust с `rust-src` и `llvm-tools-preview` (`rust-toolchain.toml`) и gcc для C-программ. `build.sh` собирает юзерленд, вшивает `init` в ядро, остальные ELF раскладывает в FAT (`bin/`, `etc/motd`), создаёт `data.img` и `extra.img`. Ввод клавиш в QEMU идёт через монитор и `sendkey`, так же работает CI: он грузит образ с `-smp 2`, вбивает команды через `tools/keys.py` и сверяет serial-вывод со 192 паттернами, по одному на каждый тест.
 
 ## Структура
 
@@ -159,10 +161,12 @@ build.sh        сборка всего и образа
 
 Ближайшее:
 
-- `syscall`/`sysret` вместо `int 0x80`. Сейчас все системные вызовы идут через программное прерывание: одинаковый путь сохранения регистров, проверка кольца и vDSO-подобная обёртка для каждого вызова. Пара `syscall`/`sysret` (star MSR, LSTAR/STAR/SFMASK) убирает приказной переход и даёт быстрый путь для горячих вызовов (`read`/`write`/`clock`), а `int 0x80` остаётся совместимым входом.
-- UEFI вместо BIOS. Сейчас образ собирается DiskImageBuilder'ом с BIOS-стадиями; переход на UEFI-загрузку (gop вместо vbe, таблицы EFI вместо memory-map из прерываний) снимает ограничение 16-битной стадии.
+- Включить быстрый путь `syscall`/`sysret`. Инфраструктура уже в ядре: EFER.SCE, STAR/LSTAR/FMASK, entry-стаб с per-CPU стеком через GSBase и тем же 20-слотовым ctx, что и у `int 0x80`. Осталось перевести vulgaris на `syscall` и оставить `int 0x80` совместимым входом; отмотка RIP для SA_RESTART работает одинаково (обе инструкции по 2 байта).
+- IPI и TLB shootdown между двумя CPU. Сейчас правки чужих таблиц страниц (доставка в пайпы, COW под user_write_in) не инвалидируют TLB второго ядра - на реальном параллелизме это гонки; нужен вектор IPI и ленивый shootdown.
+- Разбор остаточных гонок под полным параллелизмом: slots/cv/race на двух CPU при равной нагрузке ловят рассинхрон по таймингам, тесты завязаны на sleep.
 
 Дальше:
 
-- Расширение VFS: смонтированные деревья уже есть (`umnt`, `mount`), следующий шаг - слой суперблоков/узлов с общим кешем, чтобы fs-драйверы (FAT в md, pseudo, будущие) жили за одним интерфейсом.
+- Расширение VFS: смонтированные деревья уже есть (`mount`/`umount`), следующий шаг - слой суперблоков/узлов с общим кешем, чтобы fs-драйверы (FAT в md, pseudo, будущие) жили за одним интерфейсом.
 - Сетевой стек: драйвер NIC (virtio-net/e1000), ARP/IP/UDP снизу вверх, сокеты как ещё один тип файловых дескрипторов поверх существующих прав.
+- UEFI вместо BIOS: gop вместо vbe, таблицы EFI вместо memory-map из прерываний, уход от 16-битной стадии DiskImageBuilder.
