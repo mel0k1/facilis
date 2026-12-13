@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.14, 74 syscall: 33 с Linux-номерами и 41 своим с базой 4096 (последний - msync).
+ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.14, 75 syscall: 33 с Linux-номерами и 42 своим с базой 4096 (последний - cv_waiters).
 
 ## Слои
 
@@ -122,6 +122,7 @@ Linux-блок, номера совпадают с x86_64 Linux:
 | 4134 | umount | path, len |
 | 4135 | poll | fds, nfds, timeout ms |
 | 4136 | msync | addr, len, flags |
+| 4137 | cv_waiters | hcv |
 
 ## vulgaris
 
@@ -162,11 +163,9 @@ build.sh        сборка всего и образа
 
 Ближайшее:
 
-- IPI и TLB shootdown между двумя CPU. Сейчас правки чужих таблиц страниц (доставка в пайпы, COW под user_write_in) не инвалидируют TLB второго ядра — на реальном параллелизме это гонки; нужен вектор IPI и ленивый shootdown.
-- Разбор остаточных гонок под полным параллелизмом: slots/cv/race на двух CPU при равной нагрузке ловят рассинхрон по таймингам, тесты завязаны на sleep.
+- Расширение VFS: смонтированные деревья уже есть (`mount`/`umount`), следующий шаг - слой суперблоков/узлов с общим кешем, чтобы fs-драйверы (FAT в md, pseudo, будущие) жили за одним интерфейсом.
+- Сетевой стек: драйвер NIC (virtio-net/e1000), ARP/IP/UDP снизу вверх, сокеты как ещё один тип файловых дескрипторов поверх существующих прав.
 
 Дальше:
 
-- Расширение VFS: смонтированные деревья уже есть (`mount`/`umount`), следующий шаг - слой суперблоков/узлов с общим кешем, чтобы fs-драйверы (FAT в md, pseudo, будущие) жили за одним интерфейсом.
-- Сетевой стек: драйвер NIC (virtio-net/e1000), ARP/IP/UDP снизу вверх, сокеты как ещё один тип файловых дескрипторов поверх существующих прав.
 - UEFI вместо BIOS: gop вместо vbe, таблицы EFI вместо memory-map из прерываний, уход от 16-битной стадии DiskImageBuilder.
