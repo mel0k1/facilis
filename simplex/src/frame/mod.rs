@@ -309,12 +309,18 @@ pub fn rdmsr(msr: u32) -> u64 {
 // STAR kernel side uses kcs 0x08 (ss = 0x10), user side ucs 0x1b (ss = 0x23).
 // FMASK clears IF/TF/DF so the entry runs with interrupts off until sti.
 // per-cpu syscall entry area: GSBase points here; [0] = kernel stack top,
-// [1] = scratch for the entry stub. userland never uses gs-relative access,
-// so no swapgs dance is needed.
+// [1] = scratch for the entry stub, [2] = this cpu's fxsave/fxrstor area.
+// userland never uses gs-relative access, so no swapgs dance is needed.
 #[repr(align(16))]
-pub struct CpuArea(pub [u64; 2]);
+pub struct CpuArea(pub [u64; 3]);
 
-static mut CPU_AREA: [CpuArea; 2] = [CpuArea([0; 2]), CpuArea([0; 2])];
+static mut CPU_AREA: [CpuArea; 2] = [CpuArea([0; 3]), CpuArea([0; 3])];
+
+pub fn fpu_scratch_ptr() -> *mut u8 {
+    let cpu = smp::cpu_id();
+    let base = core::ptr::addr_of!(CPU_AREA) as *const u64;
+    unsafe { base.add(cpu * 3 + 2).read_volatile() as *mut u8 }
+}
 
 pub fn setup_syscall_msrs(cpu: usize) {
     let star = ((user_cs() as u64) << 48) | (0x08u64 << 32);
@@ -323,10 +329,16 @@ pub fn setup_syscall_msrs(cpu: usize) {
         1 => core::ptr::addr_of!(crate::frame::stubs::KSTACK_SYS_AP) as u64 + 65536,
         _ => core::ptr::addr_of!(crate::frame::stubs::KSTACK_SYS) as u64 + 65536,
     };
+    let fpu = if cpu == 1 {
+        core::ptr::addr_of_mut!(crate::frame::stubs::FPU_SCRATCH_AP) as *mut u8 as u64
+    } else {
+        core::ptr::addr_of_mut!(crate::frame::stubs::FPU_SCRATCH) as *mut u8 as u64
+    };
     let area = unsafe { core::ptr::addr_of_mut!(CPU_AREA[cpu]) } as *mut u64;
     unsafe {
         area.write_volatile(ktop);
         area.add(1).write_volatile(0);
+        area.add(2).write_volatile(fpu);
     }
     wrmsr(0xC000_0080, rdmsr(0xC000_0080) | 1); // EFER.SCE
     wrmsr(0xC000_0081, star); // STAR
@@ -358,8 +370,8 @@ pub fn ap_restore_tables() {
             x86_64::PrivilegeLevel::Ring0,
         ));
     }
-    fpu_init();
     setup_syscall_msrs(1);
+    fpu_init();
 }
 
 extern "x86-interrupt" fn ata_irq_handler(_frame: InterruptStackFrame) {
