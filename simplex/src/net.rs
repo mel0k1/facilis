@@ -126,6 +126,7 @@ struct TxDesc {
 
 struct EthDev {
     mmio: u64,
+    dma_base: u64,
     rx_ring: u64,
     tx_ring: u64,
     rx_bufs: [u64; RX_RING_N],
@@ -199,7 +200,26 @@ impl Device for EthDev {
             // contig block that starts at rx_ring, so anything outside it
             // is corruption - drop the frame, advance the tail, move on
             let buf = self.rx_bufs[i];
-            if buf < self.rx_ring || buf >= self.rx_ring + DMA_FRAMES * 4096 {
+            // the buddy hands chunks out top-down, so buffers may sit below
+            // the ring: validate against the whole contig block, plus the
+            // 2k alignment every real buffer carries. an entry that is
+            // outside the block or unaligned is corruption (a data word
+            // read as a pointer) - parse would run off into arbitrary
+            // memory, so drop the frame, advance the tail, move on
+            if buf < self.dma_base
+                || buf >= self.dma_base + DMA_FRAMES * 4096
+                || buf & (BUF_SIZE as u64 - 1) != 0
+            {
+                let n = RX_GUARD_DROPS.fetch_add(1, Ordering::Relaxed);
+                if n < 8 {
+                    log!(
+                        "net: rx guard drop {} i={} buf={:#x} ring={:#x}",
+                        n,
+                        i,
+                        buf,
+                        self.rx_ring
+                    );
+                }
                 self.rx_count += 1;
                 self.rx_next = (i + 1) % RX_RING_N;
                 self.reg_write(REG_RDT, ((self.rx_next + RX_RING_N - 1) % RX_RING_N) as u32);
@@ -318,6 +338,7 @@ pub struct NetState {
 }
 
 static NET: Mutex<Option<NetState>> = Mutex::new(None);
+static RX_GUARD_DROPS: AtomicU64 = AtomicU64::new(0);
 static NET_RX: AtomicU64 = AtomicU64::new(0);
 static NET_TX: AtomicU64 = AtomicU64::new(0);
 static NET_SOCKS: AtomicU64 = AtomicU64::new(0);
@@ -403,6 +424,7 @@ pub fn init() -> bool {
     }
     let mut dev = EthDev {
         mmio: bar,
+        dma_base: base,
         rx_ring: 0,
         tx_ring: 0,
         rx_bufs: [0; RX_RING_N],
