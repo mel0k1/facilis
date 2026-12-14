@@ -1,6 +1,5 @@
 use alloc::vec::Vec;
 use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
-use linked_list_allocator::LockedHeap;
 use spin::Mutex;
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::page_table::PageTableEntry;
@@ -9,10 +8,37 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
+use super::lk::Lk;
 use super::tables;
 
+// the kernel heap guarded by our own lk instead of the allocator's
+// internal spin mutex: lk has the stuck-lock dump (raw uart, holder tid),
+// the crate's internal lock would spin forever silently
 #[global_allocator]
-static HEAP: LockedHeap = LockedHeap::empty();
+static HEAP: KernelAlloc = KernelAlloc;
+
+static HEAP_LOCK: Lk<linked_list_allocator::Heap> = Lk::new(
+    linked_list_allocator::Heap::empty(),
+    "HEAP",
+);
+
+struct KernelAlloc;
+
+unsafe impl core::alloc::GlobalAlloc for KernelAlloc {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        match HEAP_LOCK.lock().allocate_first_fit(layout) {
+            Ok(p) => p.as_ptr(),
+            Err(_) => core::ptr::null_mut(),
+        }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        if !ptr.is_null() {
+            let _ = HEAP_LOCK
+                .lock()
+                .deallocate(core::ptr::NonNull::new_unchecked(ptr), layout);
+        }
+    }
+}
 
 pub static FRAMES: Mutex<Frames> = Mutex::new(Frames::empty());
 
@@ -401,7 +427,8 @@ pub fn heap_init() {
         tables::map_at(p4, page, frame, false, flags, &mut *fa);
     }
     unsafe {
-        HEAP.lock()
+        HEAP_LOCK
+            .lock()
             .init(HEAP_BASE as *mut u8, (HEAP_PAGES * 4096) as usize)
     };
 }
