@@ -1142,3 +1142,10 @@ pub fn pump() {
         }
     }
 }
+
+// one completion attempt per call: the idle hook runs this from the tick
+// wake path, where a bounded pass keeps the net mutex hold short - the
+// 64-iteration pump is for syscall contexts that own their latency
+pub fn pump_one() {
+    complete_one();
+}

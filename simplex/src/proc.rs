@@ -537,12 +537,15 @@ fn idle_services() {
 }
 
 // the idle thread's pump hook, invoked between hlts by the asm loop
-// through frame::stubs::idle_hook_shim; interrupts are on here
+// through frame::stubs::idle_hook_shim; interrupts are on here. one
+// completion per call: a long pass would trip the dispatch guard's
+// watchdog, which force-dispatches a task onto the net mutex the
+// interrupted hook still holds - a self-deadlock
 pub fn idle_hook() {
     let cpu = cpu_id();
     if !IDLE_SVC[cpu].swap(true, Ordering::AcqRel) {
         IDLE_SVC_TS[cpu].store(crate::dev::legacy::uptime_ms(), Ordering::Relaxed);
-        crate::net::pump();
+        crate::net::pump_one();
         IDLE_SVC[cpu].store(false, Ordering::Release);
     }
 }
@@ -787,8 +790,12 @@ pub fn schedule_switch() {
                 let rsp = ftask::idle_rsp(cpu_id());
                 frame::set_kernel_stack(VirtAddr::new(rsp));
                 drop(s);
-                // task context, interrupts on, no_preempt set - safe to pump
-                crate::net::pump();
+                // pump only with interrupts on: this park path also runs from
+                // fault/irq contexts (if off), where a nested fault inside
+                // net_poll re-enters schedule_switch and self-deadlocks on NET
+                if x86_64::instructions::interrupts::are_enabled() {
+                    crate::net::pump();
+                }
                 crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
                 if !prev_fpu.is_null() {
                     frame::fpu_save(prev_fpu);
