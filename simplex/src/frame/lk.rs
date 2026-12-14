@@ -6,6 +6,28 @@ use x86_64::instructions::interrupts;
 pub const IRQ_SAFE: bool = true;
 const SPIN_DUMP: u64 = 20_000_000;
 
+// lock-free uart: one outb per byte, bypasses every mutex
+fn raw_puts(s: &[u8]) {
+    for &b in s {
+        crate::frame::io::outb(0x3F8, b);
+    }
+}
+
+fn raw_num(mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    if v == 0 {
+        raw_puts(b"0");
+        return;
+    }
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    raw_puts(&buf[i..]);
+}
+
 unsafe impl<T> Sync for Lk<T> {}
 
 pub struct Lk<T> {
@@ -70,14 +92,20 @@ impl<T> Lk<T> {
     }
 
     fn dump(&self, spins: u64) {
-        crate::log!(
-            "lk: {} stuck spins={} holder=task {} since {}ms now {}ms",
-            self.id,
-            spins,
-            self.holder.load(Ordering::Relaxed),
-            self.since.load(Ordering::Relaxed),
-            crate::dev::legacy::uptime_ms()
-        );
+        // raw uart, no log!: the serial mutex may be held by the very
+        // context this dump is trying to identify - a blocked print here
+        // would hide the diagnostic entirely
+        raw_puts(b"lk: ");
+        raw_puts(self.id.as_bytes());
+        raw_puts(b" stuck spins=");
+        raw_num(spins);
+        raw_puts(b" holder=task ");
+        raw_num(self.holder.load(Ordering::Relaxed));
+        raw_puts(b" since ");
+        raw_num(self.since.load(Ordering::Relaxed));
+        raw_puts(b"ms now ");
+        raw_num(crate::dev::legacy::uptime_ms());
+        raw_puts(b"ms\n");
         let holder = self.holder.load(Ordering::Relaxed);
         if self.id == "SCHED" {
             crate::proc::task_dump_raw(holder);
