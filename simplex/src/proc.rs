@@ -12,7 +12,7 @@ use crate::frame::task::{self as ftask, FPU_AREA, IMAGE_SIZE};
 use crate::frame;
 use crate::frame::{cpu_id, pu_id};
 use crate::log;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const USER_STACK_TOP: u64 = 0x7000_0000_0000;
 pub const USER_STACK_PAGES: u64 = 16;
@@ -502,6 +502,21 @@ static SCHED: lk::Lk<Scheduler> = lk::Lk::new(
 );
 
 static CURRENT_ID: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+// idle-path services (socket pump, fs cache write-back) run with the
+// scheduler lock released and current==None, so a tick can re-enter
+// schedule_switch while they hold device locks (ata channel, net) -
+// a re-entrant run would self-deadlock on the same cpu; skip instead
+static IDLE_SVC: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+fn idle_services() {
+    let cpu = cpu_id();
+    if !IDLE_SVC[cpu].swap(true, Ordering::AcqRel) {
+        crate::net::pump();
+        crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
+        IDLE_SVC[cpu].store(false, Ordering::Release);
+    }
+}
 static GRAVEYARD: spin::Mutex<Vec<(Box<[u8]>, Box<[u8]>)>> = spin::Mutex::new(Vec::new());
 
 pub fn current_id_raw() -> u64 {
@@ -729,8 +744,7 @@ pub fn schedule_switch() {
                 }
                 if s.current[cpu_id()].is_none() {
                     drop(s);
-                    crate::net::pump();
-                    crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
+                    idle_services();
                     return;
                 }
                 let prev_fpu = match s.current[cpu_id()] {
@@ -742,8 +756,7 @@ pub fn schedule_switch() {
                 let rsp = ftask::idle_rsp(cpu_id());
                 frame::set_kernel_stack(VirtAddr::new(rsp));
                 drop(s);
-                crate::net::pump();
-                crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
+                idle_services();
                 if !prev_fpu.is_null() {
                     frame::fpu_save(prev_fpu);
                 }
