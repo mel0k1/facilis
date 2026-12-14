@@ -59,3 +59,36 @@ jobs:
           done
           echo "boot test failed after 2 attempts"
           exit 1
+      - name: uefi boot test
+        run: |
+          sudo apt-get install -y -qq ovmf
+          pats='simplex framekernel boot|facilis shell ready|hello: pid |20[0-9]{2}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}|^bin:$|facilis init: shell exited with 0|no runnable tasks, halting'
+          for attempt in 1 2; do
+            echo "== uefi attempt $attempt =="
+            rm -f qemu-uefi.log /tmp/qemu-uefi-mon.sock
+            timeout 900 qemu-system-x86_64 -smp 2 -bios /usr/share/ovmf/OVMF.fd -drive format=raw,file=build/facilis-uefi.img -display none -serial file:qemu-uefi.log -m 256 -no-reboot -monitor unix:/tmp/qemu-uefi-mon.sock,server,nowait &
+            sleep 8
+            python3 tools/keys_uefi.py /tmp/qemu-uefi-mon.sock || true
+            for i in $(seq 1 60); do
+              grep -qa 'no runnable tasks, halting' qemu-uefi.log && break
+              sleep 5
+            done
+            grep -qa 'no runnable tasks, halting' qemu-uefi.log && kill $! 2>/dev/null
+            wait $! || true
+            cat qemu-uefi.log
+            ok=1
+            IFS='|'
+            set -f
+            for pat in $pats; do
+              grep -qaE "$pat" qemu-uefi.log || { ok=0; echo "MISS: $pat"; }
+            done
+            set +f
+            unset IFS
+            if [ "$ok" = "1" ]; then
+              echo "uefi boot test passed on attempt $attempt"
+              exit 0
+            fi
+            echo "attempt $attempt failed, retrying"
+          done
+          echo "uefi boot test failed after 2 attempts"
+          exit 1
