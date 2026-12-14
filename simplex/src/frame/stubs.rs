@@ -364,6 +364,7 @@ core::arch::global_asm!(
     ".global idle_loop",
     "idle_loop:",
     "hlt",
+    "call idle_hook_shim",
     "jmp idle_loop",
     ".global restore_task",
     "restore_task:",
@@ -450,6 +451,13 @@ pub static mut FPU_SCRATCH_AP: FpuArea = FpuArea([0; 512]);
 
 pub fn scratch_ptr() -> *mut u8 {
     crate::frame::fpu_scratch_ptr()
+}
+
+// the asm idle_loop calls this between hlts: it forwards to the scheduler's
+// idle hook (socket pump) which lives under forbid(unsafe_code) in proc
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn idle_hook_shim() {
+    crate::proc::idle_hook();
 }
 
 unsafe extern "C" {

@@ -503,17 +503,46 @@ static SCHED: lk::Lk<Scheduler> = lk::Lk::new(
 
 static CURRENT_ID: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-// idle-path services (socket pump, fs cache write-back) run with the
-// scheduler lock released and current==None, so a tick can re-enter
-// schedule_switch while they hold device locks (ata channel, net) -
-// a re-entrant run would self-deadlock on the same cpu; skip instead
+// idle-path services: the tick handler runs with interrupts off, so it
+// may only do the cheap fs cache write-back (as before the net work).
+// The socket pump needs dma and heap work with interrupts on - the idle
+// thread runs it via idle_hook, and a tick must not can that mid-run
+// (dispatching a task onto this cpu would spin it forever on the net
+// mutex the interrupted hook holds), hence the dispatch guard below.
 static IDLE_SVC: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+// when the idle hook started pumping, so a tick can force-dispatch if the
+// hook is wedged for too long instead of pinning the scheduler forever
+static IDLE_SVC_TS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+const IDLE_SVC_MAX_MS: u64 = 2000;
+
+// true while the idle hook holds this cpu's services; a tick must not
+// dispatch a task onto the net lock the interrupted hook holds - unless
+// the hook has been stuck for IDLE_SVC_MAX_MS, then dispatch anyway
+fn idle_busy() -> bool {
+    let cpu = cpu_id();
+    IDLE_SVC[cpu].load(Ordering::Acquire)
+        && crate::dev::legacy::uptime_ms().saturating_sub(IDLE_SVC_TS[cpu].load(Ordering::Relaxed))
+            < IDLE_SVC_MAX_MS
+}
 
 fn idle_services() {
     let cpu = cpu_id();
     if !IDLE_SVC[cpu].swap(true, Ordering::AcqRel) {
-        crate::net::pump();
+        IDLE_SVC_TS[cpu].store(crate::dev::legacy::uptime_ms(), Ordering::Relaxed);
         crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
+        IDLE_SVC[cpu].store(false, Ordering::Release);
+    }
+}
+
+// the idle thread's pump hook, invoked between hlts by the asm loop
+// through frame::stubs::idle_hook_shim; interrupts are on here
+pub fn idle_hook() {
+    let cpu = cpu_id();
+    if !IDLE_SVC[cpu].swap(true, Ordering::AcqRel) {
+        IDLE_SVC_TS[cpu].store(crate::dev::legacy::uptime_ms(), Ordering::Relaxed);
+        crate::net::pump();
         IDLE_SVC[cpu].store(false, Ordering::Release);
     }
 }
@@ -686,7 +715,7 @@ pub fn schedule_switch() {
             };
             match next {
                 None => None,
-                Some(idx) => {
+                Some(idx) if !idle_busy() => {
                     if let Some(c) = s.current[cpu_id()] {
                         if c != idx as u64 && s.tasks[c as usize].state == State::Ready {
                             s.local[cpu_id()].push_back(c);
@@ -706,6 +735,8 @@ pub fn schedule_switch() {
                     x86_64::instructions::interrupts::disable();
                     Some((prev_fpu, next_fpu, same_task, t.saved_rsp))
                 }
+                // idle hook mid-pump on this cpu: let it finish first
+                Some(_) => None,
             }
         };
         match chosen {
@@ -756,7 +787,9 @@ pub fn schedule_switch() {
                 let rsp = ftask::idle_rsp(cpu_id());
                 frame::set_kernel_stack(VirtAddr::new(rsp));
                 drop(s);
-                idle_services();
+                // task context, interrupts on, no_preempt set - safe to pump
+                crate::net::pump();
+                crate::fs::cache_flush_aged(crate::dev::legacy::uptime_ms());
                 if !prev_fpu.is_null() {
                     frame::fpu_save(prev_fpu);
                 }
