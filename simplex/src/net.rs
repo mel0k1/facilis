@@ -935,8 +935,14 @@ fn wait_status(n: &NetState, w: &NetWait) -> u8 {
 // task's behalf, write the data into its user buffer and deliver the
 // result through proc::net_wake (pipe-style completion)
 fn complete_one() -> bool {
+    // try_lock, never lock: a tick can preempt this idle-path pump and
+    // re-enter schedule_switch, which calls pump again on the same cpu -
+    // a blocking lock there would self-deadlock on the net mutex
     let (w, st) = {
-        let mut g = NET.lock();
+        let mut g = match NET.try_lock() {
+            Some(g) => g,
+            None => return false,
+        };
         let n = match g.as_mut() {
             Some(n) => n,
             None => return false,
