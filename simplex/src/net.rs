@@ -194,7 +194,18 @@ impl Device for EthDev {
                 return None;
             }
             let len = unsafe { core::ptr::read_volatile(&(*d).length) } as usize;
-            let ptr = (PHYSMAP + self.rx_bufs[i]) as *const u8;
+            // a ring entry corrupted by a stray dma write must never be
+            // parsed: the whole ring and buffer pool live inside the one
+            // contig block that starts at rx_ring, so anything outside it
+            // is corruption - drop the frame, advance the tail, move on
+            let buf = self.rx_bufs[i];
+            if buf < self.rx_ring || buf >= self.rx_ring + DMA_FRAMES * 4096 {
+                self.rx_count += 1;
+                self.rx_next = (i + 1) % RX_RING_N;
+                self.reg_write(REG_RDT, ((self.rx_next + RX_RING_N - 1) % RX_RING_N) as u32);
+                continue;
+            }
+            let ptr = (PHYSMAP + buf) as *const u8;
             // the buffer is not handed back to the hardware until the ring
             // tail advances below, so the frame bytes stay valid for the
             // duration of the synchronous poll call
