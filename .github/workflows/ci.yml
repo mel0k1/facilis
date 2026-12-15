@@ -40,6 +40,10 @@ jobs:
               grep -qa 'no runnable tasks, halting' qemu.log && break
               sleep 5
             done
+            if ! grep -qa 'no runnable tasks, halting' qemu.log; then
+              echo "== freeze sample =="
+              python3 tools/freeze_sample.py || true
+            fi
             kill $! 2>/dev/null || true
             pkill -9 -f qemu-system 2>/dev/null || true
             sleep 1
