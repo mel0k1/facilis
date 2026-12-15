@@ -35,21 +35,7 @@ jobs:
             rm -f qemu.log /tmp/qemu-mon.sock
             timeout 1080 qemu-system-x86_64 -smp 2 -drive format=raw,file=build/facilis.img -drive format=raw,file=build/data.img -drive format=raw,file=build/extra.img -netdev user,id=n1,hostfwd=udp::9000-:9000 -device e1000,netdev=n1 -display none -serial file:qemu.log -m 256 -monitor unix:/tmp/qemu-mon.sock,server,nowait &
             sleep 8
-            python3 tools/keys.py /tmp/qemu-mon.sock || true
-            for i in $(seq 1 90); do
-              n=$(grep -ac 'simplex framekernel boot' qemu.log || true)
-              if [ "$n" -ge 2 ]; then
-                echo "== guest rebooted without -no-reboot: silent reset detected, sampling post-reset RAM =="
-                python3 tools/freeze_sample.py || true
-                break
-              fi
-              grep -qa 'no runnable tasks, halting' qemu.log && break
-              sleep 5
-            done
-            if ! grep -qa 'no runnable tasks, halting' qemu.log; then
-              echo "== freeze sample =="
-              python3 tools/freeze_sample.py || true
-            fi
+            python3 tools/boot_probe.py || true
             kill $! 2>/dev/null || true
             pkill -9 -f qemu-system 2>/dev/null || true
             sleep 1
