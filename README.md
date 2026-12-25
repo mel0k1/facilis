@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.16, 75 syscall: 33 с Linux-номерами и 42 своим с базой 4096 (последний - cv_waiters).
+ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.17, 76 syscall: 34 с Linux-номерами (последний - execve) и 42 своим с базой 4096 (последний - cv_waiters).
 
 ## Слои
 
@@ -19,7 +19,7 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | блок | что есть |
 | --- | --- |
 | планировщик | вытесняющий, тик 10 мс, 64 слота с переиспользованием, локальные очереди CPU |
-| процессы | fork CoW (PTE bit 9, refcount кадров), spawn с argv/envp и пайпами, зомби до wait, группы и сессии |
+| процессы | fork CoW (PTE bit 9, refcount кадров), spawn с argv/envp и пайпами, exec - замена образа с переносом fd и pid, зомби до wait, группы и сессии |
 | память | bitmap кадров с refcount, brk, mmap: anon/file/shared, ленивые anon-страницы и ELF-сегменты по фолту, рост стека до 2 МиБ, mprotect, munmap |
 | файлы | FCFSv3 за VFS-слоем: суперблоки в реестре SUPERBLOCKS, узлы ссылаются на свой sb, драйвер-том (trait Volume) - FatVolume (FCFSv3 на ATA) и RamVolume (куча без блочного устройства, rammount); форматная логика общая (vol_*), shared-кеш и журнал под интерфейсом общие для всех томов; dentry-кеш (parent, name) с генерацией-инвалидацией и /proc/dentry |
 | сеть | e1000 (PCI-скан, intx IRQ по rxt0 с polling-фолбэком) + smoltcp (ARP/IPv4/UDP/TCP, ICMP-echo), сокеты как fd (SYS_SOCKET/CONNECT/SENDTO/RECVFROM, kind 3 = ICMP с ident и seq, fdinfo kind=5, poll, закрытие на exit); ждущие syscall парковятся как BlockedNet и завершаются pump'ом из idle-пути планировщика (rax будильщика, как у пайпов), дедлайн 5 с на ожидание; DMA-пул - второй аллокатор buddy_system_allocator над непрерывным блоком фреймов (32+32 дескриптора, 2КБ буферы), регистры через bitflags; статус в /proc/net; TCP echo через slirp и UDP-сервер через hostfwd проверены nettest'ом, echo-запросы шлюзу - ping'ом |
@@ -31,7 +31,7 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | tty | setpgid, setsid, tcsetpgrp/tcgetpgrp, SIGTTIN фоновой группе |
 | псевдо-ФС | /proc: uptime, meminfo, version, tasks, /proc/<pid>; /dev: null, zero |
 | синхронизация | семафоры, рекурсивные мьютексы по pid, condition variables |
-| загрузка | ELF64 ring 3, guard-страница, #PF/#GP/#UD убивают задачу кодами 139/135/132 |
+| загрузка | ELF64 ring 3, guard-страница, exec замена образа (argv/envp, fd переносятся, кривой ELF - ENOEXEC), #PF/#GP/#UD убивают задачу кодами 139/135/132 |
 | консоль | framebuffer 8x16, COM1 16550 для логов |
 | SMP | trampoline на 0x8000, INIT-SIPI, per-CPU через TR, AP-тик от LAPIC, per-CPU fpu-scratch и стек syscall-входа |
 
@@ -64,6 +64,7 @@ Linux-блок, номера совпадают с x86_64 Linux:
 | 32 | dup | fd |
 | 35 | nanosleep | timespec |
 | 39 | getpid | - |
+| 59 | execve | path, argv, envp |
 | 60 | exit | code |
 | 74 | fsync | fd |
 | 82 | rename | old, new |

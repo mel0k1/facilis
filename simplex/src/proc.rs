@@ -176,6 +176,7 @@ static MUTEXES: Mutex<Vec<Kmutex>> = Mutex::new(Vec::new());
 
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
+pub const ENOEXEC: i64 = 8;
 pub const ESRCH: i64 = 3;
 pub const EINTR: i64 = 4;
 pub const EIO: i64 = 5;
@@ -3030,6 +3031,139 @@ fn stop_current() -> ! {
     let cur = s.current[cpu_id()].expect("no current task");
     s.tasks[cur as usize].state = State::Stopped;
     drop(s);
+    loop {
+        schedule_switch();
+    }
+}
+
+// execve pre-validation: same header checks as elf::load, so a bad image
+// returns ENOEXEC instead of panicking inside create_task
+fn elf_probe(blob: &[u8]) -> bool {
+    if blob.len() < 64 || &blob[0..4] != b"\x7fELF" {
+        return false;
+    }
+    if blob[4] != 2 || blob[5] != 1 {
+        return false;
+    }
+    let u16le = |b: &[u8], o: usize| -> u16 {
+        u16::from_le_bytes(b[o..o + 2].try_into().unwrap_or([0; 2]))
+    };
+    let et = u16le(blob, 16);
+    if et != 2 && et != 3 {
+        return false;
+    }
+    if u16le(blob, 18) != 62 {
+        return false;
+    }
+    let phoff = u64::from_le_bytes(blob[32..40].try_into().unwrap_or([0; 8])) as usize;
+    let phentsize = u16le(blob, 54) as usize;
+    let phnum = u16le(blob, 56) as usize;
+    match phoff.checked_add(phnum.checked_mul(phentsize).unwrap_or(usize::MAX)) {
+        Some(end) => end <= blob.len(),
+        None => false,
+    }
+}
+
+// char*[] reader for execve argv/envp: null-terminated pointer array,
+// each element a null-terminated string in user memory
+fn read_exec_vec(ptr: u64) -> Option<alloc::vec::Vec<alloc::vec::Vec<u8>>> {
+    if ptr == 0 {
+        return Some(alloc::vec::Vec::new());
+    }
+    let mut out = alloc::vec::Vec::new();
+    for i in 0..64u64 {
+        let raw = crate::frame::mem::user_read(ptr.wrapping_add(i * 8), 8)?;
+        let p = u64::from_le_bytes(raw[..8].try_into().ok()?);
+        if p == 0 {
+            return Some(out);
+        }
+        let mut s = alloc::vec::Vec::new();
+        for _ in 0..256 {
+            let b = crate::frame::mem::user_read(p.wrapping_add(s.len() as u64), 1)?;
+            if b[0] == 0 {
+                break;
+            }
+            s.push(b[0]);
+        }
+        out.push(s);
+    }
+    None
+}
+
+// sys_execve: replace the current task's image. the new Task is built from
+// the blob at path and placed like a spawn (its own slot), keeping pid,
+// pgid/sid/ppid and the fd table; the calling slot becomes a reaped husk
+// (Done, id 0) whose space is destroyed right away. this loop never returns:
+// schedule_switch moves the cpu off the dead image exactly like exit
+pub fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> u64 {
+    if path_ptr == 0 {
+        return err(EINVAL);
+    }
+    let raw_path = match crate::frame::mem::user_read(path_ptr, 64) {
+        Some(v) => v,
+        None => return err(EFAULT),
+    };
+    let plen = raw_path.iter().position(|&b| b == 0).unwrap_or(raw_path.len());
+    let mut path: &[u8] = &raw_path[..plen];
+    while path.first() == Some(&b'/') {
+        path = &path[1..];
+    }
+    if path.is_empty() {
+        return err(ENOENT);
+    }
+    let argv = match read_exec_vec(argv_ptr) {
+        Some(v) => v,
+        None => return err(EFAULT),
+    };
+    let env = match read_exec_vec(envp_ptr) {
+        Some(v) => v,
+        None => return err(EFAULT),
+    };
+    let (node, blob) = match crate::fs::load_node(path) {
+        Some(v) => v,
+        None => return err(ENOENT),
+    };
+    if !elf_probe(&blob) {
+        return err(ENOEXEC);
+    }
+    let argv_full = if argv.is_empty() {
+        alloc::vec![path.to_vec()]
+    } else {
+        argv
+    };
+    let mut t = create_task(&blob, node, &argv_full, &env);
+    let dead_cr3;
+    {
+        let mut s = SCHED.lock();
+        let cur = match s.current[cpu_id()] {
+            Some(i) => i as usize,
+            None => return err(EINVAL),
+        };
+        {
+            let old = &mut s.tasks[cur];
+            t.id = old.id;
+            t.pgid = old.pgid;
+            t.sid = old.sid;
+            t.ppid = old.ppid;
+            t.fds = core::mem::take(&mut old.fds);
+            // the calling slot turns into a husk no one waits on: id 0 keeps
+            // wait()/kill()/proc lookups pointed at the new task's slot
+            old.id = 0;
+            old.state = State::Done(0);
+            old.reaped = true;
+            dead_cr3 = old.cr3;
+        }
+        let slot = place_task(t, &mut s);
+        s.ready.push_back(slot as u64);
+        if s.current.iter().any(|c| *c == Some(cur as u64)) {
+            s.pending_free.push(cur);
+        } else {
+            s.free_slots.push(cur);
+        }
+    }
+    x86_64::instructions::interrupts::disable();
+    crate::frame::mem::destroy_space(dead_cr3);
+    x86_64::instructions::interrupts::enable();
     loop {
         schedule_switch();
     }

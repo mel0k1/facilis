@@ -13,6 +13,7 @@ const CMDS: &[&[u8]] = &[
     b"csgv", b"cill", b"spin", b"sigok", b"iov", b"fuzz", b"sigmask", b"poll", b"sgrow", b"rammount",
     b"nettest",
     b"ping",
+    b"exectest",
 ];
 
 unsafe extern "sysv64" fn on_int(_sig: u64) {}

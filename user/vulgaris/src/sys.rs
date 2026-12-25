@@ -45,6 +45,7 @@ pub const SYS_RMDIR: u64 = 84;
 pub const SYS_LINK: u64 = 86;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_BRK: u64 = 12;
+pub const SYS_EXECVE: u64 = 59;
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_CONNECT: u64 = 42;
 pub const SYS_SENDTO: u64 = 43;
@@ -512,6 +513,56 @@ pub fn spawnex(name: &[u8], args: &[&[u8]]) -> u64 {
         name.len() as u64,
         blob.as_ptr() as u64 | ((blob.len() as u64) << 48),
     )
+}
+
+// replace the current image with the program blob at path: on success this
+// call never returns, the new image starts at its entry with the argv below
+// (argv[0] is the program name); the fd table and pid/pgid carry over
+pub fn execve(path: &[u8], argv: &[&[u8]], env: &[&[u8]]) -> u64 {
+    let mut blob = Vec::new();
+    blob.extend_from_slice(path);
+    blob.push(0);
+    let path_ptr = blob.as_ptr() as u64;
+    // one buffer: all strings first, then the two pointer arrays with
+    // absolute addresses into the same buffer; the capacity is exact so
+    // no realloc can move the strings out from under the pointers
+    let total: usize = argv.iter().chain(env.iter()).map(|x| x.len() + 1).sum::<usize>()
+        + (argv.len() + 1) * 8
+        + (env.len() + 1) * 8;
+    let mut buf = Vec::with_capacity(total);
+    for item in argv {
+        buf.extend_from_slice(item);
+        buf.push(0);
+    }
+    for item in env {
+        buf.extend_from_slice(item);
+        buf.push(0);
+    }
+    let base = buf.as_ptr() as u64;
+    let mut cursor = base;
+    let mut argv_ptrs = Vec::new();
+    for item in argv {
+        argv_ptrs.push(cursor);
+        cursor += (item.len() + 1) as u64;
+    }
+    let mut env_ptrs = Vec::new();
+    for item in env {
+        env_ptrs.push(cursor);
+        cursor += (item.len() + 1) as u64;
+    }
+    let argv_ptr = base + buf.len() as u64;
+    for p in &argv_ptrs {
+        buf.extend_from_slice(&p.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    let env_ptr = base + buf.len() as u64;
+    for p in &env_ptrs {
+        buf.extend_from_slice(&p.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    let r = sys6(SYS_EXECVE, path_ptr, argv_ptr, env_ptr, 0, 0, 0);
+    drop(buf);
+    r
 }
 
 pub fn wait(pid: u64) -> u64 {

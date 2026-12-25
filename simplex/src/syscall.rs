@@ -86,6 +86,7 @@ const F_MSYNC: u64 = FABI + 40;
 const F_CV_WAITERS: u64 = FABI + 41;
 const F_RAMMOUNT: u64 = FABI + 42;
 
+const SYS_EXECVE: u64 = 59;
 const SYS_SOCKET: u64 = 41;
 const SYS_CONNECT: u64 = 42;
 const SYS_SENDTO: u64 = 43;
@@ -95,7 +96,7 @@ const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
 const MAX_PATH: usize = 64;
 
-pub const VERSION: &str = "0.33.16";
+pub const VERSION: &str = "0.33.17";
 pub const LINUX_SYSCALLS: u64 = 33;
 pub const FACILIS_SYSCALLS: u64 = 42;
 
@@ -140,6 +141,7 @@ pub extern "sysv64" fn syscall_dispatch(
         SYS_GETPID => proc::current_id(),
         SYS_EXIT => proc::exit_current(a1),
         SYS_RENAME => sys_rename(a1, a2),
+        SYS_EXECVE => proc::sys_execve(a1, a2, a3),
         SYS_SOCKET => sys_socket(a1, a2),
         SYS_CONNECT => sys_connect(a1, a2, a3),
         SYS_SENDTO => sys_sendto(a1, a2, a3, a4, a5),
