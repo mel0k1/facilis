@@ -93,11 +93,13 @@ fn vma_reprot(vmas: &mut Vec<Vma>, start: u64, end: u64, prot: u64) {
     }
 }
 
-const KSTACK_SIZE: usize = 65536;
+// 16K covers interrupt frames plus the deepest syscall paths (fs journal,
+// net pump, exec's task build); 64K would cap concurrent tasks at ~60 by
+// exhausting the 4M kernel heap alone
+const KSTACK_SIZE: usize = 16384;
 const PIPE_CAP: usize = 4096;
 const FD_READ: u8 = 1;
 const FD_WRITE: u8 = 2;
-const MAX_TASKS: usize = 64;
 
 static PROGRAMS: &[(&str, &[u8])] = &[(
     "init",
@@ -949,13 +951,10 @@ fn place_task(t: Task, s: &mut Scheduler) -> usize {
             slot
         }
         None => {
-            let slot = if s.tasks.len() >= MAX_TASKS {
-                s.tasks
-                    .iter()
-                    .position(|t| matches!(t.state, State::Done(_)))
-            } else {
-                None
-            };
+            let slot = s
+                .tasks
+                .iter()
+                .position(|t| matches!(t.state, State::Done(_)));
             match slot {
                 Some(i) => {
                     s.local[0].retain(|&x| x != i as u64);
@@ -3146,9 +3145,10 @@ pub fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> u64 {
             t.sid = old.sid;
             t.ppid = old.ppid;
             t.fds = core::mem::take(&mut old.fds);
-            // the calling slot turns into a husk no one waits on: id 0 keeps
-            // wait()/kill()/proc lookups pointed at the new task's slot
-            old.id = 0;
+            // the calling slot turns into a husk no one waits on: an
+            // unreachable id keeps wait()/kill()/proc lookups pointed at the
+            // new task's slot (pid 0 is taken by init, so it cannot be used)
+            old.id = u64::MAX;
             old.state = State::Done(0);
             old.reaped = true;
             dead_cr3 = old.cr3;

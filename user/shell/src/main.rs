@@ -14,6 +14,7 @@ const CMDS: &[&[u8]] = &[
     b"nettest",
     b"ping",
     b"exectest",
+    b"dynspawn",
 ];
 
 unsafe extern "sysv64" fn on_int(_sig: u64) {}

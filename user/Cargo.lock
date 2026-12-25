@@ -66,6 +66,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-dynspawn"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-echoargs"
 version = "0.1.0"
 dependencies = [
@@ -227,6 +234,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "facilis-pathtest"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
 name = "facilis-pgrp"
 version = "0.1.0"
 dependencies = [
@@ -340,6 +354,13 @@ dependencies = [
 
 [[package]]
 name = "facilis-sigrestart"
+version = "0.1.0"
+dependencies = [
+ "vulgaris",
+]
+
+[[package]]
+name = "facilis-sleeper"
 version = "0.1.0"
 dependencies = [
  "vulgaris",
