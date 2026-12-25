@@ -1111,13 +1111,17 @@ pub fn init() -> bool {
 pub fn mount_pseudo(path: &[u8], entries: Vec<(&'static str, Box<dyn PseudoFile>)>) -> bool {
     let node = match resolve_dir(path) {
         Some(n) => n,
-        None => return false,
+        None => {
+            log!("fs: pseudo resolve fail {}", core::str::from_utf8(path).unwrap_or("?"));
+            return false;
+        }
     };
     let (kind, empty) = {
         let tree = TREE.lock();
         (tree[node].kind, tree[node].children.is_empty())
     };
     if kind != KIND_DIR || !empty {
+        log!("fs: pseudo not dir {} kind {} empty {}", core::str::from_utf8(path).unwrap_or("?"), kind, empty);
         return false;
     }
     let parent_sb = TREE.lock().get(node).map(|n| n.sb).unwrap_or(0);
