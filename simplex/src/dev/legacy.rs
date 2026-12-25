@@ -39,6 +39,28 @@ pub fn eoi_ata2() {
     outb(0x20, 0x20);
 }
 
+// pic mask register is readable, so one line can go live at runtime -
+// the pci card announces its line in config space
+pub fn unmask_irq(line: u8) {
+    if line < 8 {
+        let m = crate::frame::io::inb(0x21) & !(1 << line);
+        outb(0x21, m);
+    } else if line < 16 {
+        let m = crate::frame::io::inb(0xA1) & !(1 << (line - 8));
+        outb(0xA1, m);
+    }
+}
+
+// slave lines also need the master eoi through the cascade
+pub fn eoi_irq(line: u8) {
+    if line < 8 {
+        outb(0x20, 0x20);
+    } else if line < 16 {
+        outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+    }
+}
+
 pub fn uptime_ms() -> u64 {
     TICKS.load(Ordering::Relaxed) * 10
 }

@@ -46,6 +46,8 @@ const PCI_CMD_MASTER: u32 = 4;
 // register offsets from BAR0
 const REG_CTRL: u64 = 0x0000;
 const REG_STATUS: u64 = 0x0008;
+const REG_ICR: u64 = 0x00C0;
+const REG_IMS: u64 = 0x00D0;
 const REG_IMC: u64 = 0x00D8;
 const REG_RCTL: u64 = 0x0100;
 const REG_TCTL: u64 = 0x0400;
@@ -61,6 +63,10 @@ const REG_TDH: u64 = 0x3810;
 const REG_TDT: u64 = 0x3818;
 const REG_RAL: u64 = 0x5400;
 const REG_RAH: u64 = 0x5404;
+
+// receive timer interrupt: rxt0 asserts on every delivered packet batch,
+// rxdmt0 is kept off so bursts do not spam the pic
+const IMS_RXT0: u32 = 1 << 7;
 
 const RX_RING_N: usize = 32;
 const TX_RING_N: usize = 32;
@@ -347,10 +353,35 @@ pub struct NetState {
 }
 
 static NET: Mutex<Option<NetState>> = Mutex::new(None);
+// irq plumbing the interrupt handler touches without the net mutex: the
+// device keeps intx asserted until the icr bits are written back clear,
+// so the handler must reach the registers even when a syscall holds NET
+static NET_BAR: AtomicU64 = AtomicU64::new(0);
+static NET_IRQ_LINE: AtomicU64 = AtomicU64::new(u64::MAX);
 static RX_GUARD_DROPS: AtomicU64 = AtomicU64::new(0);
 static NET_RX: AtomicU64 = AtomicU64::new(0);
 static NET_TX: AtomicU64 = AtomicU64::new(0);
 static NET_SOCKS: AtomicU64 = AtomicU64::new(0);
+
+// interrupt context: clear pending causes so intx deasserts, then eoi.
+// no scheduler or net-state work here - the hlt idle loop exits on this
+// interrupt and the idle hook pumps the parked syscalls in task context
+pub fn irq_ack() {
+    let line = NET_IRQ_LINE.load(Ordering::Relaxed);
+    if line == u64::MAX {
+        return;
+    }
+    let bar = NET_BAR.load(Ordering::Relaxed);
+    if bar != 0 {
+        let icr = unsafe { ((PHYSMAP + bar + REG_ICR) as *const u32).read_volatile() };
+        if icr != 0 {
+            unsafe {
+                ((PHYSMAP + bar + REG_ICR) as *mut u32).write_volatile(icr);
+            }
+        }
+    }
+    crate::dev::legacy::eoi_irq(line as u8);
+}
 
 pub fn stats() -> (u64, u64, u64) {
     (
@@ -364,7 +395,7 @@ fn now_ms() -> u64 {
     crate::dev::legacy::uptime_ms()
 }
 
-fn pci_find(vendor: u32, device: u32) -> Option<u64> {
+fn pci_find(vendor: u32, device: u32) -> Option<(u64, u8, u8)> {
     for bus in 0..8u32 {
         for slot in 0..32u32 {
             let addr = (1u32 << 31) | (bus << 16) | (slot << 11);
@@ -389,7 +420,14 @@ fn pci_find(vendor: u32, device: u32) -> Option<u64> {
             if bar & 0x1 == 1 || bar == 0 {
                 return None; // io-port BAR or nothing usable
             }
-            return Some((bar & 0xFFFF_FFF0) as u64);
+            // interrupt line and pin come as a dword at 0x3c
+            outl(PCI_CONFIG_ADDR, addr | 0x3C);
+            let li = inl(PCI_CONFIG_DATA);
+            return Some((
+                (bar & 0xFFFF_FFF0) as u64,
+                (li & 0xFF) as u8,
+                ((li >> 8) & 0xFF) as u8,
+            ));
         }
     }
     None
@@ -407,7 +445,7 @@ fn dma_alloc(size: usize) -> u64 {
 }
 
 pub fn init() -> bool {
-    let bar = match pci_find(E1000_VENDOR, E1000_DEVICE) {
+    let (bar, irq_line, irq_pin) = match pci_find(E1000_VENDOR, E1000_DEVICE) {
         Some(b) => b,
         None => {
             log!("net: no e1000 on pci");
@@ -524,6 +562,21 @@ pub fn init() -> bool {
         mac[4],
         mac[5]
     );
+    // intx interrupt path: install the idt entry for the line the firmware
+    // picked, unmask it in the pic, then let the card raise rxt0. the
+    // polling pump stays as the fallback and does the actual descriptor work
+    if irq_pin != 0 && irq_line < 16 {
+        NET_BAR.store(bar, Ordering::Relaxed);
+        NET_IRQ_LINE.store(irq_line as u64, Ordering::Relaxed);
+        crate::frame::net_irq_install(irq_line);
+        crate::dev::legacy::unmask_irq(irq_line);
+        if let Some(n) = NET.lock().as_mut() {
+            n.dev.reg_write(REG_IMS, IMS_RXT0);
+        }
+        log!("net: irq {} enabled rxt0", irq_line);
+    } else {
+        log!("net: no pci intx, polling only");
+    }
     true
 }
 

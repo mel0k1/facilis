@@ -389,6 +389,21 @@ extern "x86-interrupt" fn ata2_irq_handler(_frame: InterruptStackFrame) {
     crate::dev::ata::irq_ack(2);
 }
 
+extern "x86-interrupt" fn net_irq_handler(_frame: InterruptStackFrame) {
+    crate::net::irq_ack();
+}
+
+// pci intx handlers are picked at net init from the interrupt line the
+// firmware wrote into config space, so the entry goes in at runtime
+pub fn net_irq_install(line: u8) {
+    let v = 0x20 + line;
+    if v > 0x2F {
+        return;
+    }
+    let idt = unsafe { &mut *core::ptr::addr_of_mut!(IDT) };
+    idt[v].set_handler_fn(net_irq_handler);
+}
+
 extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
     log!("breakpoint at {:#x}", frame.instruction_pointer.as_u64());
 }
