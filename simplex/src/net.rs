@@ -12,11 +12,18 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::icmp;
 use smoltcp::socket::tcp;
 use smoltcp::socket::udp;
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+use smoltcp::wire::{
+    EthernetAddress, HardwareAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Address,
+};
+
+// icmp echo payload cap: a packet must fit the 2KB dma buffer with its
+// 8-byte header and eth/ip overhead
+const ICMP_PAYLOAD_MAX: u64 = 1024;
 
 use crate::frame::io::{inl, outl};
 use crate::log;
@@ -311,7 +318,9 @@ static DMA_POOL: buddy_system_allocator::LockedHeap<DMA_POOL_ORDERS> =
 #[derive(Clone, Copy)]
 pub struct SockEntry {
     h: SocketHandle,
-    kind: u8, // 1 tcp, 2 udp, 0 closed tombstone
+    kind: u8, // 1 tcp, 2 udp, 3 icmp, 0 closed tombstone
+    ident: u16,
+    seq: u16,
 }
 
 // a parked socket syscall: the idle pump completes it by doing the
@@ -535,8 +544,9 @@ fn get_entry(n: &NetState, id: u64) -> Option<SockEntry> {
     n.socks.get(id as usize).copied()
 }
 
-// kind: 1 = TCP, 2 = UDP; udp binds the bare port when port != 0
-// (wildcard listen). returns socket id or -1
+// kind: 1 = TCP, 2 = UDP, 3 = ICMP echo. udp binds the bare port when
+// port != 0 (wildcard listen); icmp binds the ident field (port), ping
+// passes its pid. returns socket id or -1
 pub fn socket_open(kind: u64, port: u16) -> i64 {
     let mut g = NET.lock();
     let n = match g.as_mut() {
@@ -560,10 +570,38 @@ pub fn socket_open(kind: u64, port: u16) -> i64 {
             );
             n.sockets.add(udp::Socket::new(rx, tx))
         }
+        3 => {
+            let rx = icmp::PacketBuffer::new(
+                alloc::vec![icmp::PacketMetadata::EMPTY; 8],
+                alloc::vec![0u8; 2048],
+            );
+            let tx = icmp::PacketBuffer::new(
+                alloc::vec![icmp::PacketMetadata::EMPTY; 8],
+                alloc::vec![0u8; 2048],
+            );
+            n.sockets.add(icmp::Socket::new(rx, tx))
+        }
         _ => return -1,
     };
     let id = n.socks.len() as i64;
-    n.socks.push(SockEntry { h, kind: kind as u8 });
+    let mut entry = SockEntry {
+        h,
+        kind: kind as u8,
+        ident: 0,
+        seq: 0,
+    };
+    if kind == 3 {
+        entry.ident = if port != 0 {
+            port
+        } else {
+            0x4000u16.wrapping_add(id as u16)
+        };
+        let _ = n
+            .sockets
+            .get_mut::<icmp::Socket>(h)
+            .bind(icmp::Endpoint::Ident(entry.ident));
+    }
+    n.socks.push(entry);
     if kind == 2 {
         // udp: bind right away - an explicit port makes the guest a server.
         // binding the bare port is the wildcard listen: a bind of
@@ -682,6 +720,7 @@ pub fn sock_ready(id: u64) -> bool {
                 sock.can_recv() || !sock.may_recv()
             }
             2 => n.sockets.get::<udp::Socket>(e.h).can_recv(),
+            3 => n.sockets.get::<icmp::Socket>(e.h).can_recv(),
             _ => false,
         }
     };
@@ -777,18 +816,88 @@ pub fn sock_send(id: u64, ptr: u64, len: u64, ip: u32, port: u16) -> u64 {
                 NET_ERR
             }
         }
+        3 => {
+            if len == 0 || len > ICMP_PAYLOAD_MAX {
+                return NET_ERR;
+            }
+            let data = match crate::proc::uread_fill(ptr, len as usize) {
+                Some(d) => d,
+                None => return NET_ERR,
+            };
+            // one echo request per sendto: ident is fixed at bind, the
+            // sequence advances per packet so the reply matches the call
+            let ok = {
+                let mut g = NET.lock();
+                let n = match g.as_mut() {
+                    Some(n) => n,
+                    None => return NET_ERR,
+                };
+                let e = match get_entry(n, id) {
+                    Some(e) if e.kind == 3 => e,
+                    _ => return NET_ERR,
+                };
+                let seq = e.seq.wrapping_add(1);
+                let mut buf = alloc::vec![0u8; 8 + data.len()];
+                Icmpv4Repr::EchoRequest {
+                    ident: e.ident,
+                    seq_no: seq,
+                    data: &data,
+                }
+                .emit(
+                    &mut Icmpv4Packet::new_unchecked(&mut buf),
+                    &ChecksumCapabilities::ignored(),
+                );
+                let sock = n.sockets.get_mut::<icmp::Socket>(e.h);
+                let sent = sock.send_slice(&buf, remote).is_ok();
+                net_poll(n);
+                if sent {
+                    if let Some(s) = n.socks.get_mut(id as usize) {
+                        s.seq = seq;
+                    }
+                }
+                sent
+            };
+            pump();
+            if ok {
+                len
+            } else {
+                NET_ERR
+            }
+        }
         _ => NET_ERR,
     }
 }
 
 // returns bytes read, 0 on EOF, NET_ERR on timeout/error; for udp the
 // sender's endpoint is written back through ip_out/port_out so the caller
-// can reply. a task with nothing to read parks as State::BlockedNet and
-// the pump completes it, writing the data into the task's user buffer
+// can reply, for icmp the reply's seq goes to port_out. a task with
+// nothing to read parks as State::BlockedNet and the pump completes it,
+// writing the data into the task's user buffer
 enum RecvStep {
     Done(u64),
     Data(Vec<u8>, Option<(u32, u16)>),
     Wait,
+}
+
+// pull one echo reply out of a received icmp message: (seq, sender ip);
+// anything that is not a reply for this socket's ident is dropped so
+// stray packets never surface in recv
+fn icmp_take(buf: &[u8], e: SockEntry) -> Option<(u16, &[u8])> {
+    let p = Icmpv4Packet::new_checked(buf).ok()?;
+    let r = Icmpv4Repr::parse(&p, &ChecksumCapabilities::default()).ok()?;
+    match r {
+        Icmpv4Repr::EchoReply { ident, seq_no, data } if ident == e.ident => {
+            Some((seq_no, data))
+        }
+        _ => None,
+    }
+}
+
+fn ip_be(a: IpAddress) -> u32 {
+    match a {
+        IpAddress::Ipv4(v) => u32::from_be_bytes(v.octets()),
+        _ => 0,
+    }
 }
 
 pub fn sock_recv(id: u64, ptr: u64, cap: u64, ip_out: u64, port_out: u64) -> u64 {
@@ -838,6 +947,26 @@ pub fn sock_recv(id: u64, ptr: u64, cap: u64, ip_out: u64, port_out: u64) -> u64
                                 RecvStep::Data(tmp[..k].to_vec(), ep)
                             }
                             _ => RecvStep::Wait,
+                        }
+                    }
+                }
+                3 => {
+                    let sock = n.sockets.get_mut::<icmp::Socket>(e.h);
+                    if !sock.can_recv() {
+                        RecvStep::Wait
+                    } else {
+                        match sock.recv() {
+                            Ok((buf, src)) => match icmp_take(buf, e) {
+                                Some((seq, data)) => {
+                                    let take = data.len().min(cap as usize);
+                                    RecvStep::Data(
+                                        data[..take].to_vec(),
+                                        Some((ip_be(src), seq)),
+                                    )
+                                }
+                                None => RecvStep::Wait,
+                            },
+                            Err(_) => RecvStep::Wait,
                         }
                     }
                 }
@@ -955,6 +1084,13 @@ fn wait_status(n: &NetState, w: &NetWait) -> u8 {
         }
         (3, 2) => {
             if n.sockets.get::<udp::Socket>(e.h).can_recv() {
+                1
+            } else {
+                0
+            }
+        }
+        (3, 3) => {
+            if n.sockets.get::<icmp::Socket>(e.h).can_recv() {
                 1
             } else {
                 0
@@ -1119,7 +1255,7 @@ fn complete_one() -> bool {
                             (Vec::new(), None, false)
                         }
                     }
-                    _ => {
+                    2 => {
                         let sock = n.sockets.get_mut::<udp::Socket>(e.h);
                         let mut tmp = alloc::vec![0u8; cap.min(RX_CHUNK) as usize];
                         match sock.recv_slice(&mut tmp) {
@@ -1133,6 +1269,27 @@ fn complete_one() -> bool {
                                 (tmp[..k].to_vec(), ep, false)
                             }
                             _ => (Vec::new(), None, false),
+                        }
+                    }
+                    _ => {
+                        let sock = n.sockets.get_mut::<icmp::Socket>(e.h);
+                        if !sock.can_recv() {
+                            (Vec::new(), None, false)
+                        } else {
+                            match sock.recv() {
+                                Ok((buf, src)) => match icmp_take(buf, e) {
+                                    Some((seq, data)) => {
+                                        let take = data.len().min(cap as usize);
+                                        (
+                                            data[..take].to_vec(),
+                                            Some((ip_be(src), seq)),
+                                            false,
+                                        )
+                                    }
+                                    None => (Vec::new(), None, false),
+                                },
+                                Err(_) => (Vec::new(), None, false),
+                            }
                         }
                     }
                 }

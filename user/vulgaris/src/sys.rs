@@ -452,8 +452,8 @@ pub fn link(old: &[u8], new: &[u8]) -> u64 {
     }
 }
 
-// sockets: kind 1 = TCP, 2 = UDP (port = udp bind port, 0 = ephemeral);
-// returns a socket fd
+// sockets: kind 1 = TCP, 2 = UDP (port = udp bind port, 0 = ephemeral),
+// 3 = ICMP echo (port = ident, pid by convention); returns a socket fd
 pub fn socket(kind: u64, port: u64) -> u64 {
     sys3(SYS_SOCKET, kind, port, 0)
 }

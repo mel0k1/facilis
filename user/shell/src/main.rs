@@ -12,6 +12,7 @@ const CMDS: &[&[u8]] = &[
     b"crashgp", b"adv", b"heap", b"smash", b"err", b"forktest", b"pipeq", b"mount", b"sigrestart", b"wpfork", b"proctest", b"memmap", b"pgrp", b"ttin", b"rt", b"umnt", b"shm", b"stp", b"proc", b"fifo", b"mmapf", b"cworld", b"cstdio", b"csig",
     b"csgv", b"cill", b"spin", b"sigok", b"iov", b"fuzz", b"sigmask", b"poll", b"sgrow", b"rammount",
     b"nettest",
+    b"ping",
 ];
 
 unsafe extern "sysv64" fn on_int(_sig: u64) {}

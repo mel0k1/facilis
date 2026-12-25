@@ -1,6 +1,6 @@
 # facilis
 
-ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.14, 75 syscall: 33 с Linux-номерами и 42 своим с базой 4096 (последний - cv_waiters).
+ОС на Rust для x86_64, BIOS. Ядро simplex - framekernel по мотивам [Asterinas](https://asterinas.github.io/book/kernel/the-framekernel-architecture.html): весь код в одном адресном пространстве, unsafe собран в компактном слое `frame`, драйверы `dev` и сервисы `fs`, `proc`, `elf`, `syscall` написаны на safe Rust под `#[forbid(unsafe_code)]`. Два CPU: BSP и один AP, тики от LAPIC-таймеров, ядра находятся через ACPI MADT. Версия 0.33.15, 75 syscall: 33 с Linux-номерами и 42 своим с базой 4096 (последний - cv_waiters).
 
 ## Слои
 
@@ -22,7 +22,7 @@ frame    unsafe TCB: mem, tables, task, stubs, smp, io (порты, uart), lk
 | процессы | fork CoW (PTE bit 9, refcount кадров), spawn с argv/envp и пайпами, зомби до wait, группы и сессии |
 | память | bitmap кадров с refcount, brk, mmap: anon/file/shared, ленивые anon-страницы и ELF-сегменты по фолту, рост стека до 2 МиБ, mprotect, munmap |
 | файлы | FCFSv3 за VFS-слоем: суперблоки в реестре SUPERBLOCKS, узлы ссылаются на свой sb, драйвер-том (trait Volume) - FatVolume (FCFSv3 на ATA) и RamVolume (куча без блочного устройства, rammount); форматная логика общая (vol_*), shared-кеш и журнал под интерфейсом общие для всех томов; dentry-кеш (parent, name) с генерацией-инвалидацией и /proc/dentry |
-| сеть | e1000 (PCI-скан, polling, без IRQ) + smoltcp (ARP/IPv4/UDP/TCP), сокеты как fd (SYS_SOCKET/CONNECT/SENDTO/RECVFROM, fdinfo kind=5, poll, закрытие на exit); ждущие syscall парковятся как BlockedNet и завершаются pump'ом из idle-пути планировщика (rax будильщика, как у пайпов), дедлайн 5 с на ожидание; DMA-пул - второй аллокатор buddy_system_allocator над непрерывным блоком фреймов (32+32 дескриптора, 2КБ буферы), регистры через bitflags; статус в /proc/net; TCP echo через slirp и UDP-сервер через hostfwd проверены nettest'ом |
+| сеть | e1000 (PCI-скан, polling, без IRQ) + smoltcp (ARP/IPv4/UDP/TCP, ICMP-echo), сокеты как fd (SYS_SOCKET/CONNECT/SENDTO/RECVFROM, kind 3 = ICMP с ident и seq, fdinfo kind=5, poll, закрытие на exit); ждущие syscall парковятся как BlockedNet и завершаются pump'ом из idle-пути планировщика (rax будильщика, как у пайпов), дедлайн 5 с на ожидание; DMA-пул - второй аллокатор buddy_system_allocator над непрерывным блоком фреймов (32+32 дескриптора, 2КБ буферы), регистры через bitflags; статус в /proc/net; TCP echo через slirp и UDP-сервер через hostfwd проверены nettest'ом, echo-запросы шлюзу - ping'ом |
 | boot | BIOS (bootloader 0.11) и UEFI - тот же образ через create_uefi_image + OVMF; build/facilis-uefi.img собирается рядом; фреймы действующих таблиц страниц резервируются при старте (под UEFI их память карта отдаёт как свободную) |
 | монтирование | до трёх устройств, mount поверх непустого каталога с тенью, EBUSY на открытых fd |
 | кэш | write-back, 128 секторов, LRU, сброс по возрасту, fsync, одношаговый журнал с реплеем |
@@ -165,7 +165,7 @@ build.sh        сборка всего и образа
 
 Ближайшее:
 
-- Аппаратные прерывания NIC (сейчас polling), ICMP.
+- Аппаратные прерывания NIC (сейчас polling).
 
 Дальше:
 
