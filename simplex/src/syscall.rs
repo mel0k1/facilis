@@ -94,7 +94,9 @@ const SYS_RECVFROM: u64 = 44;
 
 const ERR: u64 = u64::MAX;
 const MAX_IO: u64 = 1 << 20;
-const MAX_PATH: usize = 64;
+// PATH_MAX for the linux block: the facilis block passes pointer+length
+// and never had this limit; fs component names keep their 16-byte cap
+const MAX_PATH: usize = 4096;
 
 pub const VERSION: &str = "0.33.17";
 pub const LINUX_SYSCALLS: u64 = 33;
@@ -238,12 +240,18 @@ fn user_path(ptr: u64) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::new();
-    for _ in 0..MAX_PATH {
-        let byte = proc::uread_fill(ptr.wrapping_add(out.len() as u64), 1)?;
-        if byte[0] == 0 {
-            return Some(out);
+    // chunked: one byte per syscall-adjacent read would make deep paths
+    // pay 4096 translate walks; 128 at a time keeps it to 32
+    while out.len() < MAX_PATH {
+        let n = 128usize.min(MAX_PATH - out.len());
+        let chunk = proc::uread_fill(ptr.wrapping_add(out.len() as u64), n)?;
+        match chunk.iter().position(|&b| b == 0) {
+            Some(i) => {
+                out.extend_from_slice(&chunk[..i]);
+                return Some(out);
+            }
+            None => out.extend_from_slice(&chunk),
         }
-        out.push(byte[0]);
     }
     None
 }

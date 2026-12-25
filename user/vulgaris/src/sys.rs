@@ -241,7 +241,8 @@ fn sys3(num: u64, a1: u64, a2: u64, a3: u64) -> u64 {
 }
 
 fn pathz(path: &[u8]) -> Option<Vec<u8>> {
-    if path.is_empty() || path.len() >= 64 {
+    // PATH_MAX mirrors the kernel's linux block; the old 64-byte cap is gone
+    if path.is_empty() || path.len() >= 4096 {
         return None;
     }
     let mut v = Vec::with_capacity(path.len() + 1);

@@ -3098,7 +3098,7 @@ pub fn sys_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> u64 {
     if path_ptr == 0 {
         return err(EINVAL);
     }
-    let raw_path = match crate::frame::mem::user_read(path_ptr, 64) {
+    let raw_path = match crate::frame::mem::user_read(path_ptr, 4096) {
         Some(v) => v,
         None => return err(EFAULT),
     };
